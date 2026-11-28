@@ -904,6 +904,17 @@ struct Verdict {
     risks: Vec<Risk>,
 }
 
+/// The owner's command ran on this folder and left it as it was: what remains is what the
+/// tool keeps, so it is in use, not offered again until it grows or a week passes.
+fn tool_keeps(k: &crate::clean::Kept, bytes: u64, now: i64, tier: &mut Tier, reasons: &mut Vec<String>, risks: &mut Vec<Risk>) {
+    if !k.holds(bytes, now) || tier.rank() > Tier::Warm.rank() {
+        return;
+    }
+    *tier = Tier::Warm;
+    reasons.insert(0, format!("`{}` kept these {}; offered again once it grows", k.command, crate::util::age(k.at)));
+    risks.push(Risk::new("tool-keeps", RiskLevel::Force, format!("`{}` keeps these for now; cleaning again frees nothing", k.command)));
+}
+
 fn tier_risks(tier: Tier, risks: &mut Vec<Risk>) {
     let has = |risks: &Vec<Risk>, lvl: RiskLevel| risks.iter().any(|r| r.level >= lvl);
     match tier {
@@ -1077,6 +1088,8 @@ fn build_report(
     }
     let find_project = |p: &Path| p.ancestors().find_map(|a| proj_paths.get(a).copied());
     let extra_tools: Vec<String> = cat.build_tool_names();
+    // Folders whose owner's command last removed nothing (Homebrew keeps current downloads).
+    let tool_kept = crate::clean::kept_by_tool();
 
     // Drop raws nested inside another non-worktree item (already counted there).
     let mut raws = raws;
@@ -1225,7 +1238,10 @@ fn build_report(
             }
         }
         let verdict = classify(&raw, rule, cat, cfg, info.as_ref(), procs_list, &extra_tools);
-        let (tier, reasons, mut risks) = (verdict.tier, verdict.reasons, verdict.risks);
+        let (mut tier, mut reasons, mut risks) = (verdict.tier, verdict.reasons, verdict.risks);
+        if let Some(k) = tool_kept.get(raw.path.to_string_lossy().as_ref()) {
+            tool_keeps(k, sized.bytes, now(), &mut tier, &mut reasons, &mut risks);
+        }
         // Removing a whole checkout is more disruptive than deleting its build output:
         // only cold (landed or long unused) worktrees go without --force.
         if raw.action == Some(ActionKind::WorktreeRemove) && !matches!(tier, Tier::Junk | Tier::Cold) {
@@ -2152,5 +2168,45 @@ mod path_index_tests {
             got.sort();
             assert_eq!(got, below, "below {probe:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tool_keeps_tests {
+    use super::*;
+    use crate::clean::{Kept, KEPT_FOR};
+
+    fn kept(at: i64) -> Kept {
+        Kept { at, bytes: 50_000_000, command: "brew cleanup --prune=14".into() }
+    }
+
+    #[test]
+    fn a_folder_the_tool_kept_is_not_offered() {
+        let t = 2_000_000_000;
+        let (mut tier, mut reasons, mut risks) = (Tier::Idle, vec![], vec![]);
+        tool_keeps(&kept(t - 3600), 51_000_000, t, &mut tier, &mut reasons, &mut risks);
+        assert_eq!(tier, Tier::Warm);
+        assert!(reasons[0].contains("brew cleanup --prune=14"));
+        assert!(risks.iter().any(|r| r.tag == "tool-keeps" && r.level == RiskLevel::Force));
+    }
+
+    #[test]
+    fn offered_again_once_it_grows_or_a_week_passes() {
+        let t = 2_000_000_000;
+        for (k, bytes) in [(kept(t - 3600), 60_000_000), (kept(t - KEPT_FOR), 50_000_000)] {
+            let (mut tier, mut reasons, mut risks) = (Tier::Idle, vec![], vec![]);
+            tool_keeps(&k, bytes, t, &mut tier, &mut reasons, &mut risks);
+            assert_eq!(tier, Tier::Idle);
+            assert!(reasons.is_empty() && risks.is_empty());
+        }
+    }
+
+    #[test]
+    fn never_lowers_a_tier() {
+        let t = 2_000_000_000;
+        let (mut tier, mut reasons, mut risks) = (Tier::Review, vec![], vec![]);
+        tool_keeps(&kept(t), 50_000_000, t, &mut tier, &mut reasons, &mut risks);
+        assert_eq!(tier, Tier::Review);
+        assert!(risks.is_empty());
     }
 }

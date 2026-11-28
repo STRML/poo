@@ -1067,6 +1067,8 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
                 let cmd = command_argv(item).map(|a| shown(&a)).unwrap_or_else(|| "its command".into());
                 let why = format!("`{}` ran but removed nothing; what is left is what the tool keeps for now", cmd);
                 log_skip(item, &opts.actor, opts.mode, &why);
+                // Until the folder grows, scans stop offering what the tool will not let go.
+                remember_kept(&item.path, item.total_bytes, &cmd);
                 res.bytes = 0;
                 res.reason = Some(why);
             }
@@ -1075,6 +1077,7 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
                     res.bytes = m;
                 }
                 res.status = "cleaned".into();
+                forget_kept(&item.path);
                 freed += res.bytes;
                 if erasing {
                     erasing_bytes += res.bytes;
@@ -1160,6 +1163,60 @@ fn log_skip(item: &Item, actor: &str, mode: RiskLevel, reason: &str) {
         "tier": item.tier,
         "bytes": 0,
     }));
+}
+
+/// How long a folder whose owner's command removed nothing stays off the offer list.
+pub const KEPT_FOR: i64 = 7 * 86400;
+
+/// A folder its owner's clean command ran on and left as it was.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
+pub struct Kept {
+    pub at: i64,
+    pub bytes: u64,
+    /// The command, as shown (`brew cleanup --prune=14`).
+    pub command: String,
+}
+
+impl Kept {
+    /// Still kept: recent, and the folder has not grown past what the tool left (10% slack).
+    pub fn holds(&self, bytes_now: u64, now: i64) -> bool {
+        now - self.at < KEPT_FOR && bytes_now <= self.bytes + self.bytes / 10
+    }
+}
+
+fn kept_file() -> PathBuf {
+    state_dir().join("kept-by-tool.json")
+}
+
+/// Folders, by path, whose owner's command last removed nothing.
+pub fn kept_by_tool() -> std::collections::HashMap<String, Kept> {
+    std::fs::read(kept_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn save_kept(m: &std::collections::HashMap<String, Kept>) {
+    let f = kept_file();
+    let _ = std::fs::create_dir_all(f.parent().unwrap());
+    if let Ok(data) = serde_json::to_vec(m) {
+        let tmp = f.with_extension(format!("json.tmp-{}", std::process::id()));
+        if std::fs::write(&tmp, data).is_ok() {
+            let _ = std::fs::rename(tmp, f);
+        }
+    }
+}
+
+fn remember_kept(path: &str, bytes: u64, command: &str) {
+    let mut m = kept_by_tool();
+    let t = now();
+    m.retain(|_, k| t - k.at < KEPT_FOR);
+    m.insert(path.to_string(), Kept { at: t, bytes, command: command.to_string() });
+    save_kept(&m);
+}
+
+fn forget_kept(path: &str) {
+    let mut m = kept_by_tool();
+    if m.remove(path).is_some() {
+        save_kept(&m);
+    }
 }
 
 /// Appends one line in a single write, so cleans running side by side never interleave.
