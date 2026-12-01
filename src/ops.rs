@@ -53,6 +53,22 @@ pub fn report(ctx: &Ctx, rescan: bool, opts: ScanOptions) -> Result<Report> {
     Ok(r)
 }
 
+/// The report to clean picked items from. Items picked by id come from a report someone just
+/// looked at, so the cached one (within `scan.cache_minutes`) serves when it has them all:
+/// no walk before the clean, which re-checks each item anyway (its rule still matches, the
+/// floor, guards, running builds). Missing ids or an old cache fall back to `report`.
+pub fn report_for_ids(ctx: &Ctx, keys: &[String], opts: ScanOptions) -> Result<Report> {
+    let cached = scan::load_report().filter(|r| {
+        r.version == crate::VERSION
+            && now() - r.scanned_at < ctx.cfg.scan.cache_minutes as i64 * 60
+            && keys.iter().all(|k| find_item(r, k).is_some())
+    });
+    match cached {
+        Some(r) => Ok(r),
+        None => report(ctx, false, opts),
+    }
+}
+
 /// Re-applies classification-independent changes (plans) to a cached report after config edits.
 pub fn refresh_plans(ctx: &Ctx, r: &mut Report) {
     r.plans = plan::summaries(&ctx.cat, r);

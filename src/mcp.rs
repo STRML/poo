@@ -256,16 +256,20 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
                       "items": lean(&p.items)}))
         }
         "clean" => {
-            let mut r = ops::report(ctx, false, ScanOptions::default())?;
+            let id_keys: Option<Vec<String>> =
+                a.get("ids").and_then(|v| v.as_array()).map(|ids| ids.iter().filter_map(|x| x.as_str().map(String::from)).collect());
+            let mut r = match &id_keys {
+                Some(keys) => ops::report_for_ids(ctx, keys, ScanOptions::default())?,
+                None => ops::report(ctx, false, ScanOptions::default())?,
+            };
             let dry = a.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
             let approved = a.get("approved_by_user").and_then(|v| v.as_bool()).unwrap_or(false);
             let mode = mode_from(a);
             if mode > RiskLevel::Standard && !approved && !dry {
                 return Ok(json!({"status": "needs_approval", "message": format!("mode `{}` needs approved_by_user: true after the user explicitly agreed to it", mode.as_str())}));
             }
-            let items = if let Some(ids) = a.get("ids").and_then(|v| v.as_array()) {
-                let keys: Vec<String> = ids.iter().filter_map(|x| x.as_str().map(String::from)).collect();
-                ops::resolve_ids(&r, &keys)?
+            let items = if let Some(keys) = &id_keys {
+                ops::resolve_ids(&r, keys)?
             } else if let Some(p) = s(a, "plan") {
                 let target = s(a, "free").and_then(|f| parse_bytes(&f));
                 // Items above the autonomy tier stay in, so they can be shown for approval.

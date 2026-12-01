@@ -1092,7 +1092,25 @@ fn real_main(cli: Cli) -> R {
             }
         }
         Cmd::Clean { ids, plan, free, dry_run, yes, trash, force, danger, max_tier, progress, bucket, tag } => {
-            let r = ops::report(&ctx, false, scan_opts(&out, false))?;
+            let mut sopts = scan_opts(&out, false);
+            if progress {
+                // The scan before a clean can take a while after big builds: say so, so the
+                // app shows it is checking rather than "Cleaning 1 of 1".
+                let total = ids.len();
+                sopts.on_progress = Some(Box::new(move |_: &poo::scan::Progress| {
+                    let p = clean::CleanProgress {
+                        event: "clean-progress",
+                        done: 0,
+                        total,
+                        freed_bytes: 0,
+                        total_bytes: 0,
+                        current: "Checking what changed".into(),
+                        status: "checking".into(),
+                    };
+                    eprintln!("{}", serde_json::to_string(&p).unwrap_or_default());
+                }));
+            }
+            let r = if ids.is_empty() { ops::report(&ctx, false, sopts)? } else { ops::report_for_ids(&ctx, &ids, sopts)? };
             clear_progress(&out);
             let target = free.as_ref().and_then(|s| parse_bytes(s));
             // `auto` is the agent autonomy tier: what an agent may clean without asking.
