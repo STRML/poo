@@ -17,6 +17,9 @@ final class CleanSession: Identifiable {
     /// False when the CLI doesn't stream progress (older versions): the bar is indeterminate.
     var streaming = false
     var cancelling = false
+    /// The CLI's last progress status: "checking" (scanning first), "waiting" (another clean
+    /// holds the lock), then "working" once items are being cleaned.
+    var status: String?
     var result: CleanResult?
     var freeBefore: UInt64?
     /// A rehearsal: poo reports what it would do and deletes nothing.
@@ -37,6 +40,9 @@ final class CleanSession: Identifiable {
         self.freeBefore = freeBefore
     }
 
+    /// Before the first item starts: the CLI is checking what changed or waiting for another clean.
+    var preparing: Bool { phase == .running && (status == nil || status == "checking" || status == "waiting") }
+
     var fraction: Double {
         if totalBytes > 0, freedBytes > 0 { return min(1, Double(freedBytes) / Double(totalBytes)) }
         return total > 0 ? Double(done) / Double(total) : 0
@@ -49,6 +55,7 @@ final class CleanSession: Identifiable {
         freedBytes = e.freed_bytes
         if let t = e.total_bytes, t > 0 { totalBytes = t }
         current = e.current
+        status = e.status ?? "working"
     }
 
     func attach(_ p: Process) { process = p }

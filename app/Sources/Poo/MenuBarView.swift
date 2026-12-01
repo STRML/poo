@@ -399,14 +399,16 @@ struct MenuCleaningView: View {
                         .clipped()
                         .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(session.cancelling ? "Stopping…" : "Cleaning \(min(session.done + 1, max(session.total, 1))) of \(session.total)")
+                        Text(session.cancelling ? "Stopping…" : session.preparing ? "Preparing…" : "Cleaning \(min(session.done + 1, max(session.total, 1))) of \(session.total)")
                             .font(.callout.weight(.medium)).monospacedDigit()
-                        if session.streaming {
+                        if session.streaming && !session.preparing {
                             ProgressView(value: session.fraction).controlSize(.small)
                         } else {
                             ProgressView().progressViewStyle(.linear).controlSize(.small)
                         }
-                        Text("Freed \(Fmt.bytes(session.freedBytes))\(session.current.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? "")")
+                        Text(session.preparing
+                             ? (session.current.flatMap { $0.isEmpty ? nil : "\($0)…" } ?? "Checking what changed…")
+                             : "Freed \(Fmt.bytes(session.freedBytes))\(session.current.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? "")")
                             .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                             .lineLimit(1).truncationMode(.middle)
                     }

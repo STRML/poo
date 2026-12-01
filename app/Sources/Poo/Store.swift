@@ -352,6 +352,7 @@ final class Store {
                     data = try await runStreaming(args + ["--progress"], session)
                 } catch let f as PooCLI.Failure where f.kind == "usage" && f.message.contains("--progress") {
                     // Older CLI without progress: same clean, no stream (it never started).
+                    session.status = "working"
                     data = try await runStreaming(args, session)
                 } catch let f as PooCLI.Failure where f.kind == "partial" && f.output != nil {
                     // Some items failed: the rest were cleaned, and the result says which and why.

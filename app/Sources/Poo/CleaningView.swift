@@ -26,7 +26,7 @@ struct CleaningView: View {
             SweepAnimation()
                 .frame(height: 110)
             VStack(spacing: 4) {
-                Text(session.cancelling ? "Stopping after this item…" : "Cleaning \(min(session.done + 1, max(session.total, 1))) of \(session.total)")
+                Text(session.cancelling ? "Stopping after this item…" : session.preparing ? "Preparing…" : "Cleaning \(min(session.done + 1, max(session.total, 1))) of \(session.total)")
                     .font(.headline)
                     .monospacedDigit()
                 Text(session.current.flatMap { $0.isEmpty ? nil : $0 } ?? " ")
@@ -37,7 +37,7 @@ struct CleaningView: View {
                     .contentTransition(.opacity)
             }
             VStack(spacing: 6) {
-                if session.streaming {
+                if session.streaming && !session.preparing {
                     ProgressView(value: session.fraction)
                         .animation(.easeOut(duration: 0.3), value: session.fraction)
                 } else {
