@@ -1,11 +1,10 @@
 import AppKit
 import Foundation
 
-/// Help › Report a Problem…: a prefilled GitHub issue with what's useful to debug
-/// (versions, `poo doctor`), home paths shortened to ~. Shown for review and editing
-/// first; nothing is sent until the person opens the issue in their browser.
+/// Help › Report a Problem… shows diagnostics for review and copying into a GitHub issue.
 enum ProblemReport {
     static let repo = "morajabi/poo"
+    static let issueURL = URL(string: "https://github.com/\(repo)/issues/new")!
 
     @MainActor
     static func start() {
@@ -59,7 +58,7 @@ enum ProblemReport {
     private static func present(_ body: String) {
         let alert = NSAlert()
         alert.messageText = "Report a Problem"
-        alert.informativeText = "This opens a new issue on GitHub with the text below. Edit anything you'd rather not share; nothing is sent until you submit it there."
+        alert.informativeText = "Review and edit the report, then use Copy to save it to your clipboard. On GitHub, paste the text you want to share into a blank issue."
         let scroll = NSTextView.scrollableTextView()
         scroll.frame = NSRect(x: 0, y: 0, width: 520, height: 260)
         if let tv = scroll.documentView as? NSTextView {
@@ -74,29 +73,15 @@ enum ProblemReport {
         alert.addButton(withTitle: "Cancel")
         NSApp.activate()
         let response = alert.runModal()
-        let text = (scroll.documentView as? NSTextView)?.string ?? body
         switch response {
         case .alertFirstButtonReturn:
-            NSWorkspace.shared.open(issueURL(body: text))
+            NSWorkspace.shared.open(issueURL)
         case .alertSecondButtonReturn:
+            let text = (scroll.documentView as? NSTextView)?.string ?? body
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
         default:
             break
         }
-    }
-
-    /// GitHub caps prefilled URLs around 8 KB: long reports are cut, with a note to paste the rest.
-    static func issueURL(body: String) -> URL {
-        var b = body
-        let limit = 6000
-        if b.utf8.count > limit {
-            b = String(b.prefix(limit)) + "\n\n(cut to fit; Poo copied the full report, paste it here)"
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(body, forType: .string)
-        }
-        var c = URLComponents(string: "https://github.com/\(repo)/issues/new")!
-        c.queryItems = [URLQueryItem(name: "body", value: b)]
-        return c.url!
     }
 }
