@@ -9,6 +9,7 @@ use crate::procs::{self, Proc};
 use crate::providers::git;
 use crate::util::{expand, home, iso8601, now, run_capture, tilde};
 use serde::Serialize;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -577,7 +578,7 @@ pub fn empty_graveyard() -> u64 {
     crate::delete::reap().freed
 }
 
-fn git_out(dir: &str, args: &[&str]) -> Result<String, String> {
+fn git_out(dir: &str, args: &[impl AsRef<OsStr>]) -> Result<String, String> {
     let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -695,11 +696,13 @@ fn remove_worktree(item: &Item, opts: &CleanOptions, notes: &mut Vec<String>) ->
             // Stash only the real work, never untracked build output, into the stash every
             // checkout of the repo shares.
             let msg = format!("poo: {} {}", label, iso8601(now()));
-            let mut args: Vec<String> = vec!["stash".into(), "push".into(), "--include-untracked".into(), "-m".into(), msg.clone(), "--".into()];
-            args.extend(dirty.modified.iter().cloned());
+            let mut args: Vec<OsString> = vec![
+                "--literal-pathspecs".into(), "stash".into(), "push".into(), "--include-untracked".into(),
+                "-m".into(), msg.clone().into(), "--".into(),
+            ];
+            args.extend(dirty.modified.iter().map(OsString::from));
             args.extend(dirty.untracked.iter().cloned());
-            let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-            git_out(&item.path, &refs)?;
+            git_out(&item.path, &args)?;
             let again = git::dirty_state(wt, &artifacts).ok_or("could not read git status after stashing")?;
             if again.is_dirty() {
                 return Err(format!("stashed, but work remains ({}); left the worktree in place", again.summary()));

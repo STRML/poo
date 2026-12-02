@@ -1,7 +1,7 @@
 //! Git repos, linked worktrees and ignored folders.
 
 use crate::util::{run_capture, run_capture_bytes};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -92,7 +92,7 @@ pub fn last_activity(checkout: &Path) -> Option<i64> {
 /// not build output poo already knows about (agents often leave .dd or build/ unignored).
 pub struct DirtyState {
     pub modified: Vec<String>,
-    pub untracked: Vec<String>,
+    pub untracked: Vec<OsString>,
 }
 
 impl DirtyState {
@@ -106,11 +106,15 @@ impl DirtyState {
             parts.push(format!("{} modified file{}", m, if m == 1 { "" } else { "s" }));
         }
         if !self.untracked.is_empty() {
-            let shown: Vec<&str> = self.untracked.iter().take(3).map(|s| s.as_str()).collect();
+            let shown: Vec<String> = self.untracked.iter().take(3).map(|s| s.to_string_lossy().into_owned()).collect();
             parts.push(format!("untracked {}{}", shown.join(", "), if self.untracked.len() > 3 { ", ..." } else { "" }));
         }
         parts.join("; ")
     }
+}
+
+fn nul_paths(output: &[u8]) -> impl Iterator<Item = &OsStr> {
+    output.split(|&b| b == 0).filter(|path| !path.is_empty()).map(OsStr::from_bytes)
 }
 
 pub fn dirty_state(checkout: &Path, artifacts: &[PathBuf]) -> Option<DirtyState> {
@@ -124,16 +128,35 @@ pub fn dirty_state(checkout: &Path, artifacts: &[PathBuf]) -> Option<DirtyState>
             p.rsplit(" -> ").next().unwrap_or(p).trim_matches('"').to_string()
         })
         .collect();
-    let untracked_out = git(checkout, &["ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory"], 20)?;
-    let untracked = untracked_out
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .filter(|l| {
-            let abs = checkout.join(l.trim_end_matches('/'));
-            !artifacts.iter().any(|a| abs.starts_with(a) || a.starts_with(&abs))
-        })
-        .map(String::from)
-        .collect();
+    let dir = checkout.to_str()?;
+    let ls_files = ["git", "--no-optional-locks", "-C", dir, "ls-files", "--others", "--exclude-standard", "-z"];
+    let mut grouped_args = ls_files.to_vec();
+    grouped_args.extend(["--directory", "--no-empty-directory"]);
+    let grouped = run_capture_bytes(&grouped_args, 20)?;
+    let is_artifact = |path: &Path| artifacts.iter().any(|artifact| path.starts_with(artifact));
+    let mut untracked = Vec::new();
+    let mut mixed = Vec::new();
+    for path in nul_paths(&grouped) {
+        let absolute = checkout.join(path);
+        if is_artifact(&absolute) {
+            continue;
+        }
+        if path.as_bytes().ends_with(b"/") && artifacts.iter().any(|artifact| artifact.starts_with(&absolute)) {
+            mixed.push(absolute);
+        } else {
+            untracked.push(path.to_os_string());
+        }
+    }
+    // Keep fully eligible directories grouped to avoid overflowing git stash's argument list.
+    if !mixed.is_empty() {
+        let files = run_capture_bytes(&ls_files, 20)?;
+        for path in nul_paths(&files) {
+            let absolute = checkout.join(path);
+            if mixed.iter().any(|dir| absolute.starts_with(dir)) && !is_artifact(&absolute) {
+                untracked.push(path.to_os_string());
+            }
+        }
+    }
     Some(DirtyState { modified, untracked })
 }
 
