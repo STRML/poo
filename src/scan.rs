@@ -866,7 +866,11 @@ fn worktree_git(p: &FoundProject, defaults: &Mutex<HashMap<PathBuf, Option<Strin
         }
     }
     let merged = landed.as_ref().map_or(false, |l| l.complete());
-    let config_files = cfg.backup.config_files.then(|| git::small_ignored_files(&p.path, cfg.backup.max_file_bytes).len());
+    let config_files = if cfg.backup.config_files {
+        git::small_ignored_files(&p.path, cfg.backup.max_file_bytes).ok().map(|files| files.len())
+    } else {
+        None
+    };
     let dirty = git::dirty_state(&p.path, artifacts);
     // Only asked when it decides something: not merged and not on a branch.
     let reachable = !merged && p.branch.is_none() && git::reachable(&repo, &head_ref);

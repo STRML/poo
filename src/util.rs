@@ -236,6 +236,10 @@ pub fn no_color() -> bool {
 
 /// Runs a command with a timeout and returns stdout on success.
 pub fn run_capture(cmd: &[&str], timeout_secs: u64) -> Option<String> {
+    run_capture_bytes(cmd, timeout_secs).map(|out| String::from_utf8_lossy(&out).into_owned())
+}
+
+pub(crate) fn run_capture_bytes(cmd: &[&str], timeout_secs: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     let mut child = Command::new(cmd.first()?)
@@ -248,8 +252,8 @@ pub fn run_capture(cmd: &[&str], timeout_secs: u64) -> Option<String> {
     let mut stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
+        stdout.read_to_end(&mut buf).ok()?;
+        Some(buf)
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     // Most commands (git, simctl) answer in a few ms: poll often at first, then back off.
@@ -257,12 +261,7 @@ pub fn run_capture(cmd: &[&str], timeout_secs: u64) -> Option<String> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let out = reader.join().ok()?;
-                return if status.success() {
-                    Some(String::from_utf8_lossy(&out).into_owned())
-                } else {
-                    None
-                };
+                return if status.success() { reader.join().ok().flatten() } else { None };
             }
             Ok(None) => {
                 if std::time::Instant::now() > deadline {

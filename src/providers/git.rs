@@ -1,6 +1,8 @@
 //! Git repos, linked worktrees and ignored folders.
 
-use crate::util::run_capture;
+use crate::util::{run_capture, run_capture_bytes};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -306,15 +308,22 @@ pub fn reachable(repo: &Path, head: &str) -> bool {
 }
 
 /// Ignored files (not folders) small enough to be config: .env, Local.xcconfig, keys.
-pub fn small_ignored_files(checkout: &Path, max_bytes: u64) -> Vec<PathBuf> {
-    let Some(out) = git(checkout, &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], 30) else {
-        return vec![];
-    };
-    out.split('\0')
-        .filter(|s| !s.is_empty() && !s.ends_with('/'))
-        .map(|s| checkout.join(s))
-        .filter(|p| std::fs::symlink_metadata(p).map(|m| m.is_file() && m.len() <= max_bytes).unwrap_or(false))
-        .collect()
+pub fn small_ignored_files(checkout: &Path, max_bytes: u64) -> Result<Vec<PathBuf>, String> {
+    let dir = checkout.to_str().ok_or("worktree path is not valid UTF-8")?;
+    let out = run_capture_bytes(
+        &["git", "--no-optional-locks", "-C", dir, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
+        30,
+    ).ok_or("could not list ignored files for backup")?;
+    let mut files = Vec::new();
+    for entry in out.split(|&b| b == 0).filter(|s| !s.is_empty() && !s.ends_with(b"/")) {
+        let path = PathBuf::from(OsStr::from_bytes(entry));
+        let metadata = std::fs::symlink_metadata(checkout.join(&path))
+            .map_err(|e| format!("could not inspect ignored file for backup: {}", e))?;
+        if metadata.is_file() && metadata.len() <= max_bytes {
+            files.push(path);
+        }
+    }
+    Ok(files)
 }
 
 /// Ignored directories at the top of each ignored subtree, relative to the repo.

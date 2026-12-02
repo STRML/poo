@@ -91,15 +91,16 @@ fn index_path() -> PathBuf {
     dir().join("index.jsonl")
 }
 
-pub fn record(mut b: Backup) -> Backup {
+pub fn record(mut b: Backup) -> Result<Backup> {
     if b.id.is_empty() {
         b.id = short_hash(&format!("{}|{}|{}|{:?}", b.kind, b.source, b.at, b.r#ref));
     }
-    let _ = std::fs::create_dir_all(dir());
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(index_path()) {
-        let _ = writeln!(f, "{}", serde_json::to_string(&b).unwrap_or_default());
-    }
-    b
+    std::fs::create_dir_all(dir())?;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(index_path())?;
+    let mut line = serde_json::to_vec(&b)?;
+    line.push(b'\n');
+    f.write_all(&line)?;
+    Ok(b)
 }
 
 fn read_all() -> Vec<Backup> {
