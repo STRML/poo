@@ -31,11 +31,10 @@ struct CleanConfirmView: View {
         if let areas { all = all.filter { areas.contains(AreaSummary.key($0)) } }
         return all.sorted { $0.total_bytes > $1.total_bytes }
     }
-    private var needed: CleanMode { CleanMode.needed(for: list) }
-    private var allowed: [Item] {
+    /// What this mode cleans, out of `list`.
+    private func allowed(in list: [Item]) -> [Item] {
         list.filter { i in (i.risks ?? []).allSatisfy { r in (r.mode ?? .safe).rank <= mode.rank } }
     }
-    private var total: UInt64 { allowed.reduce(0) { $0 + $1.total_bytes } }
 
     private var title: String {
         if let areas {
@@ -56,7 +55,12 @@ struct CleanConfirmView: View {
     }
 
     private var review: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        // Sorted and filtered once per render, not on every use below.
+        let list = self.list
+        let allowed = allowed(in: list)
+        let needed = CleanMode.needed(for: list)
+        let total = allowed.reduce(0) { $0 + $1.total_bytes }
+        return VStack(alignment: .leading, spacing: 12) {
             Text(title).textStyle(.title3, weight: .semibold)
             if let d = plan?.description {
                 Text(d).textStyle(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -262,10 +266,33 @@ enum SafeguardSummary {
     }
 
     /// Drops per-item counts ("Backs up 3 files" -> "Backs up files") so items group together.
+    /// Same as removing `\b\d+\s+`, without a regular expression per sentence.
     static func normalize(_ s: String) -> String {
-        var out = s.replacingOccurrences(of: #"\b\d+\s+"#, with: "", options: .regularExpression)
-        while out.hasSuffix(".") { out.removeLast() }
-        return out
+        let c = Array(s.unicodeScalars)
+        var out = String.UnicodeScalarView()
+        var i = 0
+        let word = { (u: Unicode.Scalar) in u == "_" || u.properties.isAlphabetic || u.properties.numericType != nil }
+        let digit = { (u: Unicode.Scalar) in u.properties.numericType == .decimal }
+        while i < c.count {
+            if digit(c[i]) && (i == 0 || !word(c[i - 1])) {
+                var j = i
+                while j < c.count && digit(c[j]) { j += 1 }
+                var k = j
+                while k < c.count && c[k].properties.isWhitespace { k += 1 }
+                if k > j {
+                    i = k
+                    continue
+                }
+                out.append(contentsOf: c[i..<j])
+                i = j
+                continue
+            }
+            out.append(c[i])
+            i += 1
+        }
+        var r = String(out)
+        while r.hasSuffix(".") { r.removeLast() }
+        return r
     }
 
     static func lines(for items: [Item]) -> [Line] {
