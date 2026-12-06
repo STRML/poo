@@ -44,8 +44,13 @@ impl Env {
     }
 
     fn poo(&self, args: &[&str]) -> (serde_json::Value, String) {
+        self.poo_with(args, &[])
+    }
+
+    fn poo_with(&self, args: &[&str], envs: &[(&str, String)]) -> (serde_json::Value, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_poo"))
             .args(args)
+            .envs(envs.iter().map(|(k, v)| (k, v)))
             .env("HOME", self.dir.join("home"))
             .env("TMPDIR", self.dir.join("tmp"))
             .env("POO_HOME", self.dir.join("poo"))
@@ -186,6 +191,95 @@ fn removing_a_subfolder_is_not_use() {
     settle();
     assert!(age(&env, false) > 29 * 86400, "a removed folder must not count as use");
     assert!(age(&env, true) > 29 * 86400, "full scans agree");
+}
+
+/// Slow providers (here two exec rules that take a second each) run at the same time, in
+/// full walks and in incremental refreshes, and their items land in the report.
+#[test]
+fn slow_providers_run_at_once() {
+    let env = Env::new("slow");
+    let log = env.dir.join("slow.log");
+    let mut mod_toml = String::new();
+    for name in ["a", "b"] {
+        let item = env.dir.join(format!("home/slow-{name}"));
+        write_mb(&item.join("f.bin"), 2);
+        mod_toml.push_str(&format!(
+            "[[rule]]\nid = \"slow.{name}\"\nname = \"Slow {name}\"\nbucket = \"caches\"\nkind = \"provider\"\nprovider = \"exec\"\ncost = \"none\"\nparams.command = [\"/bin/sh\", \"-c\", '''echo start {name} >> {log:?}; sleep 1; echo end {name} >> {log:?}; printf '{{\"items\":[{{\"path\":\"{item}\"}}]}}' ''']\n\n",
+            log = log.to_string_lossy(),
+            item = item.to_string_lossy(),
+        ));
+    }
+    std::fs::create_dir_all(env.dir.join("poo/config/mods")).unwrap();
+    std::fs::write(env.dir.join("poo/config/mods/slow.toml"), mod_toml).unwrap();
+    // Both started before either ended.
+    let overlapped = || {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        std::fs::remove_file(&log).ok();
+        lines.len() == 4 && lines[0].starts_with("start") && lines[1].starts_with("start")
+    };
+    let items = |env: &Env| -> Vec<String> {
+        let (v, _) = env.poo(&["ls", "-n", "0", "--json"]);
+        v["items"].as_array().unwrap().iter().filter(|i| i["rule"].as_str().unwrap_or("").starts_with("slow.")).map(|i| i["rule"].as_str().unwrap().to_string()).collect()
+    };
+
+    let _ = env.items(true);
+    assert!(overlapped(), "full walk ran slow providers one after another");
+    assert_eq!(items(&env).len(), 2);
+
+    // Due for a refresh: the incremental scan asks them again, at once.
+    let index = env.dir.join("poo/state/index.json");
+    let mut idx: serde_json::Value = serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+    idx["slow_at"] = 0.into();
+    std::fs::write(&index, idx.to_string()).unwrap();
+    let (_, stderr) = env.poo(&["scan", "--json"]);
+    assert!(stderr.contains("slow: slow.a answered") && stderr.contains("slow: slow.b answered"), "{}", stderr);
+    assert!(overlapped(), "incremental refresh ran slow providers one after another");
+    assert_eq!(items(&env).len(), 2);
+}
+
+/// `brew cleanup -n` is the slowest provider. Its answer only changes with what is installed,
+/// so a refresh skips it while Cellar and Caskroom look the same.
+#[test]
+fn homebrew_is_asked_again_only_when_installs_change() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new("brew");
+    let prefix = env.dir.join("brew");
+    let calls = env.dir.join("brew-calls");
+    for d in ["bin", "Cellar/wget/1.0", "Caskroom"] {
+        std::fs::create_dir_all(prefix.join(d)).unwrap();
+    }
+    let brew = prefix.join("bin/brew");
+    std::fs::write(&brew, format!("#!/bin/sh\necho x >> {:?}\necho 'Would remove: {}/Cellar/wget/0.9 (3 files, 5MB)'\n", calls.to_string_lossy(), prefix.to_string_lossy())).unwrap();
+    std::fs::set_permissions(&brew, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Turn the Homebrew rule back on (the sandbox turns providers off).
+    let cfg = env.dir.join("poo/config/config.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap().replace("\"system.homebrew-old\", ", "").replace(", \"system.homebrew-old\"", "");
+    std::fs::write(&cfg, text).unwrap();
+    let path = vec![("PATH", format!("{}:{}", prefix.join("bin").display(), std::env::var("PATH").unwrap_or_default()))];
+    let n = || std::fs::read_to_string(&calls).map_or(0, |s| s.lines().count());
+    let refresh = || {
+        let index = env.dir.join("poo/state/index.json");
+        let mut idx: serde_json::Value = serde_json::from_slice(&std::fs::read(&index).unwrap()).unwrap();
+        idx["slow_at"] = 0.into();
+        std::fs::write(&index, idx.to_string()).unwrap();
+        let (_, stderr) = env.poo_with(&["scan", "--json"], &path);
+        assert!(stderr.contains("ms  replay"), "{}", stderr);
+    };
+    let has_item = || {
+        let (v, _) = env.poo_with(&["ls", "-n", "0", "--json"], &path);
+        v["items"].as_array().unwrap().iter().any(|i| i["rule"] == "system.homebrew-old")
+    };
+
+    env.poo_with(&["scan", "--full", "--json"], &path);
+    assert_eq!(n(), 1);
+    assert!(has_item());
+    refresh();
+    assert_eq!(n(), 1, "nothing installed changed, yet brew was asked");
+    assert!(has_item(), "the last answer stands");
+    std::fs::create_dir_all(prefix.join("Cellar/wget/1.1")).unwrap();
+    refresh();
+    assert_eq!(n(), 2, "a new version is installed: brew must be asked");
 }
 
 /// Scans run from the app, a terminal and launchd differ in Full Disk Access. That flips the
