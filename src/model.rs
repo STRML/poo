@@ -109,7 +109,7 @@ impl Tier {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Risk {
-    /// Stable tag: recent, agent-active, review, dirty, unmerged, build-running, app-running, data, system-path, unreachable-commits.
+    /// Stable tag: recent, agent-active, review, dirty, unmerged, build-running, app-running, data, system-path, unreachable-commits, nested-checkout.
     pub tag: String,
     /// Mode needed to clean despite this risk.
     pub level: RiskLevel,

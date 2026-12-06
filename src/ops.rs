@@ -56,7 +56,10 @@ pub fn report(ctx: &Ctx, rescan: bool, opts: ScanOptions) -> Result<Report> {
 /// The report to clean picked items from. Items picked by id come from a report someone just
 /// looked at, so the cached one (within `scan.cache_minutes`) serves when it has them all:
 /// no walk before the clean, which re-checks each item anyway (its rule still matches, the
-/// floor, guards, running builds). Missing ids or an old cache fall back to `report`.
+/// floor, guards, running builds and apps, agents and recent git activity in worktrees). A
+/// cached report older than a couple of minutes is first brought up to date from the
+/// file-change journal, which only measures what changed; when the journal cannot help, the
+/// cached one still serves. Missing ids or an old cache fall back to `report`.
 pub fn report_for_ids(ctx: &Ctx, keys: &[String], opts: ScanOptions) -> Result<Report> {
     let cached = scan::load_report().filter(|r| {
         r.version == crate::VERSION
@@ -64,10 +67,20 @@ pub fn report_for_ids(ctx: &Ctx, keys: &[String], opts: ScanOptions) -> Result<R
             && keys.iter().all(|k| find_item(r, k).is_some())
     });
     match cached {
-        Some(r) => Ok(r),
+        Some(r) if now() - r.scanned_at < IDS_FRESH_SECS => Ok(r),
+        Some(r) => match scan::scan_incremental(&ctx.cfg, &ctx.cat, &opts) {
+            Some(fresh) => {
+                scan::save_report(&fresh)?;
+                Ok(fresh)
+            }
+            None => Ok(r),
+        },
         None => report(ctx, false, opts),
     }
 }
+
+/// How old a cached report a clean by id uses as it is, before asking the journal.
+const IDS_FRESH_SECS: i64 = 120;
 
 /// Re-applies classification-independent changes (plans) to a cached report after config edits.
 pub fn refresh_plans(ctx: &Ctx, r: &mut Report) {

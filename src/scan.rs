@@ -773,7 +773,7 @@ fn worktree_items_with(rule: &Rule, projects: &[FoundProject], raws: &[Raw], ctx
                 raw.reasons.push("could not find its repository".into());
                 return Some(raw);
             }
-            let WorktreeGit { default, landed, config_files, dirty, reachable } = git.unwrap_or_default();
+            let WorktreeGit { default, landed, config_files, dirty, reachable, nested } = git.unwrap_or_default();
             let merged = landed.as_ref().map_or(false, |l| l.complete());
             raw.meta.insert("merged".into(), Value::Bool(merged));
             if let Some(l) = &landed {
@@ -813,6 +813,22 @@ fn worktree_items_with(rule: &Rule, projects: &[FoundProject], raws: &[Raw], ctx
                     raw.meta.insert("dirty".into(), Value::Bool(false));
                 }
             }
+            // Checkouts inside it go with it, and poo cannot stash or rescue their work.
+            match nested {
+                Some(Ok(list)) => {
+                    for n in list.iter().filter(|n| n.loses.is_some()) {
+                        raw.tier.get_or_insert(Tier::Review);
+                        raw.reasons.push(format!("holds {}", n.describe()));
+                        raw.risks.push(Risk::new("nested-checkout", RiskLevel::Danger, format!("contains {}; removing the worktree erases it", n.describe())));
+                    }
+                }
+                Some(Err(e)) => {
+                    raw.tier.get_or_insert(Tier::Review);
+                    raw.reasons.push(format!("could not check for checkouts inside it: {}", e));
+                    raw.risks.push(Risk::new("nested-checkout", RiskLevel::Danger, format!("could not check for checkouts inside it ({})", e)));
+                }
+                None => {}
+            }
             let default_name = default.clone().unwrap_or_default().trim_start_matches("origin/").to_string();
             if merged {
                 raw.reasons.push(landed.as_ref().map(|l| l.describe(&default_name)).unwrap_or_default());
@@ -827,7 +843,7 @@ fn worktree_items_with(rule: &Rule, projects: &[FoundProject], raws: &[Raw], ctx
             } else {
                 raw.tier = Some(Tier::Review);
                 raw.reasons.push("detached commits are not on any branch".into());
-                raw.risks.push(Risk::new("unreachable-commits", RiskLevel::Danger, "detached commits on no branch would only survive in the reflog; poo tags them poo/<name> first"));
+                raw.risks.push(Risk::new("unreachable-commits", RiskLevel::Danger, "detached commits on no branch would be lost (dangling until git gc); poo saves them on a poo/<name> branch first when backup.rescue_branches is on"));
             }
             Some(raw)
         })
@@ -842,6 +858,8 @@ struct WorktreeGit {
     config_files: Option<usize>,
     dirty: Option<git::DirtyState>,
     reachable: bool,
+    /// Checkouts inside it (None: not looked, Err: too much to look through).
+    nested: Option<Result<Vec<git::Nested>, String>>,
 }
 
 /// None for orphans and worktrees whose repository is unknown (git has nothing to say).
@@ -872,9 +890,10 @@ fn worktree_git(p: &FoundProject, defaults: &Mutex<HashMap<PathBuf, Option<Strin
         None
     };
     let dirty = git::dirty_state(&p.path, artifacts);
+    let nested = Some(git::nested_checkouts(&p.path, artifacts));
     // Only asked when it decides something: not merged and not on a branch.
     let reachable = !merged && p.branch.is_none() && git::reachable(&repo, &head_ref);
-    Some(WorktreeGit { default, landed, config_files, dirty, reachable })
+    Some(WorktreeGit { default, landed, config_files, dirty, reachable, nested })
 }
 
 /// What poo knows about the checkout an item belongs to.
@@ -1486,7 +1505,7 @@ fn safeguards_for(cfg: &Config, rule: &Rule, action: ActionKind, command: Option
                 v.push(if b.rescue_branches {
                     "Saves detached commits to a poo/ branch first".to_string()
                 } else {
-                    "Leaves detached commits to the reflog (backup.rescue_branches is off)".to_string()
+                    "Loses detached commits (backup.rescue_branches is off; they dangle until git gc)".to_string()
                 });
             }
             if raw.meta.get("merged").and_then(|x| x.as_bool()) == Some(true) {

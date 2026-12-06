@@ -425,7 +425,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("scan.max_depth / scan.exclude / scan.min_item_bytes / scan.fresh_seconds / scan.cache_minutes", "How deep and where poo walks, the smallest item shown, how long a report is reused before it updates from the file-change journal, and how long it is reused when a full walk would be needed."),
     ("backup.config_files", "Copy small ignored files (.env, Local.xcconfig) before removing a worktree (default on)."),
     ("backup.max_file_bytes / backup.max_total_bytes", "Largest file and most per worktree copied (1 MB / 50 MB)."),
-    ("backup.stash_dirty", "Stash uncommitted work before an --include-in-use worktree removal (default on; off refuses)."),
+    ("backup.stash_dirty", "Stash uncommitted work before an --include-in-use worktree removal (default on; off refuses it, except --dangerously-include-protected, which discards the work)."),
     ("backup.rescue_branches", "Save detached commits to a poo/ branch before removing (default on)."),
     ("backup.use_trash", "Move deleted folders to the Trash instead of deleting (default off)."),
     ("backup.max_backup_bytes", "Budget for file backups; the oldest go first (default 2 GB)."),
