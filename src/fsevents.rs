@@ -65,10 +65,12 @@ mod imp {
         rescan_dirs: Vec<PathBuf>,
         lost: bool,
         done: bool,
+        /// Events after this id are left for the next replay: see `changes_since`.
+        until: u64,
         sender: Option<Sender<Vec<PathBuf>>>,
     }
 
-    extern "C" fn callback(_s: FSEventStreamRef, info: *mut c_void, n: usize, paths: *mut c_void, flags: *const u32, _ids: *const u64) {
+    extern "C" fn callback(_s: FSEventStreamRef, info: *mut c_void, n: usize, paths: *mut c_void, flags: *const u32, ids: *const u64) {
         let st = unsafe { &mut *(info as *mut State) };
         let paths = paths as *const *const c_char;
         let mut batch = Vec::with_capacity(n);
@@ -79,6 +81,9 @@ mod imp {
             if f & HISTORY_DONE != 0 {
                 st.done = true;
                 unsafe { CFRunLoopStop(CFRunLoopGetCurrent()) };
+                continue;
+            }
+            if unsafe { *ids.add(i) } > st.until {
                 continue;
             }
             if f & (USER_DROPPED | KERNEL_DROPPED | IDS_WRAPPED | ROOT_CHANGED) != 0 {
@@ -128,10 +133,13 @@ mod imp {
         pub lost: bool,
     }
 
-    /// Changed folders under `roots` since event `since`. None when the replay does not
-    /// finish in time.
-    pub fn changes_since(roots: &[PathBuf], since: u64, timeout: Duration) -> Option<Changes> {
-        let mut st = State { paths: vec![], rescan_dirs: vec![], lost: false, done: false, sender: None };
+    /// Changed folders under `roots` between events `since` and `until`. None when the
+    /// replay does not finish in time. Live events past `until` are skipped: the caller
+    /// replays from `until` next time, and a burst of them (the reaper erasing the
+    /// graveyard right after a clean) overflows the stream with drop markers that would
+    /// otherwise force a full scan.
+    pub fn changes_since(roots: &[PathBuf], since: u64, until: u64, timeout: Duration) -> Option<Changes> {
+        let mut st = State { paths: vec![], rescan_dirs: vec![], lost: false, done: false, until, sender: None };
         let s = make_stream(roots, since, 0.0, &mut st as *mut State)?;
         unsafe {
             FSEventStreamScheduleWithRunLoop(s, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
@@ -154,7 +162,7 @@ mod imp {
 
     /// Streams batches of changed folders forever (until the process exits).
     pub fn watch(roots: &[PathBuf], latency: f64, tx: Sender<Vec<PathBuf>>) -> bool {
-        let st = Box::into_raw(Box::new(State { paths: vec![], rescan_dirs: vec![], lost: false, done: false, sender: Some(tx) }));
+        let st = Box::into_raw(Box::new(State { paths: vec![], rescan_dirs: vec![], lost: false, done: false, until: u64::MAX, sender: Some(tx) }));
         let Some(s) = make_stream(roots, SINCE_NOW, latency, st) else { return false };
         unsafe {
             FSEventStreamScheduleWithRunLoop(s, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
@@ -182,7 +190,7 @@ pub fn current_id() -> u64 {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn changes_since(_: &[std::path::PathBuf], _: u64, _: std::time::Duration) -> Option<Changes> {
+pub fn changes_since(_: &[std::path::PathBuf], _: u64, _: u64, _: std::time::Duration) -> Option<Changes> {
     None
 }
 

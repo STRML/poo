@@ -1775,7 +1775,7 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     let since = idx.event_id;
     let wroots = watch_roots(&roots);
     let (changes, all_candidates, cheap_base, procs_list) = std::thread::scope(|s| {
-        let replay = s.spawn(|| crate::fsevents::changes_since(&wroots, since, std::time::Duration::from_secs(20)));
+        let replay = s.spawn(|| crate::fsevents::changes_since(&wroots, since, new_id, std::time::Duration::from_secs(20)));
         let candidates = path_candidates(cat);
         let cheap = cheap_providers_except_simulators(cat);
         let procs_list = procs::list();
