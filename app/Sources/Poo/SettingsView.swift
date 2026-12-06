@@ -77,7 +77,7 @@ struct GeneralSettings: View {
                     AppPrefsSync.write("updates.auto", on)
                 }))
                     .disabled(!updater.enabled || !updater.automaticallyChecks)
-                Text("Updates the app and its bundled poo CLI together.").textStyle(.caption).foregroundStyle(.secondary)
+                Text("Poo checks every few hours and installs updates while you're away, with nothing to click. The app and its poo CLI update together.").textStyle(.caption).foregroundStyle(.secondary)
                 if let s = updater.status { Text(s).textStyle(.caption).foregroundStyle(.secondary) }
             }
             Section("App") {

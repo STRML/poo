@@ -388,10 +388,15 @@ enum LaunchFlow {
         if args.contains(where: { $0.hasPrefix("--preview-cleaning") }) { openWindow(id: "cleaning-preview") }
         if !Onboarding.isDone {
             openWindow(id: "onboarding")
-        } else if args.contains("--window") || !AppDelegate.showInMenuBar {
+        }
+        // Relaunched by a background update: come back as it was, without taking focus
+        // from whatever you are doing.
+        let afterUpdate = UserDefaults.standard.string(forKey: Updater.relaunchKey)
+        UserDefaults.standard.removeObject(forKey: Updater.relaunchKey)
+        if Onboarding.isDone, args.contains("--window") || !AppDelegate.showInMenuBar || afterUpdate == "window" {
             openWindow(id: "main")
         }
-        NSApp.activate(ignoringOtherApps: true)
+        if afterUpdate == nil { NSApp.activate(ignoringOtherApps: true) }
     }
 }
 

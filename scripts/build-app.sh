@@ -79,7 +79,7 @@ if [ -n "$SPARKLE_PUBLIC_KEY" ]; then
   <key>SUPublicEDKey</key><string>$SPARKLE_PUBLIC_KEY</string>
   <key>SUEnableAutomaticChecks</key><true/>
   <key>SUAutomaticallyUpdate</key><true/>
-  <key>SUScheduledCheckInterval</key><integer>86400</integer>"
+  <key>SUScheduledCheckInterval</key><integer>21600</integer>"
 else
   echo "==> no SPARKLE_PUBLIC_KEY: this build will not update itself"
 fi

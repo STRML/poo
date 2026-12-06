@@ -52,6 +52,7 @@ enum Onboarding {
 /// underneath from the first second, so the last step shows real numbers.
 struct OnboardingView: View {
     @Environment(Store.self) private var store
+    @Environment(Updater.self) private var updater
     @Environment(Navigation.self) private var nav
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
@@ -613,6 +614,10 @@ struct OnboardingView: View {
                     .card()
                     .frame(maxWidth: 400)
                 }
+                toggleRow("arrow.down.circle", "Keep Poo up to date (recommended)", "New versions install on their own while you're away. Nothing to click.",
+                          Binding(get: { autoUpdate }, set: { setAutoUpdate($0) }))
+                    .card()
+                    .frame(maxWidth: 400)
                 Spacer(minLength: 0)
                 HStack(spacing: 12) {
                     Button("Done") { finish(review: false) }
@@ -639,6 +644,24 @@ struct OnboardingView: View {
             ScanProgressView()
         } else {
             firstLookFailed
+        }
+    }
+
+    /// Checks and installs together: one switch for "updates happen on their own".
+    private var autoUpdate: Bool {
+        !updater.enabled || (updater.automaticallyChecks && updater.automaticallyDownloads)
+    }
+
+    private func setAutoUpdate(_ on: Bool) {
+        if updater.enabled {
+            updater.automaticallyChecks = on
+            updater.automaticallyDownloads = on
+        }
+        let v = on ? "true" : "false"
+        // One after the other: two writers at once could lose one of the keys.
+        Task {
+            _ = try? await PooCLI.run(["config", "set", "updates.check", v])
+            _ = try? await PooCLI.run(["config", "set", "updates.auto", v])
         }
     }
 
