@@ -529,6 +529,8 @@ fn delete_path(p: &Path, contents_only: bool, background: bool, bytes: u64) -> R
                 Some(e) => Err(format!("moved to the graveyard but erasing failed: {}", e)),
             }
         }
+        // Gone between the check and the move: not something this clean freed.
+        Err(_) if std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => Err(GONE.into()),
         Err(_) => crate::delete::erase(p, false).map(|_| false),
     }
 }
