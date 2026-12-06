@@ -410,6 +410,18 @@ fn run_lock_path() -> PathBuf {
 }
 
 impl RunLock {
+    /// True when another process currently holds the run lock (non-blocking check).
+    pub fn is_busy() -> bool {
+        use std::os::unix::io::AsRawFd;
+        let Ok(f) = std::fs::OpenOptions::new().read(true).open(run_lock_path()) else {
+            return false;
+        };
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+            return true;
+        }
+        false
+    }
+
     /// Takes the lock if nobody holds it.
     pub fn try_acquire(actor: &str) -> Option<RunLock> {
         use std::io::{Seek, Write};

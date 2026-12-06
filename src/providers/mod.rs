@@ -13,38 +13,62 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 /// An item before classification. Saved in the scan index for incremental rescans.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Raw {
     pub path: PathBuf,
     pub name: String,
     pub rule: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sized: Option<(Sized, Vec<Child>)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_used: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<Tier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub orphan: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<ActionKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub meta: BTreeMap<String, Value>,
     /// Not a filesystem path (docker://, simruntime://).
+    #[serde(default, skip_serializing_if = "is_false")]
     pub is_virtual: bool,
     /// Bytes counted elsewhere but freed together with this item.
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub nested_bytes: u64,
     #[serde(skip)]
     pub exclude: HashSet<PathBuf>,
     /// Where it came from: walk, ignored, global, provider, slow, worktree.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub origin: String,
     /// Sized without its claimed descendants, so nested items are not double counted.
+    #[serde(default, skip_serializing_if = "is_false")]
     pub disjoint: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub risks: Vec<crate::model::Risk>,
     /// Shown and sized, never cleaned by poo (its owner manages it).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub report_only: bool,
 }
 

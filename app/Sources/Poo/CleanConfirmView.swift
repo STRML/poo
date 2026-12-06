@@ -23,19 +23,30 @@ struct CleanConfirmView: View {
     @State private var mode: CleanMode = .safe
     @State private var dangerAck = false
     @State private var session: CleanSession?
+    @State private var sortedList: [Item] = []
+    @State private var neededMode: CleanMode = .safe
+    @State private var allowedItems: [Item] = []
+    @State private var allowedIDs: Set<String> = []
+    @State private var totalBytes: UInt64 = 0
+    @State private var summaryLines: [SafeguardSummary.Line] = []
     var onShowBackups: (() -> Void)? = nil
 
-    /// Biggest first, so what matters most is on top.
-    private var list: [Item] {
+    private func recomputeList() {
         var all = items ?? plan?.items ?? []
         if let areas { all = all.filter { areas.contains(AreaSummary.key($0)) } }
-        return all.sorted { $0.total_bytes > $1.total_bytes }
+        let sorted = all.sorted { $0.total_bytes > $1.total_bytes }
+        sortedList = sorted
+        neededMode = CleanMode.needed(for: sorted)
+        recomputeAllowed()
     }
-    private var needed: CleanMode { CleanMode.needed(for: list) }
-    private var allowed: [Item] {
-        list.filter { i in (i.risks ?? []).allSatisfy { r in (r.mode ?? .safe).rank <= mode.rank } }
+
+    private func recomputeAllowed() {
+        let ok = sortedList.filter { i in (i.risks ?? []).allSatisfy { r in (r.mode ?? .safe).rank <= mode.rank } }
+        allowedItems = ok
+        allowedIDs = Set(ok.map(\.id))
+        totalBytes = ok.reduce(0) { $0 + $1.total_bytes }
+        summaryLines = SafeguardSummary.lines(for: ok)
     }
-    private var total: UInt64 { allowed.reduce(0) { $0 + $1.total_bytes } }
 
     private var title: String {
         if let areas {
@@ -75,11 +86,10 @@ struct CleanConfirmView: View {
                     Button("Try Again") { Task { await loadPlan() } }
                 }
                 .frame(maxWidth: .infinity, minHeight: 160)
-            } else if list.isEmpty {
+            } else if sortedList.isEmpty {
                 Text("Nothing to clean.").foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 120)
             } else {
-                let allowedIDs = Set(allowed.map(\.id))
-                List(list) { i in
+                List(sortedList) { i in
                     let blocked = !allowedIDs.contains(i.id)
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
@@ -100,11 +110,11 @@ struct CleanConfirmView: View {
                     .textStyle(.body)
                 }
                 .frame(minHeight: 200)
-                WhatHappensView(items: allowed)
-                if needed != .safe {
+                WhatHappensView(lines: summaryLines)
+                if neededMode != .safe {
                     VStack(alignment: .leading, spacing: 6) {
                         Picker("Include", selection: $mode) {
-                            ForEach(CleanMode.allCases.filter { $0.rank <= needed.rank }) { m in
+                            ForEach(CleanMode.allCases.filter { $0.rank <= neededMode.rank }) { m in
                                 Text(m.label).tag(m)
                             }
                         }
@@ -119,23 +129,32 @@ struct CleanConfirmView: View {
                 }
             }
             HStack {
-                Text("\(allowed.count) of \(list.count) items · \(Fmt.bytes(total))").foregroundStyle(.secondary)
+                Text("\(allowedItems.count) of \(sortedList.count) items · \(Fmt.bytes(totalBytes))").foregroundStyle(.secondary)
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Clean \(Fmt.bytes(total))", role: .destructive) {
+                Button("Clean \(Fmt.bytes(totalBytes))", role: .destructive) {
                     // Clean exactly what was reviewed, in the chosen mode.
-                    let s = store.startClean(allowed, mode: mode)
+                    let s = store.startClean(allowedItems, mode: mode)
                     if let onStart { onStart(s); dismiss() } else { session = s }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(allowed.isEmpty || store.busy || (mode == .dangerous && !dangerAck))
+                .disabled(allowedItems.isEmpty || store.busy || (mode == .dangerous && !dangerAck))
             }
         }
         .padding(20)
         .scaledFrame(width: 620)
+        .onChange(of: mode) { _, _ in recomputeAllowed() }
         .task {
-            if let initialMode, initialMode != .dangerous { mode = initialMode.rank <= needed.rank ? initialMode : needed }
+            recomputeList()
+            applyInitialMode()
             await loadPlan()
+        }
+    }
+
+    private func applyInitialMode() {
+        if let initialMode, initialMode != .dangerous {
+            mode = initialMode.rank <= neededMode.rank ? initialMode : neededMode
+            recomputeAllowed()
         }
     }
 
@@ -145,6 +164,8 @@ struct CleanConfirmView: View {
         planError = nil
         do {
             plan = try await store.plan(planID, free: free, bucket: bucket)
+            recomputeList()
+            applyInitialMode()
         } catch {
             planError = error.localizedDescription
         }
@@ -154,7 +175,15 @@ struct CleanConfirmView: View {
 
 /// "What happens": what poo backs up, keeps or deletes, aggregated across the items.
 struct WhatHappensView: View {
-    var items: [Item]
+    var lines: [SafeguardSummary.Line]
+
+    init(lines: [SafeguardSummary.Line]) {
+        self.lines = lines
+    }
+
+    init(items: [Item]) {
+        self.lines = SafeguardSummary.lines(for: items)
+    }
 
     /// "Deleted permanently; comes back with: cargo build" → "Rebuild: cargo build"
     static func short(_ d: String) -> String {
@@ -165,7 +194,6 @@ struct WhatHappensView: View {
     }
 
     var body: some View {
-        let lines = SafeguardSummary.lines(for: items)
         // Say "deleted permanently" once instead of on every line.
         let anyDelete = lines.contains { $0.detail.hasPrefix("Deleted permanently") }
         VStack(alignment: .leading, spacing: 6) {
@@ -263,7 +291,31 @@ enum SafeguardSummary {
 
     /// Drops per-item counts ("Backs up 3 files" -> "Backs up files") so items group together.
     static func normalize(_ s: String) -> String {
-        var out = s.replacingOccurrences(of: #"\b\d+\s+"#, with: "", options: .regularExpression)
+        var out = ""
+        out.reserveCapacity(s.count)
+        let bytes = Array(s.utf8)
+        let n = bytes.count
+        var i = 0
+        let isWordByte = { (c: UInt8) -> Bool in
+            (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+        }
+        while i < n {
+            let b = bytes[i]
+            let prevWord = i > 0 && isWordByte(bytes[i - 1])
+            if !prevWord && b >= 48 && b <= 57 {
+                var j = i
+                while j < n && bytes[j] >= 48 && bytes[j] <= 57 { j += 1 }
+                if j < n && (bytes[j] == 32 || bytes[j] == 9) {
+                    while j < n && (bytes[j] == 32 || bytes[j] == 9) { j += 1 }
+                    i = j
+                    continue
+                }
+            }
+            let start = i
+            i += 1
+            while i < n && (bytes[i] & 0xC0) == 0x80 { i += 1 }
+            out.append(String(decoding: bytes[start..<i], as: UTF8.self))
+        }
         while out.hasSuffix(".") { out.removeLast() }
         return out
     }
