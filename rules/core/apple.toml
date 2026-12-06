@@ -632,7 +632,7 @@ stacks = ["macos"]
 paths = ["~/Library/Application Support/MobileSync/Backup"]
 each = true
 cost = "data"
-description = "Local iPhone and iPad backups. Shown for awareness; poo never deletes them."
+description = "Local iPhone and iPad backups: your data. poo keeps them unless you pass --dangerously-include-protected; manage them in Finder."
 
 # ---------------------------------------------------------------------------
 # Swift SDKs (cross compilation)

@@ -389,8 +389,9 @@ pub fn item_detail(i: &Item, rule: Option<&crate::catalog::Rule>) {
     }
     for g in &i.safeguards {
         // Data does not come back: no "restore" mark on it.
-        let mark = if i.cost == Cost::Data && g.contains("cannot bring it back") { st.note("!") } else { st.good("↺") };
-        kv(&st, "safe", &format!("{} {}", mark, g));
+        let lost = i.cost == Cost::Data && g.contains("cannot bring it back");
+        let mark = if lost { st.note("!") } else { st.good("↺") };
+        kv(&st, if lost { "note" } else { "safe" }, &format!("{} {}", mark, g));
     }
     kv(&st, "area", &format!("{} / {}", i.bucket, i.group));
     kv(&st, "rule", &st.dim(&i.rule));
