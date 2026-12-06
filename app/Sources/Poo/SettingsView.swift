@@ -11,13 +11,21 @@ struct SettingsView: View {
             GeneralSettings().tabItem { Label("General", systemImage: "gearshape") }.tag("general")
             MenuBarSettingsView().tabItem { Label("Menu Bar", systemImage: "menubar.rectangle") }.tag("menubar")
             CleaningSettings().tabItem { Label("Cleaning", systemImage: "slider.horizontal.3") }.tag("cleaning")
-            SafetySettings().tabItem { Label("Safety & backups", systemImage: "checkmark.shield") }.tag("safety")
+            SafetySettings().tabItem { Label("Safety & Backups", systemImage: "checkmark.shield") }.tag("safety")
             AutomationSettings().tabItem { Label("Automation", systemImage: "clock.arrow.2.circlepath") }.tag("automation")
             BucketSettings().tabItem { Label("Buckets", systemImage: "square.stack.3d.up") }.tag("buckets")
             RuleSettings().tabItem { Label("Rules", systemImage: "list.bullet.rectangle") }.tag("rules")
             AgentSettings().tabItem { Label("Agents", systemImage: "sparkles") }.tag("agents")
             ModSettings().tabItem { Label("Mods", systemImage: "puzzlepiece.extension") }.tag("mods")
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            // A setting the CLI refused: say so until dismissed, on whichever tab is open.
+            if let e = store.error {
+                ErrorBanner(message: e) { store.error = nil }
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.smooth, value: store.error)
         .task { await store.loadSettings() }
     }
 }
@@ -90,7 +98,7 @@ struct GeneralSettings: View {
                 .task { await store.loadTelemetry() }
             }
             Section {
-                Button("Rescan Now") { Task { await store.scan() } }
+                Button("Refresh Now") { Task { await store.scan() } }
                 Button("Open config.toml") { ConfigFile.openInEditor() }
                 Button("Open Config Folder") {
                     NSWorkspace.shared.open(ConfigFile.url.deletingLastPathComponent())
@@ -248,7 +256,10 @@ struct RuleSettings: View {
                 HStack(spacing: 6) {
                     ForEach(packs.prefix(30), id: \.tag) { p in
                         Toggle(isOn: Binding(get: { p.enabled > 0 }, set: { on in
-                            Task { await store.configure(["rules", on ? "enable" : "disable", "--tag", p.tag], rescan: true) }
+                            Task {
+                                await store.editRules(["rules", on ? "enable" : "disable", "--tag", p.tag],
+                                                      where: { ($0.tags ?? []).contains(p.tag) }) { $0.enabled = on }
+                            }
                         })) {
                             Text("\(p.tag) \(p.enabled)/\(p.total)").font(.caption)
                         }
@@ -261,7 +272,7 @@ struct RuleSettings: View {
             List(rules) { r in
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Toggle("", isOn: Binding(get: { r.enabled }, set: { on in
-                        Task { await store.configure(["rules", on ? "enable" : "disable", r.id], rescan: true) }
+                        Task { await store.editRules(["rules", on ? "enable" : "disable", r.id], where: { $0.id == r.id }) { $0.enabled = on } }
                     }))
                     .labelsHidden()
                     .accessibilityLabel(r.name)
@@ -277,7 +288,7 @@ struct RuleSettings: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .help(r.id)
                     Picker("Bucket", selection: Binding(get: { r.bucket }, set: { b in
-                        Task { await store.configure(["rules", "set", r.id, "bucket=\"\(b)\""], rescan: true) }
+                        Task { await store.editRules(["rules", "set", r.id, "bucket=\"\(b)\""], where: { $0.id == r.id }) { $0.bucket = b } }
                     })) {
                         ForEach(store.catalog?.buckets ?? []) { b in Text(b.name).tag(b.id) }
                     }
@@ -290,7 +301,7 @@ struct RuleSettings: View {
                             Text(r.warm_days == 0 ? "Default" : "\(r.warm_days)d")
                                 .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                             Stepper("Days", value: Binding(get: { r.warm_days }, set: { d in
-                                Task { await store.configure(["rules", "set", r.id, "warm_days=\(d)"], rescan: true) }
+                                Task { await store.editRules(["rules", "set", r.id, "warm_days=\(d)"], where: { $0.id == r.id }) { $0.warm_days = d } }
                             }), in: 0...365)
                             .labelsHidden()
                             .controlSize(.small)
@@ -380,7 +391,7 @@ struct AutomationSettings: View {
     private func scheduleMenu(_ e: ScheduleEntry) -> some View {
         Button("Run Now") {
             Task {
-                await store.configure(["schedule", "run", e.id], rescan: false)
+                await store.configure(["schedule", "run", e.id], failure: "Couldn't run that schedule")
                 await store.loadSchedules()
                 await store.reloadCachedReport()
             }
@@ -428,12 +439,12 @@ struct AgentSettings: View {
                         Label(t.mcp_registered ? "MCP" : "No MCP", systemImage: t.mcp_registered ? "checkmark.circle.fill" : "circle")
                             .foregroundStyle(t.mcp_registered ? .green : .secondary)
                         Button(t.skill_current && t.mcp_registered ? "Reinstall" : "Install") {
-                            Task { await store.configure(["integration", "install", t.id]) }
+                            Task { await store.configure(["integration", "install", t.id], failure: "Couldn't install it") }
                         }
                     }
                     .font(.callout)
                 }
-                Button("Install for All Agents") { Task { await store.configure(["integration", "install", "all"]) } }
+                Button("Install for All Agents") { Task { await store.configure(["integration", "install", "all"], failure: "Couldn't install it") } }
             }
             HooksSection()
             Section("Let your agent configure Poo") {

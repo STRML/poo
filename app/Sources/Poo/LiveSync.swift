@@ -205,9 +205,9 @@ final class LiveSync {
         case .report:
             store.pendingChanges = false
             Task { await store.reloadCachedReport() }
-        case .error(let m):
+        case .error:
+            // `poo watch` keeps going after a failed scan; the next one catches up.
             store.pendingChanges = false
-            store.watchNote = m
         }
     }
 }

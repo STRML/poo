@@ -36,8 +36,8 @@ struct MenuBarView: View {
             } else {
                 Divider()
                 VStack(spacing: 10) {
-                    Label(store.error == nil ? "No scan yet" : "The scan didn't finish",
-                          systemImage: store.error == nil ? "internaldrive" : "exclamationmark.triangle")
+                    Label(store.scanError == nil ? "No scan yet" : "The scan didn't finish",
+                          systemImage: store.scanError == nil ? "internaldrive" : "exclamationmark.triangle")
                         .font(.headline)
                         .foregroundStyle(.secondary)
                     Button("Scan Now") { Task { await store.scan() } }
@@ -45,13 +45,13 @@ struct MenuBarView: View {
                 }
                 .frame(maxWidth: .infinity, minHeight: 110)
             }
-            if let e = store.error {
+            if let e = store.shownError {
                 Divider()
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
                     Text(e).lineLimit(2).truncationMode(.middle)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    Button { store.error = nil } label: { Image(systemName: "xmark") }
+                    Button { store.dismissErrors() } label: { Image(systemName: "xmark") }
                         .buttonStyle(.borderless)
                         .accessibilityLabel("Dismiss")
                 }

@@ -18,6 +18,8 @@ struct CleanConfirmView: View {
     var onStart: ((CleanSession) -> Void)? = nil
     @State private var plan: PlanResult?
     @State private var loading = true
+    /// Why the plan couldn't be prepared.
+    @State private var planError: String?
     @State private var mode: CleanMode = .safe
     @State private var dangerAck = false
     @State private var session: CleanSession?
@@ -61,6 +63,18 @@ struct CleanConfirmView: View {
             }
             if loading && items == nil {
                 ProgressView().frame(maxWidth: .infinity, minHeight: 200)
+            } else if let planError {
+                VStack(spacing: 8) {
+                    Label("Couldn't prepare this cleanup.", systemImage: "exclamationmark.triangle")
+                        .font(.headline)
+                    Text(planError)
+                        .font(.callout).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Try Again") { Task { await loadPlan() } }
+                }
+                .frame(maxWidth: .infinity, minHeight: 160)
             } else if list.isEmpty {
                 Text("Nothing to clean.").foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 120)
             } else {
@@ -120,11 +134,20 @@ struct CleanConfirmView: View {
         .frame(width: 620)
         .task {
             if let initialMode, initialMode != .dangerous { mode = initialMode.rank <= needed.rank ? initialMode : needed }
-            if items == nil, let planID {
-                plan = await store.plan(planID, free: free, bucket: bucket)
-            }
-            loading = false
+            await loadPlan()
         }
+    }
+
+    private func loadPlan() async {
+        guard items == nil, let planID else { loading = false; return }
+        loading = true
+        planError = nil
+        do {
+            plan = try await store.plan(planID, free: free, bucket: bucket)
+        } catch {
+            planError = error.localizedDescription
+        }
+        loading = false
     }
 }
 

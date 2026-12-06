@@ -97,9 +97,9 @@ struct NoReportView: View {
             ScanProgressView()
         } else {
             ContentUnavailableView {
-                Label(store.error == nil ? "No scan yet" : "The scan didn't finish", systemImage: "internaldrive")
+                Label(store.scanError == nil ? "No scan yet" : "The scan didn't finish", systemImage: "internaldrive")
             } description: {
-                Text(store.error ?? "Poo looks at your dev folders and tool caches. Nothing is cleaned without your review.")
+                Text(store.scanError ?? "Poo looks at your dev folders and tool caches.")
             } actions: {
                 Button("Scan Now") { Task { await store.scan() } }
                     .buttonStyle(.borderedProminent)
