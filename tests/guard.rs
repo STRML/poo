@@ -6,16 +6,15 @@
 
 use poo::config::Schedule;
 use std::path::Path;
-use std::process::Command;
 
 /// A cache folder with one file, last used `days` ago.
 fn cache(dir: &Path, days: u32) {
     std::fs::create_dir_all(dir).unwrap();
     std::fs::write(dir.join("blob"), vec![7u8; 2_000_000]).unwrap();
-    let when = Command::new("date").args(["-v", &format!("-{}d", days), "+%Y%m%d%H%M"]).output().unwrap();
-    let stamp = String::from_utf8_lossy(&when.stdout).trim().to_string();
+    // std, not `date -v`: that flag is BSD-only and the Linux CI has GNU date.
+    let when = std::time::SystemTime::now() - std::time::Duration::from_secs(days as u64 * 86_400);
     for p in [dir.join("blob"), dir.to_path_buf()] {
-        assert!(Command::new("touch").args(["-t", &stamp]).arg(&p).status().unwrap().success());
+        std::fs::File::open(&p).unwrap().set_times(std::fs::FileTimes::new().set_accessed(when).set_modified(when)).unwrap();
     }
 }
 
