@@ -1813,13 +1813,16 @@ impl SlowRun {
 fn brew_signature() -> String {
     let Some(brew) = crate::util::which("brew") else { return String::new() };
     let Some(prefix) = brew.parent().and_then(|b| b.parent()) else { return String::new() };
-    let mut sig: Vec<(String, i64)> = vec![];
+    use std::os::unix::fs::MetadataExt;
+    // Nanoseconds: an install in the same second as the last scan still changes it.
+    let stamp = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| (m.mtime(), m.mtime_nsec()));
+    let mut sig: Vec<(String, (i64, i64))> = vec![];
     for d in ["Cellar", "Caskroom"] {
         let dir = prefix.join(d);
-        let Ok(md) = std::fs::symlink_metadata(&dir) else { continue };
-        use std::os::unix::fs::MetadataExt;
-        sig.push((d.to_string(), md.mtime()));
-        let mut es: Vec<(String, i64)> = read_entries_lite(&dir).into_iter().map(|e| (format!("{}/{}", d, e.name), e.mtime)).collect();
+        let Some(t) = stamp(&dir) else { continue };
+        sig.push((d.to_string(), t));
+        let mut es: Vec<(String, (i64, i64))> =
+            read_entries_lite(&dir).into_iter().filter_map(|e| Some((format!("{}/{}", d, e.name), stamp(&e.path)?))).collect();
         es.sort();
         sig.extend(es);
     }
