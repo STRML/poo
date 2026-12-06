@@ -920,7 +920,16 @@ fn perform(item: &Item, cat: &Catalog, opts: &CleanOptions, notes: &mut Vec<Stri
             let argv = command_argv(item).ok_or("no command")?;
             let timeout = cat.rule(&item.rule).map_or(600, |r| r.timeout_secs);
             let before = measure(item);
-            match crate::util::run_probe(&argv, None, timeout) {
+            let probe = crate::util::run_probe(&argv, None, timeout);
+            // A simulator runtime removed outside poo (Xcode, another clean) since the scan.
+            if !matches!(probe, crate::util::Probe::Yes) {
+                if let Some(id) = item.path.strip_prefix("simruntime://") {
+                    if crate::providers::simulator_runtime_exists(id) == Some(false) {
+                        return Err(GONE.into());
+                    }
+                }
+            }
+            match probe {
                 crate::util::Probe::Yes => {}
                 crate::util::Probe::No(msg) if msg.is_empty() => return Err(format!("`{}` failed", shown(&argv))),
                 crate::util::Probe::No(msg) => return Err(format!("`{}` failed: {}", shown(&argv), msg)),

@@ -190,7 +190,12 @@ pub fn make_plan(ctx: &Ctx, r: &Report, id: &str, target: Option<u64>, f: &Filte
 /// Removes cleaned items from the cached report so follow-up commands stay accurate.
 pub fn forget_cleaned(ctx: &Ctx, r: &mut Report, res: &crate::clean::CleanResult) {
     let gone: std::collections::HashSet<&str> =
-        res.results.iter().filter(|x| x.status == "cleaned").map(|x| x.path.as_str()).collect();
+        res.results
+            .iter()
+            // Already gone (removed outside poo since the scan) is just as gone: never offer it again.
+            .filter(|x| x.status == "cleaned" || x.reason.as_deref() == Some(crate::clean::GONE))
+            .map(|x| x.path.as_str())
+            .collect();
     if gone.is_empty() {
         return;
     }

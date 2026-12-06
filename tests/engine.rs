@@ -203,6 +203,31 @@ recommend = "Manage it in Fake.app"
     let rt_rule = cat.rule("simulator.runtimes").unwrap();
     assert_eq!(rt_rule.tier, Some(Tier::Review));
 
+    // #19: simctl keeps listing a runtime (with its size) while macOS deletes it, and one
+    // whose image is gone: neither is offered. One removed since the scan is already gone,
+    // not a failed clean.
+    let img = home.join("runtime-image");
+    std::fs::create_dir_all(&img).unwrap();
+    let rt = |state: &str, path: &str| {
+        serde_json::json!({"runtimeIdentifier": "r", "version": "27.2", "build": "24B1", "sizeBytes": 8_000_000_000u64,
+            "deletable": true, "platformIdentifier": "com.apple.platform.iphonesimulator", "state": state, "path": path})
+    };
+    let list = serde_json::json!({
+        "ok": rt("Ready", &img.to_string_lossy()),
+        "deleting": rt("Deleting", &img.to_string_lossy()),
+        "vanished": rt("Ready", &img.join("missing").to_string_lossy()),
+    });
+    std::fs::write(home.join("runtimes.json"), list.to_string()).unwrap();
+    script(&bin, "xcrun", "if [ \"$3\" = list ]; then cat \"$HOME/runtimes.json\"; else echo 'No runtime with that identifier' >&2; exit 1; fi");
+    let offered: Vec<String> = poo::providers::simulator_runtimes(rt_rule, None).iter().map(|r| r.path.to_string_lossy().to_string()).collect();
+    assert_eq!(offered, vec!["simruntime://ok"]);
+    assert_eq!(poo::providers::simulator_runtime_exists("vanished"), Some(false));
+    assert_eq!(poo::providers::simulator_runtime_exists("ok"), Some(true));
+    let mut vanished = item("simruntime://vanished", ActionKind::Command, Some(vec!["xcrun".into(), "simctl".into(), "runtime".into(), "delete".into(), "vanished".into()]));
+    vanished.rule = "simulator.runtimes".into();
+    let res = clean::clean(&[vanished], &cat, &real);
+    assert_eq!(res.results[0].reason.as_deref(), Some(clean::GONE), "{:?}", res.results[0]);
+
     // C18: every saved report adds a growth sample.
     scan::save_report(&report).unwrap();
     assert_eq!(poo::growth::load().len(), 1);

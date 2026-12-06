@@ -449,6 +449,28 @@ pub fn simulator_devices(rule: &Rule, devices: Option<&Value>) -> Vec<Raw> {
     out
 }
 
+/// A runtime simctl still lists can already be gone: one being deleted stays in the list
+/// (with its size) until macOS finishes, and its disk image may no longer exist. Offering
+/// it again would fail with "does not exist".
+fn runtime_present(r: &Value) -> bool {
+    let state = r.get("state").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+    if state.contains("delet") {
+        return false;
+    }
+    match r.get("path").and_then(|v| v.as_str()) {
+        Some(p) if !p.is_empty() => std::path::Path::new(p).exists(),
+        _ => true,
+    }
+}
+
+/// Whether simctl still has runtime `id` on disk, asked now. `None` when simctl does not
+/// answer.
+pub fn simulator_runtime_exists(id: &str) -> Option<bool> {
+    let out = run_capture(&["xcrun", "simctl", "runtime", "list", "-j"], 30)?;
+    let v = serde_json::from_str::<Value>(&out).ok()?;
+    Some(v.get(id).is_some_and(runtime_present))
+}
+
 pub fn simulator_runtimes(rule: &Rule, devices: Option<&Value>) -> Vec<Raw> {
     if which("xcrun").is_none() {
         return vec![];
@@ -467,6 +489,9 @@ pub fn simulator_runtimes(rule: &Rule, devices: Option<&Value>) -> Vec<Raw> {
         .unwrap_or_default();
     let mut list = vec![];
     for (id, r) in v.as_object().into_iter().flatten() {
+        if !runtime_present(r) {
+            continue;
+        }
         let rid = r.get("runtimeIdentifier").and_then(|v| v.as_str()).unwrap_or_default();
         let version = r.get("version").and_then(|v| v.as_str()).unwrap_or_default();
         let bytes = r.get("sizeBytes").and_then(|v| v.as_u64()).unwrap_or(0);
