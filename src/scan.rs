@@ -479,7 +479,7 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
     let mut roots: Vec<PathBuf> = opts.roots.clone().unwrap_or(cfg_roots);
     if opts.roots.is_none() {
         if detected {
-            warnings.push("no roots configured; using detected folders (run `poo roots add <path>`)".into());
+            warnings.push(cfg.detected_roots_note());
         }
         roots.extend(cat.roots.iter().map(|r| expand(r)).filter(|p| p.is_dir()));
     }
@@ -2102,7 +2102,7 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     trace(&started, "worktrees");
     warnings.extend(access_warnings(cat));
     if detected {
-        warnings.push("no roots configured; using detected folders (run `poo roots add <path>`)".into());
+        warnings.push(cfg.detected_roots_note());
     }
     let remeasured: HashSet<PathBuf> = dirty.iter().cloned().collect();
     let live: HashSet<PathBuf> = raws.iter().filter(|r| !r.is_virtual).map(|r| r.path.clone()).collect();

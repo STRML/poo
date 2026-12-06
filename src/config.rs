@@ -507,7 +507,20 @@ impl Config {
                 .collect();
             return (roots, false);
         }
-        (detect_roots(), true)
+        // Folders turned down in `poo setup` are in scan.exclude: never walked.
+        let excluded: Vec<PathBuf> = self.scan.exclude.iter().map(|x| expand(x)).map(|p| std::fs::canonicalize(&p).unwrap_or(p)).collect();
+        (detect_roots().into_iter().filter(|r| !excluded.contains(r)).collect(), true)
+    }
+
+    /// The note a scan carries while no roots are configured: which folders it walked
+    /// and how to choose.
+    pub fn detected_roots_note(&self) -> String {
+        let (roots, _) = self.effective_roots();
+        if roots.is_empty() {
+            return "No dev folders to walk. Add the folder that holds your projects with `poo roots add ~/dev`, or run `poo setup`.".into();
+        }
+        let list = roots.iter().map(|r| crate::util::tilde(r)).collect::<Vec<_>>().join(", ");
+        format!("poo walks the dev folders it found: {}. Choose yours with `poo setup` (or have your coding agent run `poo setup --agent`).", list)
     }
 
     pub fn policy_for(&self, project: &str) -> ProjectPolicy {

@@ -56,6 +56,65 @@ fn unknown_command_suggests_the_close_one() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("'ls'"));
 }
 
+fn poo_in(home: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_poo"))
+        .args(args)
+        .env("HOME", home)
+        .env("POO_HOME", home.join(".poo"))
+        .env("POO_NO_UPDATE_CHECK", "1")
+        .env("POO_AGENT", "0")
+        .env("COLUMNS", "80")
+        .output()
+        .unwrap()
+}
+
+fn usage_error(o: &std::process::Output) -> String {
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert_eq!(o.status.code(), Some(2), "{}", err);
+    err
+}
+
+#[test]
+fn typos_in_ids_fail_with_the_close_one() {
+    let err = usage_error(&poo(&["integration", "install", "claud", "--text"], "80"));
+    assert!(err.contains("unknown agent `claud`; did you mean `claude`?") && err.contains("hint: agents: claude, codex"), "{}", err);
+    let err = usage_error(&poo(&["hooks", "install", "codx", "--text"], "80"));
+    assert!(err.contains("did you mean `codex`?"), "{}", err);
+    let err = usage_error(&poo(&["mods", "enable", "nope", "--text"], "80"));
+    assert!(err.contains("unknown mod `nope`") && err.contains("hint: mods: core"), "{}", err);
+    let err = usage_error(&poo(&["config", "set", "foo.bar", "1", "--text"], "80"));
+    assert!(err.contains("unknown setting `foo.bar`") && err.contains("poo config keys") && !err.contains("expected one of"), "{}", err);
+    let err = usage_error(&poo(&["config", "get", "safety.kep", "--text"], "80"));
+    assert!(err.contains("did you mean `safety.keep`?"), "{}", err);
+    let err = usage_error(&poo(&["roots", "add", "/no/such/poo/dir", "--text"], "80"));
+    assert!(err.contains("does not exist") && err.contains("hint: pass a folder"), "{}", err);
+    let err = usage_error(&poo(&["projects", "set", "/no/such/poo/dir", "stale", "--text"], "80"));
+    assert!(err.contains("does not exist"), "{}", err);
+    // An unknown backup is not found, not "needs --yes".
+    let o = poo(&["backups", "restore", "nope", "--text"], "80");
+    assert_eq!(o.status.code(), Some(3), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn folders_turned_down_in_setup_stay_out() {
+    let home = std::env::temp_dir().join(format!("poo-cli-roots-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("dev")).unwrap();
+    std::fs::create_dir_all(home.join(".poo/config")).unwrap();
+    let roots = |home: &std::path::Path| -> serde_json::Value { serde_json::from_slice(&poo_in(home, &["roots", "--json"]).stdout).unwrap() };
+    assert!(roots(&home)["roots"].as_array().unwrap().iter().any(|r| r.as_str().unwrap().ends_with("/dev")));
+    // What `poo setup` writes when ~/dev is turned down.
+    std::fs::write(home.join(".poo/config/config.toml"), "[scan]\nexclude = [\"~/dev\"]\n").unwrap();
+    assert_eq!(roots(&home)["roots"], serde_json::json!([]));
+    // Adding it on purpose takes it back out of the exclusions.
+    let o = poo_in(&home, &["roots", "add", "~/dev", "--json"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(roots(&home)["roots"].as_array().unwrap().iter().any(|r| r.as_str().unwrap().ends_with("/dev")));
+    let cfg = std::fs::read_to_string(home.join(".poo/config/config.toml")).unwrap();
+    assert!(!cfg.contains("exclude"), "{}", cfg);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 #[test]
 fn status_words_from_ls_work_as_tier_filters() {
     for t in ["unused", "in use", "in-use", "check-first", "cold"] {

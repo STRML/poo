@@ -776,13 +776,96 @@ fn emit(out: &Out, v: &Value) {
     }
 }
 
-/// A bucket id that does not exist is a typo, not an empty bucket.
-fn check_bucket(cat: &poo::catalog::Catalog, id: &str) -> R {
-    if cat.bucket(id).is_some() {
+/// Edit distance, for "did you mean".
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur.push((prev[j] + (ca != *cb) as usize).min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// The valid choice closest to a typo, if one is close enough to be what was meant.
+fn closest<'a>(typo: &str, valid: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let limit = (typo.chars().count() / 3).max(1);
+    valid.into_iter().map(|v| (distance(typo, v), v)).filter(|(d, _)| *d <= limit).min_by_key(|(d, _)| *d).map(|(_, v)| v)
+}
+
+/// An id that must be one of `valid`: a usage error naming the closest one and the list.
+fn unknown(what: &str, id: &str, valid: &[&str]) -> CliError {
+    let msg = match closest(id, valid.iter().copied()) {
+        Some(c) => format!("unknown {} `{}`; did you mean `{}`?", what, id, c),
+        None => format!("unknown {} `{}`", what, id),
+    };
+    CliError::new("usage", 2, msg).hint(format!("{}s: {}", what, valid.join(", ")))
+}
+
+fn check_id(what: &str, id: &str, valid: &[&str]) -> R {
+    if valid.contains(&id) {
+        Ok(())
+    } else {
+        Err(unknown(what, id, valid))
+    }
+}
+
+/// Every dotted setting: the leaves of the defaults plus the documented keys.
+fn setting_keys() -> Vec<String> {
+    fn walk(v: &Value, pre: &str, out: &mut Vec<String>) {
+        match v.as_object() {
+            Some(o) if !o.is_empty() => {
+                for (k, x) in o {
+                    walk(x, &if pre.is_empty() { k.clone() } else { format!("{}.{}", pre, k) }, out);
+                }
+            }
+            _ => out.push(pre.to_string()),
+        }
+    }
+    let mut out = vec![];
+    walk(&serde_json::to_value(poo::config::Config::default()).unwrap_or_default(), "", &mut out);
+    for (k, _) in poo::config::KEYS {
+        for part in k.split(" / ").filter(|p| !p.contains('<')) {
+            if !out.iter().any(|o| o == part) {
+                out.push(part.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// A setting name that does not exist is a typo: say which one was meant.
+fn check_setting(key: &str) -> R {
+    let keys = setting_keys();
+    // Maps take any key below them (a project path, a rule id).
+    let open = ["projects.", "rule_overrides.", "bucket_overrides.", "plan_overrides."];
+    if keys.iter().any(|k| k == key || k.starts_with(&format!("{}.", key))) || open.iter().any(|o| key.starts_with(o)) {
         return Ok(());
     }
+    let msg = match closest(key, keys.iter().map(|k| k.as_str())) {
+        Some(c) => format!("unknown setting `{}`; did you mean `{}`?", key, c),
+        None => format!("unknown setting `{}`", key),
+    };
+    Err(CliError::new("usage", 2, msg).hint("see `poo config keys`"))
+}
+
+/// A folder argument that has to exist: a usage error with an example otherwise.
+fn existing_dir(path: &str, example: &str) -> R {
+    let p = poo::util::expand(path);
+    if p.is_dir() {
+        return Ok(());
+    }
+    let what = if p.exists() { "is not a folder" } else { "does not exist" };
+    Err(CliError::new("usage", 2, format!("{} {}", path, what)).hint(format!("pass a folder, e.g. `{}`", example)))
+}
+
+/// A bucket id that does not exist is a typo, not an empty bucket.
+fn check_bucket(cat: &poo::catalog::Catalog, id: &str) -> R {
     let ids: Vec<&str> = cat.buckets.iter().map(|b| b.id.as_str()).collect();
-    Err(CliError::new("usage", 2, format!("unknown bucket `{}`", id)).hint(format!("buckets: {}", ids.join(", "))))
+    check_id("bucket", id, &ids)
 }
 
 fn filter(f: &FilterArgs, cat: &poo::catalog::Catalog) -> Result<Filter, CliError> {
@@ -1094,13 +1177,8 @@ fn real_main(cli: Cli) -> R {
             if out.json {
                 emit(&out, &ops::overview(&r));
             } else {
+                // With no roots chosen, the report's note names the folders it walked and points at `poo setup`.
                 render::overview(&r);
-                if ctx.cfg.setup.completed_at.is_none() && ctx.cfg.roots.is_empty() {
-                    println!();
-                    for l in render::wrap("Tip: run `poo setup` to choose your dev folders, or ask your coding agent to run `poo setup --agent`.", render::width(), 5) {
-                        println!("{}", l);
-                    }
-                }
             }
         }
         Cmd::Scan { root, no_providers, progress, full } => {
@@ -1252,7 +1330,8 @@ fn real_main(cli: Cli) -> R {
                 }
             }
             ProjectsCmd::Set { path, policy, note } => {
-                let pol = ProjectPolicy::parse(&policy).ok_or_else(|| CliError::new("usage", 2, "policy is active, stale, protected or auto"))?;
+                let pol = ProjectPolicy::parse(&policy).ok_or_else(|| CliError::new("usage", 2, format!("unknown policy `{}`", policy)).hint("active, stale, protected or auto"))?;
+                existing_dir(&path, "poo projects set ~/dev/app stale")?;
                 let cfg = ops::set_project_policy(&ctx.cfg, &path, pol, note)?;
                 save(&cfg, &out, &format!("{} is now {}", path, policy))?;
             }
@@ -1287,11 +1366,15 @@ fn real_main(cli: Cli) -> R {
                 }
             }
             RootsCmd::Add { path } => {
+                existing_dir(&path, "poo roots add ~/dev")?;
                 let cfg = ops::add_root(&ctx.cfg, &path)?;
                 save(&cfg, &out, &format!("added root {}", path))?;
             }
             RootsCmd::Rm { path } => {
-                let cfg = ops::remove_root(&ctx.cfg, &path)?;
+                let cfg = ops::remove_root(&ctx.cfg, &path).map_err(|e| {
+                    let (roots, _) = ctx.cfg.effective_roots();
+                    CliError::new("usage", 2, e.to_string()).hint(format!("roots: {}", roots.iter().map(|r| tilde(r)).collect::<Vec<_>>().join(", ")))
+                })?;
                 save(&cfg, &out, &format!("removed root {}", path))?;
             }
         },
@@ -1471,6 +1554,9 @@ fn real_main(cli: Cli) -> R {
                 }
             }
             ModsCmd::Path => println!("{}", poo::config::mods_dir().display()),
+            ModsCmd::Disable { id } | ModsCmd::Enable { id } if !ctx.cat.mods.iter().any(|m| m.id == id) => {
+                return Err(unknown("mod", &id, &ctx.cat.mods.iter().map(|m| m.id.as_str()).collect::<Vec<_>>()));
+            }
             ModsCmd::Disable { id } => {
                 let mut cfg = ctx.cfg.clone();
                 if !cfg.disabled_mods.contains(&id) {
@@ -1519,10 +1605,12 @@ fn real_main(cli: Cli) -> R {
                 }
             }
             ConfigCmd::Get { key } => {
+                check_setting(&key)?;
                 let v = serde_json::to_value(&ctx.cfg).unwrap_or_default();
                 let mut cur = &v;
                 for k in key.split('.') {
-                    cur = cur.get(k).ok_or_else(|| CliError::new("not_found", 3, format!("no config key `{}`", key)))?;
+                    // A known setting left unset (no default written out).
+                    cur = cur.get(k).unwrap_or(&Value::Null);
                 }
                 if out.json {
                     emit(&out, cur);
@@ -1531,18 +1619,22 @@ fn real_main(cli: Cli) -> R {
                 }
             }
             ConfigCmd::Set { key, value, yes } => {
+                check_setting(&key)?;
                 let cfg = ops::set_config_key(&ctx.cfg, &key, &value).map_err(|e| CliError::new("usage", 2, e.to_string()))?;
                 change_config(&ctx, &out, cfg, yes, &format!("{} = {}", key, value))?;
             }
             ConfigCmd::Add { key, values, yes } => {
+                check_setting(&key)?;
                 let cfg = ops::edit_config_list(&ctx.cfg, &ctx.cat, &key, &values, true).map_err(|e| CliError::new("usage", 2, e.to_string()))?;
                 change_config(&ctx, &out, cfg, yes, &format!("added {} to {}", values.join(", "), key))?;
             }
             ConfigCmd::Rm { key, values, yes } => {
+                check_setting(&key)?;
                 let cfg = ops::edit_config_list(&ctx.cfg, &ctx.cat, &key, &values, false).map_err(|e| CliError::new("usage", 2, e.to_string()))?;
                 change_config(&ctx, &out, cfg, yes, &format!("removed {} from {}", values.join(", "), key))?;
             }
             ConfigCmd::Unset { key, yes } => {
+                check_setting(&key)?;
                 let cfg = ops::unset_config_key(&ctx.cfg, &key).map_err(|e| CliError::new("usage", 2, e.to_string()))?;
                 change_config(&ctx, &out, cfg, yes, &format!("{} reset to its default", key))?;
             }
@@ -1650,6 +1742,9 @@ fn real_main(cli: Cli) -> R {
                 }
             }
             IntegrationCmd::Install { agent, skill_only, mcp_only, yes } => {
+                // A typo fails before anything is asked or written.
+                let targets = poo::agent::status();
+                check_id("agent", &agent, &targets.iter().map(|t| t.id).chain(["all"]).collect::<Vec<_>>())?;
                 agent_gate(yes, format!("installing the poo integration for {} edits that agent's own config files", agent))?;
                 let ids: Vec<String> = if agent == "all" {
                     poo::agent::status().into_iter().filter(|t| t.detected).map(|t| t.id.to_string()).collect()
@@ -1663,6 +1758,7 @@ fn real_main(cli: Cli) -> R {
                         Err(e) => log.push(format!("{}: failed: {}", id, e)),
                     }
                 }
+                let failed = log.iter().filter(|l| l.contains(": failed: ")).count();
                 if out.json {
                     emit(&out, &json!({"done": log}));
                 } else {
@@ -1670,8 +1766,12 @@ fn real_main(cli: Cli) -> R {
                         println!("{}", l);
                     }
                 }
+                if failed > 0 {
+                    return Err(CliError::new("partial", 6, format!("{} of the installs failed", failed)));
+                }
             }
             IntegrationCmd::Uninstall { agent } => {
+                check_id("agent", &agent, &poo::agent::status().iter().map(|t| t.id).collect::<Vec<_>>())?;
                 let done = poo::agent::uninstall(&agent)?;
                 if out.json {
                     emit(&out, &json!({"done": done}));
@@ -1765,6 +1865,7 @@ fn real_main(cli: Cli) -> R {
                 }
             }
             HooksCmd::Install { agent, yes } => {
+                check_id("agent", &agent, &["claude", "codex", "all"])?;
                 agent_gate(yes, format!("installing the {} hook makes poo clean a worktree's build output whenever that agent finishes there", agent))?;
                 let ids: Vec<&str> = if agent == "all" { poo::hooks::status().iter().filter(|t| t.detected).map(|t| t.id).collect() } else { vec![agent.as_str()] };
                 let mut done = vec![];
@@ -1774,6 +1875,7 @@ fn real_main(cli: Cli) -> R {
                 if out.json { emit(&out, &json!({"done": done})); } else { for d in done { println!("{}", d); } }
             }
             HooksCmd::Uninstall { agent } => {
+                check_id("agent", &agent, &["claude", "codex", "all"])?;
                 let ids: Vec<&str> = if agent == "all" { vec!["claude", "codex"] } else { vec![agent.as_str()] };
                 let mut done = vec![];
                 for id in ids {
@@ -2203,6 +2305,10 @@ fn backups_cmd(ctx: &Ctx, out: &Out, cmd: BackupsCmd) -> R {
             Ok(())
         }
         BackupsCmd::Restore { id, yes } => {
+            // An unknown id fails before asking for --yes.
+            if !backup::list().iter().any(|b| b.id == id) {
+                return Err(CliError::new("not_found", 3, format!("no backup `{}`", id)).hint("ids come from `poo backups`"));
+            }
             if !yes && !is_tty(0) {
                 return Err(CliError::new("needs_approval", 5, "restoring writes files into the original folder").hint("pass --yes"));
             }
@@ -2241,13 +2347,16 @@ fn human_setup(ctx: &mut Ctx) -> R {
     println!("Let's find your dev folders. poo walks these for build output, dependencies and worktrees.\n");
     let detected = poo::config::detect_roots();
     let mut roots: Vec<String> = vec![];
+    let mut refused: Vec<String> = vec![];
     for d in detected {
         let q = format!("Include {}?", tilde(&d));
         eprint!("{} [Y/n] ", q);
         let _ = std::io::stderr().flush();
         let mut s = String::new();
         let _ = std::io::stdin().read_line(&mut s);
-        if !matches!(s.trim().to_lowercase().as_str(), "n" | "no") {
+        if matches!(s.trim().to_lowercase().as_str(), "n" | "no") {
+            refused.push(tilde(&d));
+        } else {
             roots.push(tilde(&d));
         }
     }
@@ -2268,6 +2377,13 @@ fn human_setup(ctx: &mut Ctx) -> R {
         }
     }
     let mut cfg = ctx.cfg.clone();
+    // No roots means "walk what you detect": a folder turned down goes in scan.exclude so
+    // it stays out even then. `poo roots add` takes it back out.
+    for r in refused {
+        if !roots.contains(&r) && !cfg.scan.exclude.contains(&r) {
+            cfg.scan.exclude.push(r);
+        }
+    }
     cfg.roots = roots;
     cfg.setup.completed_at = Some(poo::util::now());
     cfg.setup.by = Some("poo setup".into());
@@ -2319,7 +2435,7 @@ fn grouped_help(cmd: &clap::Command) -> String {
 fn cli_command() -> clap::Command {
     let cmd = Cli::command();
     let groups = grouped_help(&cmd);
-    let template = format!("{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\nRun `poo` in a terminal for the interactive view; pipe it for JSON.\n\n{}\nOptions:\n{{options}}{{after-help}}", groups);
+    let template = format!("{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\nNew here? Run `poo setup`, then `poo`.\nRun `poo` in a terminal for the interactive view; pipe it for JSON.\n\n{}\nOptions:\n{{options}}{{after-help}}", groups);
     cmd.help_template(template)
 }
 
