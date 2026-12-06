@@ -3,11 +3,21 @@ import SwiftUI
 
 @main
 struct PooApp: App {
-    @State private var store = Store()
-    @State private var updater = Updater()
+    @State private var store: Store
+    @State private var updater: Updater
     @State private var nav = Navigation()
     @AppStorage("showInMenuBar") private var showInMenuBar = true
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
+    init() {
+        let store = Store()
+        let updater = Updater()
+        // A downloaded update relaunches Poo only while nothing scans or cleans, the
+        // low-disk guard included, whether or not the panel was ever opened.
+        updater.isIdle = { [weak store] in store?.isIdle ?? true }
+        _store = State(initialValue: store)
+        _updater = State(initialValue: updater)
+    }
 
     var body: some Scene {
         MenuBarExtra(isInserted: $showInMenuBar) {
@@ -49,6 +59,7 @@ struct PooApp: App {
             CommandGroup(replacing: .help) {
                 Button("Poo on GitHub") { NSWorkspace.shared.open(URL(string: "https://github.com/\(ProblemReport.repo)#readme")!) }
                 Button("Report a Problem…") { ProblemReport.start() }
+                    .disabled(ProblemReport.state.open)
             }
             CommandGroup(after: .textEditing) {
                 Button("Find") { AppDelegate.focusToolbarSearch() }

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Observation
 
 /// Help › Report a Problem…: what's useful to debug (versions, `poo doctor`), home paths
 /// shortened to ~, shown for review and editing. Poo copies the edited text and opens a
@@ -9,11 +10,22 @@ enum ProblemReport {
     /// No prefilled body: text in the query reaches GitHub as soon as the page loads.
     static let issueURL = URL(string: "https://github.com/\(repo)/issues/new")!
 
+    /// One report at a time: the menu items wait while `poo doctor` runs and the dialog is up.
+    @MainActor @Observable
+    final class State {
+        var open = false
+    }
+
+    @MainActor static let state = State()
+
     @MainActor
     static func start() {
+        guard !state.open else { return }
+        state.open = true
         Task {
-            let doctor = (try? await PooCLI.run(["doctor", "--text"])).flatMap { String(data: $0, encoding: .utf8) } ?? "(poo doctor did not run)"
+            let doctor = (try? await PooCLI.run(["doctor", "--text"], json: false)).flatMap { String(data: $0, encoding: .utf8) } ?? "(poo doctor did not run)"
             present(body(doctor: doctor))
+            state.open = false
         }
     }
 

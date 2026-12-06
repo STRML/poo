@@ -54,7 +54,8 @@ final class LowDiskGuard {
     private func tick() async {
         guard let (free, total) = await Self.freeSpace() else { return }
         notifyIfLow(free: free, total: total)
-        if store.schedules.isEmpty { await store.loadSchedules() }
+        // Once loaded, config.toml changes keep the list current; an empty list stays empty.
+        if !store.schedulesLoaded { await store.loadSchedules() }
         guard let g = store.schedules.first(where: { $0.id == "guard" }), g.schedule.enabled,
               let below = g.schedule.when_free_below,
               let threshold = Self.parseThreshold(below, total: total) else {
@@ -65,23 +66,35 @@ final class LowDiskGuard {
         guard free < threshold, !store.busy, !store.scanning else { return }
         if let lastRun, Date().timeIntervalSince(lastRun) < Self.minInterval { return }
         lastRun = Date()
+        store.autoCleaning = true
+        defer { store.autoCleaning = false }
         do {
             _ = try await PooCLI.run(["schedule", "run", "guard"])
         } catch {
-            store.error = error.localizedDescription
+            store.error = "The low-disk guard couldn't clean: \(error.localizedDescription)"
             return
         }
         await store.loadSchedules()
         await store.reloadCachedReport()
         await store.loadHistory()
         await store.scan()
-        let freedBytes = store.schedules.first { $0.id == "guard" }?.last_run?.freed_bytes ?? 0
+        let run = store.schedules.first { $0.id == "guard" }?.last_run
+        let freedBytes = run?.freed_bytes ?? 0
         let after = await Self.freeSpace()?.free ?? free
         store.lowDisk = after < threshold
-        if freedBytes > 0 {
-            Self.notify(title: "Freed \(Fmt.bytes(freedBytes)) of old builds",
-                        body: "\(Fmt.bytes(after)) free now. Nothing in use was touched.")
+        if freedBytes > 0, store.notifyCleans, g.schedule.notify != false {
+            Self.notify(title: "Freed \(Fmt.bytes(freedBytes))", body: Self.freedBody(free: after, message: run?.message))
         }
+    }
+
+    /// "Y free now.", and when the guard had to go past what nothing uses, says so.
+    nonisolated static func freedBody(free: UInt64, message: String?) -> String {
+        var body = "\(Fmt.bytes(free)) free now."
+        // The CLI notes in the run's message when it also cleaned items in use.
+        if let m = message, m.contains("items in use") {
+            body += " Space was still low, so it also cleaned builds you use. They come back when you rebuild."
+        }
+        return body
     }
 
     /// `[menubar] notify`: one calm note per crossing below the threshold, no alarms.

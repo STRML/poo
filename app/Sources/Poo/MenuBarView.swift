@@ -73,10 +73,7 @@ struct MenuBarView: View {
                 ConfettiView().id(s.id)
             }
         }
-        .onAppear {
-            store.live?.panelOpened()
-            updater.isIdle = { [store] in !store.busy && !store.scanning && store.menuSession == nil }
-        }
+        .onAppear { store.live?.panelOpened() }
         .task {
             await store.loadLight()
             // `--preview-menu-cleaning`: show the panel's progress with a simulated clean (nothing
@@ -254,6 +251,7 @@ struct MenuBarView: View {
                 Button("Backups") { open(.backups) }
                 Divider()
                 Button("Report a Problem…") { ProblemReport.start() }
+                    .disabled(ProblemReport.state.open)
                 Button("Quit Poo") { NSApp.terminate(nil) }
                     .keyboardShortcut("q")
             } label: {
@@ -372,7 +370,7 @@ struct MenuBucketRow: View {
                 Button("Clean \(Fmt.bytes(unused))", action: onClean)
                     .controlSize(.small)
                     .fixedSize()
-                    .help("Review and clean what's not in use in \(bucket.name)")
+                    .help("Clean what's not in use in \(bucket.name) now")
             }
         }
         .padding(.horizontal, 9)
@@ -415,6 +413,7 @@ struct MenuCleaningView: View {
                     Button { session.cancel() } label: { Image(systemName: "stop.circle") }
                         .buttonStyle(.borderless)
                         .help("Stop after this item")
+                        .accessibilityLabel("Stop cleaning")
                         .disabled(session.cancelling)
                 }
             case .finished:
