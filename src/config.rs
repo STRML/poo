@@ -338,7 +338,7 @@ impl SafetyConfig {
     }
 }
 
-/// Poo.app's own preferences (the CLI ignores them).
+/// Poo.app's own preferences. The CLI reads only `notify_cleans`, for scheduled runs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AppConfig {
@@ -349,11 +349,14 @@ pub struct AppConfig {
     pub overview_items: String,
     /// How the overview draws areas: grouped (by what a clean costs) | ranked | classic.
     pub overview_area_style: String,
+    /// A notification when schedules or the low-disk guard clean something. Off silences them
+    /// all; a schedule's own `notify` can still turn one off.
+    pub notify_cleans: bool,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self { open_at_login: None, overview_items: "all".into(), overview_area_style: "grouped".into() }
+        Self { open_at_login: None, overview_items: "all".into(), overview_area_style: "grouped".into(), notify_cleans: true }
     }
 }
 
@@ -441,6 +444,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("updates.auto", "Install new versions in the background when poo was installed by the script (default on). Off: print a one-line hint instead. Poo.app follows it for downloading and installing updates on its own; Homebrew installs update through brew."),
     ("app.open_at_login", "Open Poo.app at login (unset: left as macOS has it)."),
     ("app.overview_items / app.overview_area_style", "The overview's largest items (all | not_in_use) and how it draws areas (grouped | ranked | classic)."),
+    ("app.notify_cleans", "Notify when a schedule or the low-disk guard cleans something (default on)."),
 ];
 
 /// Common places developers keep projects. Used when no roots are configured.

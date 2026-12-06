@@ -42,14 +42,15 @@ struct PooCLI {
     }
 
     /// Runs `poo <args> --json` and returns stdout. Calls `onStderrLine` for each stderr line.
-    static func run(_ args: [String], onStderrLine: (@Sendable (String) -> Void)? = nil, onStart: (@Sendable (Process) -> Void)? = nil) async throws -> Data {
+    /// `json: false` leaves `--json` off, for commands whose text output is the point.
+    static func run(_ args: [String], json: Bool = true, onStderrLine: (@Sendable (String) -> Void)? = nil, onStart: (@Sendable (Process) -> Void)? = nil) async throws -> Data {
         guard let bin = binary else {
             throw Failure(kind: "missing", message: "The poo command-line tool was not found.", hint: "Reinstall Poo, or install the CLI with the install script.")
         }
         return try await withCheckedThrowingContinuation { cont in
             let p = Process()
             p.executableURL = bin
-            p.arguments = args + ["--json"]
+            p.arguments = json ? args + ["--json"] : args
             // Tells the CLI the app started it (history and anonymous error reports say "app").
             var env = ProcessInfo.processInfo.environment
             env["POO_CLIENT"] = "app"

@@ -295,7 +295,7 @@ struct CleaningPreview: View {
             }
         }
         .task {
-            guard session == nil, let plan = await store.plan("stale") else { return }
+            guard session == nil, let plan = try? await store.plan("stale") else { return }
             let free = store.report?.disk.free ?? 0
             // fake: simulated dry run. freed: the same simulation shown as a real clean (screenshots).
             let args = CommandLine.arguments

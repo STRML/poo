@@ -399,7 +399,9 @@ struct ItemContextMenu: View {
         }
         Divider()
         Button("Show All “\(item.group)”") { nav.browse(bucket: item.bucket, group: item.group) }
-        Button("Turn Off Rule “\(item.rule)”") { Task { await store.configure(["rules", "disable", item.rule], rescan: true) } }
+        Button("Turn Off Rule “\(store.catalog?.rules.first { $0.id == item.rule }?.name ?? item.rule)”") {
+            Task { await store.configure(["rules", "disable", item.rule], rescan: true) }
+        }
             .help("Poo stops listing this kind of item. Turn it back on in Settings › Rules.")
     }
 }

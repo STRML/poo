@@ -9,7 +9,10 @@ final class Store {
     var report: Report?
     var scanning = false
     var progress: ScanProgress?
+    /// Something the user asked for failed (a setting, a clean, a backup). Scans never clear it.
     var error: String?
+    /// The last scan failed. The next scan clears it.
+    var scanError: String?
     var lastClean: CleanResult?
     var busy = false
     var catalog: Catalog?
@@ -43,8 +46,6 @@ final class Store {
     var watching = false
     /// `poo watch` saw changes and is scanning them.
     var pendingChanges = false
-    /// The last `poo watch` error, shown quietly.
-    var watchNote: String?
     /// `[menubar]` from config.toml.
     var menubar = MenubarSettings.cached()
     /// Areas left out of the menu bar panel's clean (bucket/group keys).
@@ -55,6 +56,20 @@ final class Store {
 
     /// A scan or a watched change is being picked up.
     var refreshing: Bool { scanning || pendingChanges }
+
+    /// What the banners show: an action that failed, else a scan that failed.
+    var shownError: String? { error ?? scanError }
+
+    func dismissErrors() {
+        error = nil
+        scanError = nil
+    }
+
+    /// The low-disk guard is running a schedule right now.
+    var autoCleaning = false
+
+    /// Nothing is scanning or cleaning, so an update may relaunch the app.
+    var isIdle: Bool { !busy && !scanning && !autoCleaning && menuSession == nil }
 
     // MARK: Derived from the report, computed once per report instead of in every view body
 
@@ -155,10 +170,9 @@ final class Store {
         local(&m)
         withAnimation(.snappy) { menubar = m }
         m.cache()
-        do {
-            _ = try await PooCLI.run(["config", "set", "menubar.\(key)", value])
-        } catch {
-            self.error = error.localizedDescription
+        if let e = await writeConfig(["config", "set", "menubar.\(key)", value]) {
+            self.error = Self.saveFailure(e)
+            await loadMenubar()
         }
     }
 
@@ -266,13 +280,40 @@ final class Store {
         }
     }
 
+    /// A scan asked for while one runs: one more runs after it, full if any request was.
+    @ObservationIgnored private var scanQueued = false
+    @ObservationIgnored private var scanQueuedFull = false
+    @ObservationIgnored private var scanWaiters: [CheckedContinuation<Void, Never>] = []
+
     /// Incremental by default (the CLI replays FSEvents since the last scan); `full` walks everything.
+    /// Asked for while a scan runs, it runs once more afterwards (a folder added mid-scan, a setting
+    /// changed) and returns when that one is done.
     func scan(full: Bool = false) async {
-        guard !scanning else { return }
+        if scanning {
+            scanQueued = true
+            scanQueuedFull = scanQueuedFull || full
+            await withCheckedContinuation { scanWaiters.append($0) }
+            return
+        }
         scanning = true
-        error = nil
+        var full = full
+        while true {
+            await scanOnce(full: full)
+            guard scanQueued else { break }
+            full = scanQueuedFull
+            scanQueued = false
+            scanQueuedFull = false
+        }
+        scanning = false
         progress = nil
-        defer { scanning = false; progress = nil }
+        let waiters = scanWaiters
+        scanWaiters = []
+        waiters.forEach { $0.resume() }
+    }
+
+    private func scanOnce(full: Bool) async {
+        scanError = nil
+        progress = nil
         do {
             let data: Data
             do {
@@ -286,7 +327,7 @@ final class Store {
             }.value
             show(r)
         } catch {
-            self.error = error.localizedDescription
+            scanError = error.localizedDescription
         }
     }
 
@@ -323,14 +364,11 @@ final class Store {
         freedThisWeek = h.history.filter { $0.at >= since }.reduce(0) { $0 + $1.bytes }
     }
 
-    func plan(_ id: String, free: UInt64? = nil, bucket: String? = nil) async -> PlanResult? {
+    func plan(_ id: String, free: UInt64? = nil, bucket: String? = nil) async throws -> PlanResult {
         var args = ["plan", id]
         if let bucket { args.append(bucket) }
         if let free { args += ["--free", "\(free)"] }
-        do { return try await PooCLI.json(PlanResult.self, args) } catch {
-            self.error = error.localizedDescription
-            return nil
-        }
+        return try await PooCLI.json(PlanResult.self, args)
     }
 
     func clean(ids: [String], mode: CleanMode = .safe) async {
@@ -484,10 +522,9 @@ final class Store {
     }
 
     func setTelemetry(_ on: Bool) async {
-        do {
-            _ = try await PooCLI.run(["config", "set", "telemetry.enabled", on ? "true" : "false"])
-        } catch {
-            self.error = error.localizedDescription
+        telemetryEnabled = on
+        if let e = await writeConfig(["config", "set", "telemetry.enabled", on ? "true" : "false"]) {
+            self.error = Self.saveFailure(e)
         }
         await loadTelemetry()
     }
@@ -512,6 +549,28 @@ final class Store {
         await editConfig(["config", "set", key, value], retier: retier)
     }
 
+    /// Changes one `[scan]` key, showing the new value before the CLI has saved it.
+    func setScan<V>(_ key: String, _ path: WritableKeyPath<ScanWindows, V?>, _ value: V, text: String) async {
+        var w = scanWindows ?? ScanWindows()
+        w[keyPath: path] = value
+        scanWindows = w
+        await editConfig(["config", "set", "scan.\(key)", text])
+    }
+
+    /// `safety.auto_max_tier`, shown right away.
+    func setAutoTier(_ tier: String) async {
+        var s = safety ?? SafetyConfig()
+        s.auto_max_tier = tier
+        safety = s
+        await editConfig(["config", "set", "safety.auto_max_tier", tier], retier: false)
+    }
+
+    /// `agents.auto_clean_max_tier`, shown right away.
+    func setAgentTier(_ tier: String) async {
+        agentTier = tier
+        await editConfig(["config", "set", "agents.auto_clean_max_tier", tier], retier: false)
+    }
+
     /// Puts an entry in one safety list, or in none (poo decides).
     func setSafety(_ entry: String, _ list: SafetyList?) async {
         if let list {
@@ -522,13 +581,36 @@ final class Store {
     }
 
     private func editConfig(_ args: [String], retier: Bool = true) async {
-        do {
-            _ = try await PooCLI.run(args)
-        } catch {
-            self.error = error.localizedDescription
-        }
-        await loadCleaning()
+        if let e = await writeConfig(args) { self.error = Self.saveFailure(e) }
+        // Reading back mid-burst would put older values over newer clicks.
+        if pendingWrites == 0 { await loadCleaning() }
         if retier { scheduleRescan() }
+    }
+
+    // MARK: Config writes, one at a time
+
+    @ObservationIgnored private var writeChain: Task<Void, Never>?
+    /// Writes queued or running. Reads that would show older values wait for zero.
+    @ObservationIgnored private(set) var pendingWrites = 0
+
+    /// Runs a command that changes config.toml after the ones before it, so quick clicks never
+    /// race each other on the file. Returns the error, if any.
+    @discardableResult
+    func writeConfig(_ args: [String]) async -> Error? {
+        pendingWrites += 1
+        defer { pendingWrites -= 1 }
+        let previous = writeChain
+        let run = Task { () -> Error? in
+            await previous?.value
+            do { _ = try await PooCLI.run(args); return nil } catch { return error }
+        }
+        writeChain = Task { _ = await run.value }
+        return await run.value
+    }
+
+    /// "Couldn't save that setting: <what the CLI said>".
+    static func saveFailure(_ e: Error) -> String {
+        "Couldn't save that setting: \(e.localizedDescription)"
     }
 
     /// One rescan after a burst of edits (stepper clicks), to re-tier items.
@@ -543,14 +625,47 @@ final class Store {
 
     /// config.toml changed (the app, `poo config`, an agent or an editor).
     func configChanged() async {
+        // The app's own writes land here too; read back once they settle.
+        guard pendingWrites == 0 else { return }
         await loadMenubar()
         await loadAppPrefs()
         if safety != nil || scanWindows != nil { await loadCleaning() }
+        // Schedules live in config.toml too (an agent or `poo schedule` may change them).
+        if schedulesLoaded { await loadSchedules() }
     }
+
+    /// `app.notify_cleans`: a notification when a routine or the guard cleans something.
+    var notifyCleans = true
 
     func loadAppPrefs() async {
         guard let p = try? await PooCLI.json(AppPrefs.self, ["config", "show"]) else { return }
-        AppPrefsSync.apply(p)
+        let n = p.app?.notify_cleans ?? true
+        if n != notifyCleans { notifyCleans = n }
+        await AppPrefsSync.apply(p)
+    }
+
+    func setNotifyCleans(_ on: Bool) async {
+        notifyCleans = on
+        if let e = await writeConfig(["config", "set", "app.notify_cleans", on ? "true" : "false"]) {
+            self.error = Self.saveFailure(e)
+            await loadAppPrefs()
+        }
+    }
+
+    // MARK: Full Disk Access
+
+    var fullDiskAccess = Onboarding.hasFullDiskAccess
+
+    /// Reads Full Disk Access again. When it just came on, folders that were hidden are
+    /// readable: one full rescan counts them. Returns true then.
+    @discardableResult
+    func refreshAccess() -> Bool {
+        let now = Onboarding.hasFullDiskAccess
+        guard now != fullDiskAccess else { return false }
+        fullDiskAccess = now
+        guard now else { return false }
+        Task { await scan(full: true) }
+        return true
     }
 
     func loadBackupConfig() async {
@@ -558,12 +673,10 @@ final class Store {
     }
 
     func setBackup(_ key: String, _ value: String) async {
-        do {
-            _ = try await PooCLI.run(["config", "set", "backup.\(key)", value])
-        } catch {
-            self.error = error.localizedDescription
+        if let e = await writeConfig(["config", "set", "backup.\(key)", value]) {
+            self.error = Self.saveFailure(e)
         }
-        await loadBackupConfig()
+        if pendingWrites == 0 { await loadBackupConfig() }
     }
 
     func startGuard() {
@@ -657,7 +770,7 @@ final class Store {
     }
 
     func setHook(_ id: String, installed: Bool) async {
-        await configure(["hooks", installed ? "install" : "uninstall", id])
+        await configure(["hooks", installed ? "install" : "uninstall", id], failure: installed ? "Couldn't install the hook" : "Couldn't remove the hook")
         await loadHooks()
     }
 
@@ -678,14 +791,27 @@ final class Store {
 
     // MARK: Configuration (all through the CLI so config.toml stays the source of truth)
 
-    func configure(_ args: [String], rescan: Bool = false) async {
-        do {
-            _ = try await PooCLI.run(args)
-            await loadSettings()
-            if rescan { await scan() }
-        } catch {
-            self.error = error.localizedDescription
+    /// Runs a command that changes configuration, then reloads what Settings shows. `rescan`
+    /// rescans once a burst of changes settles. `failure` starts the message if it fails.
+    func configure(_ args: [String], rescan: Bool = false, failure: String = "Couldn't save that setting") async {
+        if let e = await writeConfig(args) {
+            self.error = "\(failure): \(e.localizedDescription)"
+            return
         }
+        if pendingWrites == 0 { await loadSettings() }
+        if rescan { scheduleRescan() }
+    }
+
+    /// Changes rules (on or off, bucket, days), showing the change before the CLI has saved it.
+    /// Rules decide what a scan finds, so one rescan follows once the clicks settle.
+    func editRules(_ args: [String], where match: (CatalogRule) -> Bool, _ local: (inout CatalogRule) -> Void) async {
+        if var c = catalog {
+            for i in c.rules.indices where match(c.rules[i]) { local(&c.rules[i]) }
+            catalog = c
+        }
+        if let e = await writeConfig(args) { self.error = Self.saveFailure(e) }
+        if pendingWrites == 0, let c = try? await PooCLI.json(Catalog.self, ["catalog"]) { catalog = c }
+        scheduleRescan()
     }
 
     func setPolicy(_ project: String, _ policy: String) async {
@@ -699,8 +825,14 @@ final class Store {
         await loadSchedules()
     }
 
+    /// `schedule ls` answered at least once (the list may well be empty).
+    @ObservationIgnored private(set) var schedulesLoaded = false
+
     func loadSchedules() async {
-        schedules = (try? await PooCLI.json(ScheduleList.self, ["schedule", "ls"]))?.schedules ?? []
+        if let list = try? await PooCLI.json(ScheduleList.self, ["schedule", "ls"]) {
+            if list.schedules != schedules { schedules = list.schedules }
+            schedulesLoaded = true
+        }
         if presets.isEmpty {
             presets = (try? await PooCLI.json(PresetList.self, ["schedule", "presets"]))?.presets ?? []
         }

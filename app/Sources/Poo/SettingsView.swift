@@ -11,13 +11,21 @@ struct SettingsView: View {
             GeneralSettings().tabItem { Label("General", systemImage: "gearshape") }.tag("general")
             MenuBarSettingsView().tabItem { Label("Menu Bar", systemImage: "menubar.rectangle") }.tag("menubar")
             CleaningSettings().tabItem { Label("Cleaning", systemImage: "slider.horizontal.3") }.tag("cleaning")
-            SafetySettings().tabItem { Label("Safety & backups", systemImage: "checkmark.shield") }.tag("safety")
+            SafetySettings().tabItem { Label("Safety & Backups", systemImage: "checkmark.shield") }.tag("safety")
             AutomationSettings().tabItem { Label("Automation", systemImage: "clock.arrow.2.circlepath") }.tag("automation")
             BucketSettings().tabItem { Label("Buckets", systemImage: "square.stack.3d.up") }.tag("buckets")
             RuleSettings().tabItem { Label("Rules", systemImage: "list.bullet.rectangle") }.tag("rules")
             AgentSettings().tabItem { Label("Agents", systemImage: "sparkles") }.tag("agents")
             ModSettings().tabItem { Label("Mods", systemImage: "puzzlepiece.extension") }.tag("mods")
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            // A setting the CLI refused: say so until dismissed, on whichever tab is open.
+            if let e = store.error {
+                ErrorBanner(message: e) { store.error = nil }
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.smooth, value: store.error)
         .task { await store.loadSettings() }
     }
 }
@@ -26,6 +34,10 @@ struct GeneralSettings: View {
     @Environment(Store.self) private var store
     @Environment(Updater.self) private var updater
     @AppStorage("showInMenuBar") private var showInMenuBar = true
+    /// What macOS has, read again whenever Poo comes forward (System Settings can change it).
+    @State private var login = LoginItem.state
+    @State private var loginError: String?
+    @State private var loginWorking = false
 
     var body: some View {
         Form {
@@ -69,14 +81,30 @@ struct GeneralSettings: View {
             }
             Section("App") {
                 Toggle("Open at login", isOn: Binding(
-                    get: { SMAppService.mainApp.status == .enabled },
+                    get: { login.isOn },
                     set: { on in
-                        try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister()
-                        AppPrefsSync.write("app.open_at_login", on)
+                        loginWorking = true
+                        Task {
+                            loginError = await LoginItem.set(on)
+                            login = LoginItem.state
+                            loginWorking = false
+                        }
                     }
                 ))
-                .disabled(!Onboarding.isBundled)
+                .disabled(login == .unavailable || loginWorking)
+                if let loginError {
+                    Text("Couldn't change that: \(loginError)").font(.caption).foregroundStyle(.secondary)
+                } else if login == .needsApproval {
+                    HStack {
+                        Text(LoginItem.approvalHint).font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Open System Settings") { LoginItem.openSettings() }
+                    }
+                }
                 Button("Run Setup Again…") { AppDelegate.shared?.show("onboarding", title: "Set Up Poo") }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                login = LoginItem.state
             }
             Section("Privacy") {
                 Toggle(isOn: Binding(get: { store.telemetryEnabled ?? true }, set: { on in Task { await store.setTelemetry(on) } })) {
@@ -90,7 +118,7 @@ struct GeneralSettings: View {
                 .task { await store.loadTelemetry() }
             }
             Section {
-                Button("Rescan Now") { Task { await store.scan() } }
+                Button("Refresh Now") { Task { await store.scan() } }
                 Button("Open config.toml") { ConfigFile.openInEditor() }
                 Button("Open Config Folder") {
                     NSWorkspace.shared.open(ConfigFile.url.deletingLastPathComponent())
@@ -248,7 +276,10 @@ struct RuleSettings: View {
                 HStack(spacing: 6) {
                     ForEach(packs.prefix(30), id: \.tag) { p in
                         Toggle(isOn: Binding(get: { p.enabled > 0 }, set: { on in
-                            Task { await store.configure(["rules", on ? "enable" : "disable", "--tag", p.tag], rescan: true) }
+                            Task {
+                                await store.editRules(["rules", on ? "enable" : "disable", "--tag", p.tag],
+                                                      where: { ($0.tags ?? []).contains(p.tag) }) { $0.enabled = on }
+                            }
                         })) {
                             Text("\(p.tag) \(p.enabled)/\(p.total)").font(.caption)
                         }
@@ -261,7 +292,7 @@ struct RuleSettings: View {
             List(rules) { r in
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Toggle("", isOn: Binding(get: { r.enabled }, set: { on in
-                        Task { await store.configure(["rules", on ? "enable" : "disable", r.id], rescan: true) }
+                        Task { await store.editRules(["rules", on ? "enable" : "disable", r.id], where: { $0.id == r.id }) { $0.enabled = on } }
                     }))
                     .labelsHidden()
                     .accessibilityLabel(r.name)
@@ -277,7 +308,7 @@ struct RuleSettings: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .help(r.id)
                     Picker("Bucket", selection: Binding(get: { r.bucket }, set: { b in
-                        Task { await store.configure(["rules", "set", r.id, "bucket=\"\(b)\""], rescan: true) }
+                        Task { await store.editRules(["rules", "set", r.id, "bucket=\"\(b)\""], where: { $0.id == r.id }) { $0.bucket = b } }
                     })) {
                         ForEach(store.catalog?.buckets ?? []) { b in Text(b.name).tag(b.id) }
                     }
@@ -290,7 +321,7 @@ struct RuleSettings: View {
                             Text(r.warm_days == 0 ? "Default" : "\(r.warm_days)d")
                                 .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                             Stepper("Days", value: Binding(get: { r.warm_days }, set: { d in
-                                Task { await store.configure(["rules", "set", r.id, "warm_days=\(d)"], rescan: true) }
+                                Task { await store.editRules(["rules", "set", r.id, "warm_days=\(d)"], where: { $0.id == r.id }) { $0.warm_days = d } }
                             }), in: 0...365)
                             .labelsHidden()
                             .controlSize(.small)
@@ -316,6 +347,15 @@ struct AutomationSettings: View {
     var body: some View {
         Form {
             GuardSection()
+            Section {
+                Toggle(isOn: Binding(get: { store.notifyCleans }, set: { on in Task { await store.setNotifyCleans(on) } })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Tell me when it cleans")
+                        Text("A short notification with what a routine or the low-disk guard freed.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
             Section {
                 ForEach(store.presets.filter { $0.id != "guard" }) { p in
                     let existing = store.schedules.first { $0.id == p.id }
@@ -373,14 +413,17 @@ struct AutomationSettings: View {
             }
         }
         .formStyle(.grouped)
-        .task { await store.loadSchedules() }
+        .task {
+            await store.loadSchedules()
+            await store.loadAppPrefs()
+        }
     }
 
     @ViewBuilder
     private func scheduleMenu(_ e: ScheduleEntry) -> some View {
         Button("Run Now") {
             Task {
-                await store.configure(["schedule", "run", e.id], rescan: false)
+                await store.configure(["schedule", "run", e.id], failure: "Couldn't run that schedule")
                 await store.loadSchedules()
                 await store.reloadCachedReport()
             }
@@ -428,12 +471,12 @@ struct AgentSettings: View {
                         Label(t.mcp_registered ? "MCP" : "No MCP", systemImage: t.mcp_registered ? "checkmark.circle.fill" : "circle")
                             .foregroundStyle(t.mcp_registered ? .green : .secondary)
                         Button(t.skill_current && t.mcp_registered ? "Reinstall" : "Install") {
-                            Task { await store.configure(["integration", "install", t.id]) }
+                            Task { await store.configure(["integration", "install", t.id], failure: "Couldn't install it") }
                         }
                     }
                     .font(.callout)
                 }
-                Button("Install for All Agents") { Task { await store.configure(["integration", "install", "all"]) } }
+                Button("Install for All Agents") { Task { await store.configure(["integration", "install", "all"], failure: "Couldn't install it") } }
             }
             HooksSection()
             Section("Let your agent configure Poo") {

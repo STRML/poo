@@ -56,8 +56,8 @@ struct MainWindow: View {
             .safeAreaInset(edge: .top, spacing: 0) {
                 // Something the CLI refused or failed: say it once, quietly, until dismissed.
                 // Without a report the empty state shows the error instead.
-                if store.report != nil, let e = store.error, !store.scanning {
-                    ErrorBanner(message: e) { store.error = nil }
+                if store.report != nil, let e = store.shownError, !store.scanning {
+                    ErrorBanner(message: e) { store.dismissErrors() }
                         .transition(.move(edge: .top).combined(with: .opacity))
                 }
                 // A full rescan with numbers on screen: say what it's doing, quietly.
@@ -73,7 +73,7 @@ struct MainWindow: View {
                 }
             }
             .animation(.smooth, value: store.scanning && store.progress != nil)
-            .animation(.smooth, value: store.error)
+            .animation(.smooth, value: store.shownError)
             .overlay(alignment: .bottom) { ToastOverlay().animation(.default, value: store.toast) }
             .onDeleteCommand {
                 if nav.section != .backups { nav.review(items: store.selectedItems) }

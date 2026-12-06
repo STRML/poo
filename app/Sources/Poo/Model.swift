@@ -70,7 +70,7 @@ enum ItemStatus: String, CaseIterable, Identifiable, Hashable {
         switch self {
         case .notInUse: return "Not in use"
         case .inUse: return "In use"
-        case .needsLook: return "Needs a look"
+        case .needsLook: return "Check first"
         }
     }
 
@@ -162,7 +162,7 @@ enum CleanMode: String, CaseIterable, Identifiable {
         switch self {
         case .safe: return "Only safe items"
         case .inUse: return "Include items in use"
-        case .dangerous: return "Dangerously include protected"
+        case .dangerous: return "Also include kept items, running builds and data"
         }
     }
 
@@ -170,7 +170,7 @@ enum CleanMode: String, CaseIterable, Identifiable {
         switch self {
         case .safe: return "Cleans only what nothing is using. Anything with a warning is skipped."
         case .inUse: return "Also cleans recently used items and checkouts an agent has open; uncommitted work is stashed first."
-        case .dangerous: return "Also running builds, data and protected items; detached commits are saved to a poo/ branch first."
+        case .dangerous: return "Also cleans what you keep, data Poo can't recreate, and folders a running build or app is using. Detached commits are saved to a poo/ branch first."
         }
     }
 
@@ -471,6 +471,7 @@ struct ScheduleSpec: Codable, Hashable {
     var target_free: String?
     var max_bytes: String?
     var enabled: Bool
+    var notify: Bool?
 }
 
 struct ScheduleRun: Codable, Hashable {
@@ -663,6 +664,7 @@ struct AppPrefs: Codable, Equatable {
         var open_at_login: Bool?
         var overview_items: String?
         var overview_area_style: String?
+        var notify_cleans: Bool?
     }
     struct Updates: Codable, Equatable {
         var check: Bool?

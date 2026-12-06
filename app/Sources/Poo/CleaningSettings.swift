@@ -19,7 +19,7 @@ struct CleaningSettings: View {
         let w = store.scanWindows ?? ScanWindows()
         Form {
             Section {
-                Picker(selection: Binding(get: { s.auto_max_tier ?? "idle" }, set: { v in Task { await store.setConfig("safety.auto_max_tier", v, retier: false) } })) {
+                Picker(selection: Binding(get: { s.auto_max_tier ?? "idle" }, set: { v in Task { await store.setAutoTier(v) } })) {
                     ForEach(Self.autoTiers, id: \.0) { Text($0.1).tag($0.0) }
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
@@ -27,7 +27,7 @@ struct CleaningSettings: View {
                         Text("How far routine cleanups go without asking.").font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                Picker(selection: Binding(get: { store.agentTier ?? "cold" }, set: { v in Task { await store.setConfig("agents.auto_clean_max_tier", v, retier: false) } })) {
+                Picker(selection: Binding(get: { store.agentTier ?? "cold" }, set: { v in Task { await store.setAgentTier(v) } })) {
                     ForEach(Self.autoTiers, id: \.0) { Text($0.1).tag($0.0) }
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
@@ -43,19 +43,19 @@ struct CleaningSettings: View {
             }
 
             Section {
-                Picker("Pace", selection: Binding(get: { w.pace ?? "default" }, set: { v in Task { await store.setConfig("scan.pace", v) } })) {
+                Picker("Pace", selection: Binding(get: { w.pace ?? "default" }, set: { v in Task { await store.setScan("pace", \.pace, v, text: v) } })) {
                     Text("Relaxed").tag("relaxed")
                     Text("Default").tag("default")
                     Text("Eager").tag("eager")
                 }
                 .pickerStyle(.segmented)
-                window(.hot, "Used in the last", w.hot_minutes ?? 60, "hot_minutes", unit: ("minute", "minutes"), range: 5...720, step: 5)
-                window(.cold, "Untouched for", w.warm_days ?? 7, "warm_days", unit: ("day", "days"), range: 1...365)
-                window(.idle, "Untouched, with nobody working there, for", w.idle_days ?? 3, "idle_days", unit: ("day", "days"), range: 1...90)
-                window(.idle, "Builds of other checkouts of a repo, after", w.idle_hours ?? 6, "idle_hours", unit: ("hour", "hours"), range: 1...168)
-                window(.warm, "Newest checkouts per repo that stay in use", w.keep_recent_checkouts ?? 2, "keep_recent_checkouts", unit: ("checkout", "checkouts"), range: 0...20)
-                window(.cold, "Worktrees whose work landed, quiet for", w.landed_idle_hours ?? 1, "landed_idle_hours", unit: ("hour", "hours"), range: 1...168)
-                window(.idle, "Agent worktrees nobody has open, after", w.worktree_idle_hours ?? 4, "worktree_idle_hours", unit: ("hour", "hours"), range: 1...168)
+                window(.hot, "Used in the last", w.hot_minutes ?? 60, "hot_minutes", \.hot_minutes, unit: ("minute", "minutes"), range: 5...720, step: 5)
+                window(.cold, "Untouched for", w.warm_days ?? 7, "warm_days", \.warm_days, unit: ("day", "days"), range: 1...365)
+                window(.idle, "Untouched, with nobody working there, for", w.idle_days ?? 3, "idle_days", \.idle_days, unit: ("day", "days"), range: 1...90)
+                window(.idle, "Builds of other checkouts of a repo, after", w.idle_hours ?? 6, "idle_hours", \.idle_hours, unit: ("hour", "hours"), range: 1...168)
+                window(.warm, "Newest checkouts per repo that stay in use", w.keep_recent_checkouts ?? 2, "keep_recent_checkouts", \.keep_recent_checkouts, unit: ("checkout", "checkouts"), range: 0...20)
+                window(.cold, "Worktrees whose work landed, quiet for", w.landed_idle_hours ?? 1, "landed_idle_hours", \.landed_idle_hours, unit: ("hour", "hours"), range: 1...168)
+                window(.idle, "Agent worktrees nobody has open, after", w.worktree_idle_hours ?? 4, "worktree_idle_hours", \.worktree_idle_hours, unit: ("hour", "hours"), range: 1...168)
             } header: {
                 Text("When things count as unused")
             } footer: {
@@ -81,10 +81,12 @@ struct CleaningSettings: View {
         .task { await store.loadCleaning() }
     }
 
-    /// One window: which tier it decides, what it measures, and a stepper.
-    private func window(_ tier: Tier, _ title: String, _ value: Int, _ key: String, unit: (String, String), range: ClosedRange<Int>, step: Int = 1) -> some View {
+    /// One window: which tier it decides, what it measures, and a stepper. Each click shows at
+    /// once; the CLI saves the clicks in order and one rescan follows when they stop.
+    private func window(_ tier: Tier, _ title: String, _ value: Int, _ key: String, _ path: WritableKeyPath<ScanWindows, Int?>,
+                        unit: (String, String), range: ClosedRange<Int>, step: Int = 1) -> some View {
         LabeledContent {
-            Stepper(value: Binding(get: { value }, set: { v in Task { await store.setConfig("scan.\(key)", "\(v)") } }), in: range, step: step) {
+            Stepper(value: Binding(get: { value }, set: { v in Task { await store.setScan(key, path, v, text: "\(v)") } }), in: range, step: step) {
                 Text("\(value) \(value == 1 ? unit.0 : unit.1)").monospacedDigit()
             }
             .fixedSize()
