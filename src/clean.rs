@@ -322,7 +322,11 @@ fn floor_check_inner(item: &Item, rule_kind: Option<RuleKind>, rule_system: bool
     let h = home();
     let tmp = std::env::var("TMPDIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("/tmp"));
     let tmp = std::fs::canonicalize(&tmp).unwrap_or(tmp);
-    if p == h || h.starts_with(&p) {
+    // macOS volumes ignore letter case, and canonicalize keeps the case it was given: every
+    // refusal compares lowercased (`keychains` is `Keychains`); what allows compares exactly.
+    let lower = |x: &Path| PathBuf::from(x.to_string_lossy().to_lowercase());
+    let (pl, hl) = (lower(&p), lower(&h));
+    if p == h || h.starts_with(&p) || pl == hl || hl.starts_with(&pl) {
         return Err("that is your home folder or one of its parents".into());
     }
     let inside_home = p.starts_with(&h);
@@ -333,9 +337,9 @@ fn floor_check_inner(item: &Item, rule_kind: Option<RuleKind>, rule_system: bool
             return Err("outside your home and temp folders (needs --dangerously-include-protected)".into());
         }
         let ps = p.to_string_lossy();
-        let under_usr = p.starts_with("/usr") && !p.starts_with("/usr/local");
-        if CRITICAL.iter().any(|c| ps == *c)
-            || CRITICAL_TREES.iter().any(|c| p.starts_with(c))
+        let under_usr = pl.starts_with("/usr") && !pl.starts_with("/usr/local");
+        if CRITICAL.iter().any(|c| pl == lower(Path::new(c)))
+            || CRITICAL_TREES.iter().any(|c| pl.starts_with(lower(Path::new(c))))
             || under_usr
             || p.components().count() < 3
         {
@@ -343,8 +347,8 @@ fn floor_check_inner(item: &Item, rule_kind: Option<RuleKind>, rule_system: bool
         }
         warnings.push(format!("outside your home folder: {}", ps));
     }
-    if inside_home {
-        let depth = p.strip_prefix(&h).map(|r| r.components().count()).unwrap_or(0);
+    if inside_home || pl.starts_with(&hl) {
+        let depth = pl.strip_prefix(&hl).map(|r| r.components().count()).unwrap_or(0);
         if depth < 2 {
             return Err("too close to your home folder".into());
         }
@@ -363,10 +367,10 @@ fn floor_check_inner(item: &Item, rule_kind: Option<RuleKind>, rule_system: bool
     }
     for c in p.components() {
         let s = c.as_os_str().to_string_lossy();
-        if NEVER.iter().any(|n| *n == s) {
+        if NEVER.iter().any(|n| n.eq_ignore_ascii_case(&s)) {
             return Err(format!("path goes through protected `{}`", s));
         }
-        if s.starts_with(".env") {
+        if s.to_lowercase().starts_with(".env") {
             return Err("looks like an env file".into());
         }
     }
