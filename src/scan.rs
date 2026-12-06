@@ -1872,6 +1872,11 @@ pub fn forget_in_index(paths: &[String]) {
     if paths.is_empty() {
         return;
     }
+    // After a scan that is saving its index, not before it (which would bring them back).
+    let _lock = match scan_turn(false) {
+        ScanTurn::Go(lock) => lock,
+        ScanTurn::Done(_) => unreachable!("never reuses"),
+    };
     if let Some(mut idx) = load_index() {
         let gone = |r: &Raw| {
             let p = r.path.to_string_lossy();
@@ -2394,6 +2399,88 @@ pub fn scan_auto(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
         }
     }
     scan(cfg, cat, opts)
+}
+
+/// `scan_auto`, saved, one scan at a time: a scan that finished while this one waited
+/// serves instead.
+pub fn scan_auto_saved(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> anyhow::Result<Report> {
+    let _lock = match scan_turn(reusable(opts)) {
+        ScanTurn::Done(r) => return Ok(r),
+        ScanTurn::Go(lock) => lock,
+    };
+    let r = scan_auto(cfg, cat, opts);
+    save_report(&r)?;
+    Ok(r)
+}
+
+/// Whether another scan's report answers a scan with these options: not for a full walk
+/// someone asked for, nor for a partial scan.
+pub fn reusable(opts: &ScanOptions) -> bool {
+    !opts.full && opts.roots.is_none() && !opts.no_providers && !opts.roots_only
+}
+
+/// Held while a scan runs and saves its report; released when dropped.
+pub struct ScanLock(Option<std::fs::File>);
+
+thread_local! {
+    /// This thread holds the scan lock: a nested scan goes ahead instead of waiting on itself.
+    static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl Drop for ScanLock {
+    fn drop(&mut self) {
+        if self.0.take().is_some() {
+            HOLDING.with(|h| h.set(false));
+        }
+    }
+}
+
+pub enum ScanTurn {
+    /// Another scan saved a report while this one waited.
+    Done(Report),
+    /// Scan, and save the report before dropping the lock.
+    Go(ScanLock),
+}
+
+/// A scan stuck this long (it should not be: every step has a timeout) is not waited for.
+const SCAN_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Scans from the app, `poo watch`, schedule ticks and agents share index.json and
+/// report.json, so they take turns (`state/scan.lock`). With `reuse`, a report that another
+/// scan saved after this one asked serves instead of scanning again.
+pub fn scan_turn(reuse: bool) -> ScanTurn {
+    use std::os::unix::io::AsRawFd;
+    if HOLDING.with(|h| h.get()) {
+        return ScanTurn::Go(ScanLock(None));
+    }
+    let asked = now();
+    let started = Instant::now();
+    let p = state_dir().join("scan.lock");
+    let _ = std::fs::create_dir_all(state_dir());
+    let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p) else {
+        return ScanTurn::Go(ScanLock(None));
+    };
+    let mut waited = false;
+    while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if started.elapsed() > SCAN_WAIT {
+            trace(&started, "another scan holds the lock too long; scanning anyway");
+            return ScanTurn::Go(ScanLock(None));
+        }
+        waited = true;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    HOLDING.with(|h| h.set(true));
+    let lock = ScanLock(Some(f));
+    if waited {
+        trace(&started, "waited for another scan");
+        if reuse {
+            if let Some(r) = load_report().filter(|r| r.scanned_at >= asked && r.version == crate::VERSION) {
+                trace(&started, "reused the report it saved");
+                return ScanTurn::Done(r);
+            }
+        }
+    }
+    ScanTurn::Go(lock)
 }
 
 /// `POO_TRACE=1` prints how long each step of an incremental scan took.

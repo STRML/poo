@@ -282,6 +282,35 @@ fn homebrew_is_asked_again_only_when_installs_change() {
     assert_eq!(n(), 2, "a new version is installed: brew must be asked");
 }
 
+/// Two scans at once (the app and `poo watch`, a schedule tick) take turns: the second waits
+/// for the first and serves its report instead of racing it on index.json.
+#[test]
+fn concurrent_scans_take_turns() {
+    let env = Env::new("turns");
+    write_mb(&env.root().join("lib/target/debug/a.bin"), 2);
+    std::fs::write(env.root().join("lib/Cargo.toml"), "[package]\n").unwrap();
+    // A slow provider keeps the first scan busy for a second.
+    std::fs::create_dir_all(env.dir.join("poo/config/mods")).unwrap();
+    std::fs::write(
+        env.dir.join("poo/config/mods/slow.toml"),
+        "[[rule]]\nid = \"slow.x\"\nname = \"Slow\"\nbucket = \"caches\"\nkind = \"provider\"\nprovider = \"exec\"\ncost = \"none\"\nparams.command = [\"/bin/sh\", \"-c\", \"sleep 1.5; echo '{\\\"items\\\":[]}'\"]\n",
+    )
+    .unwrap();
+    let dir = env.dir.clone();
+    let first = std::thread::spawn(move || {
+        let env = Env { dir };
+        let out = env.poo(&["scan", "--json"]);
+        std::mem::forget(env);
+        out
+    });
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let (second, stderr) = env.poo(&["scan", "--json"]);
+    let (first, first_err) = first.join().unwrap();
+    assert!(stderr.contains("waited for another scan") && stderr.contains("reused the report"), "{}\n---\n{}", stderr, first_err);
+    assert!(!stderr.contains("path candidates"), "the second scan walked anyway: {}", stderr);
+    assert_eq!(first["scanned_at"], second["scanned_at"]);
+}
+
 /// Scans run from the app, a terminal and launchd differ in Full Disk Access. That flips the
 /// rules gated on it, which must not throw away the index each time.
 #[test]
