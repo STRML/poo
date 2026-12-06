@@ -10,7 +10,7 @@ enum AppPrefsSync {
     private static let migratedKey = "prefsMovedToConfig"
 
     /// Applies config.toml's values to the mirrors, Sparkle and the login item.
-    static func apply(_ p: AppPrefs) {
+    static func apply(_ p: AppPrefs) async {
         let d = UserDefaults.standard
         if let show = p.menubar?.show, d.object(forKey: "showInMenuBar") as? Bool != show {
             d.set(show, forKey: "showInMenuBar")
@@ -20,9 +20,7 @@ enum AppPrefsSync {
         if let v = p.app?.overview_items, d.string(forKey: "overviewItems") != v { d.set(v, forKey: "overviewItems") }
         if let v = p.app?.overview_area_style, d.string(forKey: "overviewAreaStyle") != v { d.set(v, forKey: "overviewAreaStyle") }
         if let u = p.updates { Updater.shared?.follow(check: u.check ?? true, auto: u.auto ?? true) }
-        if let login = p.app?.open_at_login, Onboarding.isBundled, (SMAppService.mainApp.status == .enabled) != login {
-            try? login ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister()
-        }
+        await LoginItem.sync(config: p.app?.open_at_login)
     }
 
     /// Writes one key from a click in the app. Errors show nowhere: the next config load
@@ -52,4 +50,82 @@ enum AppPrefsSync {
         }
         d.set(true, forKey: migratedKey)
     }
+}
+
+/// Open at login. macOS has the last word: System Settings › General › Login Items can turn
+/// Poo off without Poo knowing, and Poo never turns itself back on behind that.
+/// `app.open_at_login` in config.toml follows what macOS has; a change made to the file
+/// (an agent, `poo config`, an editor) is applied once.
+@MainActor
+enum LoginItem {
+    enum State: Equatable {
+        case on, off, needsApproval, unavailable
+        /// Registered, even if macOS still waits for approval.
+        var isOn: Bool { self == .on || self == .needsApproval }
+    }
+
+    static var state: State {
+        guard Onboarding.isBundled else { return .unavailable }
+        switch SMAppService.mainApp.status {
+        case .enabled: return .on
+        case .requiresApproval: return .needsApproval
+        default: return .off
+        }
+    }
+
+    static let approvalHint = "Allow Poo in System Settings › General › Login Items."
+
+    static func openSettings() { SMAppService.openSystemSettingsLoginItems() }
+
+    /// What config.toml held when Poo and macOS last agreed.
+    private static let syncedKey = "openAtLoginSynced"
+
+    /// Turns it on or off, then writes `app.open_at_login` as macOS has it. Returns what went wrong.
+    static func set(_ on: Bool) async -> String? {
+        guard Onboarding.isBundled else { return "Available when Poo runs from Applications." }
+        var failure: String?
+        do {
+            if on { try SMAppService.mainApp.register() } else { try await SMAppService.mainApp.unregister() }
+        } catch {
+            // Registering can throw while macOS waits for approval; the state says which.
+            if !(on && state == .needsApproval) { failure = error.localizedDescription }
+        }
+        let now = state.isOn
+        _ = try? await PooCLI.run(["config", "set", "app.open_at_login", now ? "true" : "false"])
+        UserDefaults.standard.set(now, forKey: syncedKey)
+        return failure
+    }
+
+    /// Lines up config.toml's `app.open_at_login` with macOS.
+    static func sync(config want: Bool?) async {
+        guard Onboarding.isBundled, let want else { return }
+        let d = UserDefaults.standard
+        let actual = state.isOn
+        if want == actual {
+            d.set(actual, forKey: syncedKey)
+            return
+        }
+        if let last = d.object(forKey: syncedKey) as? Bool, last != want {
+            // The file changed since Poo last matched it: someone asked for this.
+            _ = await set(want)
+        } else {
+            // macOS changed (System Settings), or Poo can't tell: the file follows macOS.
+            _ = try? await PooCLI.run(["config", "set", "app.open_at_login", actual ? "true" : "false"])
+            d.set(actual, forKey: syncedKey)
+        }
+    }
+}
+
+/// Quits and opens Poo again, for permissions macOS applies only to a fresh process.
+@MainActor
+enum AppRelaunch {
+    static func now() {
+        let path = Bundle.main.bundlePath
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "sleep 1; open \"\(path)\""]
+        try? p.run()
+        NSApp.terminate(nil)
+    }
+
 }

@@ -61,10 +61,13 @@ final class LiveSync {
         }
         observers.append(nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
+                // Back from System Settings with Full Disk Access on: one full rescan counts
+                // the folders that were hidden. Otherwise the usual freshness check.
+                let granted = self?.store.refreshAccess() == true
                 self?.recomputeVisibility()
                 try? await Task.sleep(for: .milliseconds(500))
                 self?.recomputeVisibility()
-                await self?.refreshIfOlder(than: Self.freshFor)
+                if !granted { await self?.refreshIfOlder(than: Self.freshFor) }
             }
         })
         observers.append(nc.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in

@@ -634,9 +634,38 @@ final class Store {
         if schedulesLoaded { await loadSchedules() }
     }
 
+    /// `app.notify_cleans`: a notification when a routine or the guard cleans something.
+    var notifyCleans = true
+
     func loadAppPrefs() async {
         guard let p = try? await PooCLI.json(AppPrefs.self, ["config", "show"]) else { return }
-        AppPrefsSync.apply(p)
+        let n = p.app?.notify_cleans ?? true
+        if n != notifyCleans { notifyCleans = n }
+        await AppPrefsSync.apply(p)
+    }
+
+    func setNotifyCleans(_ on: Bool) async {
+        notifyCleans = on
+        if let e = await writeConfig(["config", "set", "app.notify_cleans", on ? "true" : "false"]) {
+            self.error = Self.saveFailure(e)
+            await loadAppPrefs()
+        }
+    }
+
+    // MARK: Full Disk Access
+
+    var fullDiskAccess = Onboarding.hasFullDiskAccess
+
+    /// Reads Full Disk Access again. When it just came on, folders that were hidden are
+    /// readable: one full rescan counts them. Returns true then.
+    @discardableResult
+    func refreshAccess() -> Bool {
+        let now = Onboarding.hasFullDiskAccess
+        guard now != fullDiskAccess else { return false }
+        fullDiskAccess = now
+        guard now else { return false }
+        Task { await scan(full: true) }
+        return true
     }
 
     func loadBackupConfig() async {

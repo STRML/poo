@@ -34,6 +34,10 @@ struct GeneralSettings: View {
     @Environment(Store.self) private var store
     @Environment(Updater.self) private var updater
     @AppStorage("showInMenuBar") private var showInMenuBar = true
+    /// What macOS has, read again whenever Poo comes forward (System Settings can change it).
+    @State private var login = LoginItem.state
+    @State private var loginError: String?
+    @State private var loginWorking = false
 
     var body: some View {
         Form {
@@ -77,14 +81,30 @@ struct GeneralSettings: View {
             }
             Section("App") {
                 Toggle("Open at login", isOn: Binding(
-                    get: { SMAppService.mainApp.status == .enabled },
+                    get: { login.isOn },
                     set: { on in
-                        try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister()
-                        AppPrefsSync.write("app.open_at_login", on)
+                        loginWorking = true
+                        Task {
+                            loginError = await LoginItem.set(on)
+                            login = LoginItem.state
+                            loginWorking = false
+                        }
                     }
                 ))
-                .disabled(!Onboarding.isBundled)
+                .disabled(login == .unavailable || loginWorking)
+                if let loginError {
+                    Text("Couldn't change that: \(loginError)").font(.caption).foregroundStyle(.secondary)
+                } else if login == .needsApproval {
+                    HStack {
+                        Text(LoginItem.approvalHint).font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Open System Settings") { LoginItem.openSettings() }
+                    }
+                }
                 Button("Run Setup Again…") { AppDelegate.shared?.show("onboarding", title: "Set Up Poo") }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                login = LoginItem.state
             }
             Section("Privacy") {
                 Toggle(isOn: Binding(get: { store.telemetryEnabled ?? true }, set: { on in Task { await store.setTelemetry(on) } })) {
@@ -328,6 +348,15 @@ struct AutomationSettings: View {
         Form {
             GuardSection()
             Section {
+                Toggle(isOn: Binding(get: { store.notifyCleans }, set: { on in Task { await store.setNotifyCleans(on) } })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Tell me when it cleans")
+                        Text("A short notification with what a routine or the low-disk guard freed.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Section {
                 ForEach(store.presets.filter { $0.id != "guard" }) { p in
                     let existing = store.schedules.first { $0.id == p.id }
                     Toggle(isOn: Binding(get: { existing?.schedule.enabled ?? false }, set: { on in
@@ -384,7 +413,10 @@ struct AutomationSettings: View {
             }
         }
         .formStyle(.grouped)
-        .task { await store.loadSchedules() }
+        .task {
+            await store.loadSchedules()
+            await store.loadAppPrefs()
+        }
     }
 
     @ViewBuilder
