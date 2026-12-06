@@ -363,6 +363,32 @@ pub struct Staging {
     reapable: bool,
 }
 
+/// Written into a staging folder before each move: which process staged what from where, so
+/// the next clean or `poo gc` can put things back after that process died mid-way.
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Manifest {
+    pid: u32,
+    /// (original path, name inside the staging folder)
+    moved: Vec<(PathBuf, String)>,
+}
+
+const MANIFEST: &str = "poo-staging.json";
+
+fn write_manifest(dir: &Path, moved: &[(PathBuf, PathBuf)]) -> io::Result<()> {
+    let m = Manifest {
+        pid: std::process::id(),
+        moved: moved.iter().map(|(from, to)| (from.clone(), to.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())).collect(),
+    };
+    let data = serde_json::to_vec(&m).map_err(io::Error::other)?;
+    let tmp = dir.join(format!("{}.tmp", MANIFEST));
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(tmp, dir.join(MANIFEST))
+}
+
+fn pid_alive(pid: u32) -> bool {
+    pid > 0 && (unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 || errno() == libc::EPERM)
+}
+
 impl Staging {
     /// A staging folder the reaper leaves alone until `commit`.
     pub fn new(label: &Path) -> io::Result<Self> {
@@ -370,6 +396,10 @@ impl Staging {
         std::fs::create_dir_all(&g)?;
         let dir = g.join(format!(".staging-{}", grave_name(label, None)));
         std::fs::create_dir(&dir)?;
+        if let Err(e) = write_manifest(&dir, &[]) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
         Ok(Self { dir, moved: vec![], reapable: false })
     }
 
@@ -385,6 +415,12 @@ impl Staging {
     /// Moves `p` in, or fails without touching it.
     pub fn take(&mut self, p: &Path) -> io::Result<()> {
         let to = self.dir.join(self.moved.len().to_string());
+        if !self.reapable {
+            // Recorded before the move: a move the manifest does not name could not go back.
+            let mut planned = self.moved.clone();
+            planned.push((p.to_path_buf(), to.clone()));
+            write_manifest(&self.dir, &planned)?;
+        }
         rename_new(p, &to)?;
         self.moved.push((p.to_path_buf(), to));
         Ok(())
@@ -414,6 +450,7 @@ impl Staging {
             }
         }
         if stuck == 0 {
+            let _ = std::fs::remove_file(self.dir.join(MANIFEST));
             let _ = std::fs::remove_dir(&self.dir);
             Ok(())
         } else {
@@ -434,6 +471,64 @@ pub struct Reaped {
 pub fn pending() -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(graveyard()) else { return vec![] };
     rd.flatten().filter(|e| !e.file_name().as_bytes().starts_with(b".")).map(|e| e.path()).collect()
+}
+
+fn staging_dirs() -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(graveyard()) else { return vec![] };
+    rd.flatten().filter(|e| e.file_name().as_bytes().starts_with(b".staging-")).map(|e| e.path()).collect()
+}
+
+fn read_manifest(dir: &Path) -> Option<Manifest> {
+    serde_json::from_slice(&std::fs::read(dir.join(MANIFEST)).ok()?).ok()
+}
+
+/// What `recover_staging` did with staging folders an interrupted clean left behind.
+#[derive(Debug, Default, Clone)]
+pub struct Recovered {
+    /// Folders put back where they were.
+    pub restored: usize,
+    /// Folders whose place is gone (the worktree was removed), handed to the reaper.
+    pub buried: usize,
+}
+
+/// Staging folders whose clean died before it committed or undid them (a worktree's ignored
+/// folders, moved aside before `git worktree remove`): each folder goes back when the folder
+/// it came from is still there and nothing took its name, otherwise to the reaper. Staging
+/// folders of a running clean, and ones without a manifest, are left alone.
+pub fn recover_staging() -> Recovered {
+    let mut out = Recovered::default();
+    for dir in staging_dirs() {
+        let Some(m) = read_manifest(&dir) else { continue };
+        if pid_alive(m.pid) {
+            continue;
+        }
+        let mut stuck = 0;
+        for (from, name) in &m.moved {
+            let staged = dir.join(name);
+            if name.is_empty() || name.contains('/') || std::fs::symlink_metadata(&staged).is_err() {
+                continue;
+            }
+            let home_there = from.parent().is_some_and(|p| std::fs::symlink_metadata(p).is_ok_and(|md| md.is_dir()));
+            if home_there && std::fs::symlink_metadata(from).is_err() && rename_new(&staged, from).is_ok() {
+                out.restored += 1;
+            } else if rename_new(&staged, &graveyard().join(grave_name(from, None))).is_ok() {
+                out.buried += 1;
+            } else {
+                stuck += 1;
+            }
+        }
+        if stuck == 0 {
+            let _ = std::fs::remove_file(dir.join(MANIFEST));
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+    out
+}
+
+/// Staging folders nothing will deal with on its own: no manifest, or ones whose clean died
+/// and whose folders could not be put back or buried. `poo doctor` lists them.
+pub fn staging_leftovers() -> Vec<PathBuf> {
+    staging_dirs().into_iter().filter(|d| read_manifest(d).is_none_or(|m| !pid_alive(m.pid))).collect()
 }
 
 /// Holds the reaper lock until dropped. One reaper erases at a time; another waits its turn.
@@ -469,6 +564,8 @@ fn reaper_lock() -> Option<ReaperLock> {
 pub fn reap() -> Reaped {
     let mut out = Reaped::default();
     let Some(_lock) = reaper_lock() else { return out };
+    // What an interrupted clean left staged goes back, or joins what this pass erases.
+    recover_staging();
     let mut failed: std::collections::HashSet<PathBuf> = Default::default();
     loop {
         let todo: Vec<PathBuf> = pending().into_iter().filter(|p| !failed.contains(p)).collect();

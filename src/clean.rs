@@ -1137,6 +1137,8 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
     let mut cancelled = false;
     if !opts.dry_run {
         crate::backup::enforce(&opts.backup);
+        // Folders an interrupted clean moved aside go back (or to the reaper) first.
+        crate::delete::recover_staging();
     }
     let before = crate::fsutil::disk_info(&home()).free;
     // Unknown means skip: without the process list poo cannot tell whether a build or an

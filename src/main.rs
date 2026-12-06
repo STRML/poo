@@ -1801,6 +1801,7 @@ fn real_main(cli: Cli) -> R {
                 "mods": ctx.cat.mods.len(), "rules": ctx.cat.rules.len(), "mod_errors": ctx.cat.errors,
                 "safety_errors": poo::safety::invalid(&ctx.cfg.safety, &ctx.cat),
                 "report_age_seconds": poo::scan::load_report().map(|r| poo::util::now() - r.scanned_at),
+                "staging_leftovers": poo::delete::staging_leftovers(),
                 "tools": tools,
                 "integrations": st,
                 "managed_by": poo::update::managed_by(&std::env::current_exe().unwrap_or_default()),
@@ -1891,6 +1892,15 @@ fn print_doctor(ctx: &Ctx, roots: &[std::path::PathBuf], detected: bool, integra
     // Your own safety lists: an entry that does not parse is skipped, so say so.
     for e in poo::safety::invalid(&ctx.cfg.safety, &ctx.cat) {
         line(Some(false), format!("Skipped in config.toml: {}", e), Some("fix or remove it: `poo config rm <key> <entry>` or `poo config edit`".into()));
+    }
+
+    // Folders an interrupted clean moved aside that nothing puts back on its own.
+    for d in poo::delete::staging_leftovers() {
+        line(
+            Some(false),
+            format!("An interrupted clean left folders in {}", tilde(&d)),
+            Some("`poo gc` puts back what it can; move anything else you need out of there by hand".into()),
+        );
     }
 
     // Roots.
