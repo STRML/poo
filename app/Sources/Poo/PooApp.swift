@@ -44,6 +44,9 @@ struct PooApp: App {
         }
         .defaultSize(width: 1120, height: 740)
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About Poo") { AboutPanel.show() }
+            }
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") { updater.checkForUpdates() }
                     .disabled(!updater.enabled || !updater.canCheck)
@@ -71,7 +74,7 @@ struct PooApp: App {
                 Divider()
             }
             CommandGroup(replacing: .help) {
-                Button("Poo on GitHub") { NSWorkspace.shared.open(URL(string: "https://github.com/\(ProblemReport.repo)#readme")!) }
+                Button("Poo on GitHub") { NSWorkspace.shared.open(AboutPanel.github) }
                 Button("Report a Problem…") { ProblemReport.start() }
                     .disabled(ProblemReport.state.open)
             }

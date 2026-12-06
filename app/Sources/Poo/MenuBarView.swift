@@ -239,6 +239,16 @@ struct MenuBarView: View {
             Spacer()
             refreshButton
             Menu {
+                Section("Poo \(AboutPanel.version)") {
+                    Button("About Poo") { AboutPanel.show() }
+                    if let v = updater.available {
+                        Button("Update to \(v)…") { Task { await updater.install() } }
+                    } else {
+                        Button(updater.enabled ? "Check for Updates…" : "Updates Off in This Build") { updater.checkForUpdates() }
+                            .disabled(!updater.enabled || !updater.canCheck)
+                    }
+                }
+                Divider()
                 Button("Settings…") {
                     NSApp.activate(ignoringOtherApps: true)
                     openSettings()
@@ -247,11 +257,13 @@ struct MenuBarView: View {
                 Button("Rescan Everything") { Task { await store.scan(full: true) } }
                     .disabled(store.scanning)
                 Divider()
-                Button("Elsewhere on This Mac") { open(.elsewhere) }
                 Button("Backups") { open(.backups) }
+                Button("Elsewhere on This Mac") { open(.elsewhere) }
                 Divider()
                 Button("Report a Problem…") { ProblemReport.start() }
                     .disabled(ProblemReport.state.open)
+                Button("Poo on GitHub") { NSWorkspace.shared.open(AboutPanel.github) }
+                Divider()
                 Button("Quit Poo") { NSApp.terminate(nil) }
                     .keyboardShortcut("q")
             } label: {
