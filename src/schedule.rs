@@ -451,6 +451,21 @@ impl RunLock {
     }
 }
 
+/// The holder note is cleared while the lock is still held, so the next reader of run.lock
+/// can tell a clean is running without touching the lock itself.
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        let _ = self.0.set_len(0);
+    }
+}
+
+/// Whether a clean holds the run lock now, read without taking it (taking it, even for an
+/// instant, could make a scheduled clean find it busy and skip). A note left by a process
+/// that has exited does not count.
+pub fn clean_running() -> bool {
+    holder().is_some_and(|h| h.pid != 0 && h.pid != std::process::id() && unsafe { libc::kill(h.pid as libc::pid_t, 0) } == 0)
+}
+
 /// The current holder of the run lock, if any. Only meaningful while the lock is held.
 pub fn holder() -> Option<Holder> {
     let text = std::fs::read_to_string(run_lock_path()).ok()?;

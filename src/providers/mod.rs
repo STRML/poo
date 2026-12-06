@@ -14,38 +14,70 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// An item before classification. Saved in the scan index for incremental rescans.
+// Empty fields are left out of index.json (a third of it on a big disk) and read back as defaults.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Raw {
     pub path: PathBuf,
     pub name: String,
     pub rule: String,
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "sized_with_top_children")]
     pub sized: Option<(Sized, Vec<Child>)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_used: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tier: Option<Tier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reasons: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub orphan: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub action: Option<ActionKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub meta: BTreeMap<String, Value>,
     /// Not a filesystem path (docker://, simruntime://).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub is_virtual: bool,
     /// Bytes counted elsewhere but freed together with this item.
+    #[serde(skip_serializing_if = "is_zero")]
     pub nested_bytes: u64,
     #[serde(skip)]
     pub exclude: HashSet<PathBuf>,
     /// Where it came from: walk, ignored, global, provider, slow, worktree.
-    #[serde(default)]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub origin: String,
     /// Sized without its claimed descendants, so nested items are not double counted.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub disjoint: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub risks: Vec<crate::model::Risk>,
     /// Shown and sized, never cleaned by poo (its owner manages it).
-    #[serde(default)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub report_only: bool,
+}
+
+/// Reports show an item's 16 biggest children (they come sorted), so the index keeps only those.
+pub const SHOWN_CHILDREN: usize = 16;
+
+fn sized_with_top_children<S: serde::Serializer>(v: &Option<(Sized, Vec<Child>)>, s: S) -> Result<S::Ok, S::Error> {
+    match v {
+        Some((sized, children)) => s.serialize_some(&(sized, &children[..children.len().min(SHOWN_CHILDREN)])),
+        None => s.serialize_none(),
+    }
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 pub fn parse_iso(s: &str) -> Option<i64> {

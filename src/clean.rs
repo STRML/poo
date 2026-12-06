@@ -698,7 +698,8 @@ fn worktree_admit(item: &Item, opts: &CleanOptions, procs_list: &[Proc]) -> Resu
         }
         warnings.push(format!("recent: {}", e));
     }
-    if unreachable_head(item)?.is_some() && !opts.backup.rescue_branches {
+    // With rescue branches on, the removal itself asks (right before it removes) and saves them.
+    if !opts.backup.rescue_branches && unreachable_head(item)?.is_some() {
         if mode < RiskLevel::Danger {
             return Err("detached commits on no branch, and backup.rescue_branches is off (needs --dangerously-include-protected, which loses them)".into());
         }
@@ -735,9 +736,12 @@ fn remove_worktree(item: &Item, opts: &CleanOptions, notes: &mut Vec<String>) ->
     } else {
         label
     };
+    // What git ignores here, read once: the backup takes its small files, step 4 its folders.
+    let ignored = git::ignored_listing(wt);
     // 1. Copy small ignored files (.env, Local.xcconfig...) that removal would delete.
     if cfgb.config_files {
-        let small = git::small_ignored_files(wt, cfgb.max_file_bytes)?;
+        let listing = ignored.as_deref().ok_or("could not list ignored files for backup")?;
+        let small = git::small_ignored_files_in(wt, listing, cfgb.max_file_bytes)?;
         if !small.is_empty() {
             let dest = crate::backup::new_folder(&label).map_err(|e| format!("could not create worktree backup: {}", e))?;
             let total = copy_ignored_files(wt, &dest, &small, cfgb.max_total_bytes).map_err(|e| {
@@ -842,7 +846,7 @@ fn remove_worktree(item: &Item, opts: &CleanOptions, notes: &mut Vec<String>) ->
     }
     // 4. Move ignored folders (node_modules, target, DerivedData) aside first, so git only
     // deletes the checked-in files one by one; if git refuses, they go back.
-    let staged = stage_ignored(wt);
+    let staged = stage_ignored(wt, ignored.as_deref());
     // 5. Remove. What is left is committed, stashed, ignored or known build output, so
     // --force only skips git's refusal over untracked build folders.
     if let Err(e) = git_out(&repo, &["worktree", "remove", "--force", &item.path]) {
@@ -871,10 +875,10 @@ fn remove_worktree(item: &Item, opts: &CleanOptions, notes: &mut Vec<String>) ->
 /// Moves a worktree's ignored folders into a staging area on the same volume, so removing the
 /// worktree leaves git only the checked-in files. Only real folders inside the worktree (no
 /// symlink on the way, same volume) move; a folder that cannot move stays for git to delete.
-fn stage_ignored(wt: &Path) -> Option<crate::delete::Staging> {
+fn stage_ignored(wt: &Path, listing: Option<&[u8]>) -> Option<crate::delete::Staging> {
     let dev = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| std::os::unix::fs::MetadataExt::dev(&m));
     let wt_dev = dev(wt)?;
-    let dirs: Vec<PathBuf> = git::ignored_dirs(wt)
+    let dirs: Vec<PathBuf> = git::ignored_dirs_in(wt, listing?)
         .into_iter()
         .filter(|d| {
             let Ok(rel) = d.strip_prefix(wt) else { return false };

@@ -13,7 +13,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -722,7 +722,7 @@ fn worktree_items_with(rule: &Rule, projects: &[FoundProject], raws: &[Raw], ctx
         .filter(|p| p.kind == "repo")
         .map(|p| (p.path.clone(), p))
         .collect();
-    let defaults: Mutex<HashMap<PathBuf, Option<String>>> = Mutex::new(HashMap::new());
+    let defaults: RepoDefaults = Mutex::new(HashMap::new());
     let real: Vec<&Raw> = raws.iter().filter(|r| !r.is_virtual).collect();
     let real_index = PathIndex::new(real.iter().map(|r| r.path.as_path()));
     projects
@@ -866,17 +866,20 @@ struct WorktreeGit {
 }
 
 /// None for orphans and worktrees whose repository is unknown (git has nothing to say).
-fn worktree_git(p: &FoundProject, defaults: &Mutex<HashMap<PathBuf, Option<String>>>, artifacts: &[PathBuf], cfg: &Config, prs: &providers::prs::PrCache) -> Option<WorktreeGit> {
+/// Per repository: its default branch and the refs of it that exist, asked once per scan.
+/// The map's lock is only held to find a repository's cell; git runs outside it.
+type RepoDefaults = Mutex<HashMap<PathBuf, Arc<OnceLock<Option<(String, Vec<String>)>>>>>;
+
+fn worktree_git(p: &FoundProject, defaults: &RepoDefaults, artifacts: &[PathBuf], cfg: &Config, prs: &providers::prs::PrCache) -> Option<WorktreeGit> {
     if p.kind == "orphan" {
         return None;
     }
     let repo = p.repo.clone()?;
-    let default = {
-        let mut d = defaults.lock().unwrap();
-        d.entry(repo.clone()).or_insert_with(|| git::default_branch(&repo)).clone()
-    };
+    let cell = defaults.lock().unwrap().entry(repo.clone()).or_default().clone();
+    let resolved = cell.get_or_init(|| git::default_branch(&repo).map(|d| (d.clone(), git::default_targets(&repo, &d))));
+    let default = resolved.as_ref().map(|(d, _)| d.clone());
     let head_ref = p.branch.clone().or_else(|| p.head.clone()).unwrap_or_else(|| "HEAD".into());
-    let mut landed = default.as_ref().and_then(|d| git::landed(&repo, &head_ref, d, p.branch.as_deref()));
+    let mut landed = resolved.as_ref().and_then(|(_, targets)| git::landed_on(&repo, &head_ref, targets, p.branch.as_deref()));
     // Squash merges of a branch that moved on after merging only show up in the PR.
     if !landed.as_ref().map_or(false, |l| l.complete()) {
         if let Some(b) = &p.branch {
@@ -1357,7 +1360,7 @@ fn build_report(
             action: Action { kind: action_kind, command },
             risks,
             safeguards,
-            children: children.into_iter().take(16).collect(),
+            children: children.into_iter().take(providers::SHOWN_CHILDREN).collect(),
             meta: raw.meta,
             report_only,
             recommend,
