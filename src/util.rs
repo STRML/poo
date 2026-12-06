@@ -13,9 +13,39 @@ pub fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// Whether this process has Full Disk Access (it can list the TCC database folder).
+/// Folders only Full Disk Access can list, in the order they are tried. macOS 27 no longer
+/// has the per-user TCC folder, so the ones after it carry the check there.
+pub const FULL_DISK_ACCESS_PROBES: [&str; 4] =
+    ["Library/Application Support/com.apple.TCC", "Library/Safari", "Library/Mail", "Library/Messages"];
+
+/// Whether this process has Full Disk Access: the first probe folder that exists decides,
+/// since the grant covers all of them at once. Never prompts.
 pub fn has_full_disk_access() -> bool {
-    std::fs::read_dir(home().join("Library/Application Support/com.apple.TCC")).is_ok()
+    full_disk_access_in(&home())
+}
+
+fn full_disk_access_in(home: &Path) -> bool {
+    for rel in FULL_DISK_ACCESS_PROBES {
+        match std::fs::read_dir(home.join(rel)) {
+            Ok(_) => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn full_disk_access_skips_missing_probe_folders() {
+    let home = std::env::temp_dir().join(format!("poo-fda-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    assert!(!full_disk_access_in(&home));
+    // No TCC folder (macOS 27), but a readable Safari folder still answers.
+    std::fs::create_dir_all(home.join("Library/Safari")).unwrap();
+    assert!(full_disk_access_in(&home));
+    std::fs::remove_dir_all(&home).unwrap();
 }
 
 /// The per-user cache folder macOS keeps next to $TMPDIR (/var/folders/../C).

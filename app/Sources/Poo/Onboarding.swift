@@ -20,9 +20,18 @@ enum Onboarding {
 
     static var isBundled: Bool { Bundle.main.bundleIdentifier != nil && Bundle.main.bundleURL.pathExtension == "app" }
 
-    /// Reading the TCC folder works only with Full Disk Access, and never prompts.
+    /// Folders only Full Disk Access can list; the first that exists decides. macOS 27 has
+    /// no per-user TCC folder, so the others carry the check there. Same list as the CLI's
+    /// `util::FULL_DISK_ACCESS_PROBES`. Never prompts.
     static var hasFullDiskAccess: Bool {
-        (try? FileManager.default.contentsOfDirectory(atPath: NSHomeDirectory() + "/Library/Application Support/com.apple.TCC")) != nil
+        for rel in ["Library/Application Support/com.apple.TCC", "Library/Safari", "Library/Mail", "Library/Messages"] {
+            if let dir = opendir(NSHomeDirectory() + "/" + rel) {
+                closedir(dir)
+                return true
+            }
+            if errno != ENOENT { return false }
+        }
+        return false
     }
 }
 
