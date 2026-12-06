@@ -652,11 +652,29 @@ fn worktree_artifacts(item: &Item) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// The worktree's HEAD when it is detached at commits no branch or remote branch has, asked
+/// now: commits made after the scan are not in the report.
+fn unreachable_head(item: &Item) -> Result<Option<String>, String> {
+    let repo = item.repo.as_deref().ok_or("worktree has no repo")?;
+    if git_out(&item.path, &["symbolic-ref", "-q", "HEAD"]).is_ok() {
+        return Ok(None);
+    }
+    let head = git_out(&item.path, &["rev-parse", "--verify", "HEAD"]).map_err(|e| format!("could not read HEAD: {}", e))?;
+    Ok((!git::reachable(Path::new(repo), &head)).then_some(head))
+}
+
 /// What a worktree holds now that removing it would lose for good, whatever the report said:
 /// checkouts inside it (a clone in vendor/, an agent's worktree, a submodule) go with it, and
 /// poo cannot stash or rescue their work. Refused below danger mode; warnings in it.
-fn worktree_admit(item: &Item, mode: RiskLevel) -> Result<Vec<String>, String> {
+fn worktree_admit(item: &Item, opts: &CleanOptions) -> Result<Vec<String>, String> {
+    let mode = opts.mode;
     let mut warnings = vec![];
+    if unreachable_head(item)?.is_some() && !opts.backup.rescue_branches {
+        if mode < RiskLevel::Danger {
+            return Err("detached commits on no branch, and backup.rescue_branches is off (needs --dangerously-include-protected, which loses them)".into());
+        }
+        warnings.push("unreachable-commits: detached commits on no branch are lost (dangling until git gc)".into());
+    }
     match git::nested_checkouts(Path::new(&item.path), &worktree_artifacts(item)) {
         Ok(nested) => {
             for n in nested.iter().filter(|n| n.loses.is_some()) {
@@ -760,10 +778,10 @@ fn remove_worktree(item: &Item, opts: &CleanOptions, notes: &mut Vec<String>) ->
             notes.push(format!("discarded uncommitted work ({}) because backup.stash_dirty is off", dirty.summary()));
         }
     }
-    // 3. Detached commits on no branch get a rescue branch.
-    if has("unreachable-commits") {
+    // 3. Detached commits on no branch get a rescue branch. Asked now, not from the report:
+    // commits made after the scan count too.
+    if let Some(head) = unreachable_head(item)? {
         if cfgb.rescue_branches {
-            let head = git_out(&item.path, &["rev-parse", "HEAD"])?;
             let branch = format!("poo/{}-{}", label, now());
             git_out(&repo, &["branch", &branch, &head])?;
             let b = crate::backup::record(crate::backup::Backup {
@@ -781,8 +799,13 @@ fn remove_worktree(item: &Item, opts: &CleanOptions, notes: &mut Vec<String>) ->
                 exists: true,
             }).map_err(|e| format!("could not record worktree rescue branch: {}", e))?;
             notes.push(format!("kept detached commits on branch {} (backup {})", branch, b.id));
+        } else if mode < RiskLevel::Danger {
+            return Err("detached commits on no branch, and backup.rescue_branches is off; needs --dangerously-include-protected, which loses them".into());
         } else {
-            notes.push("detached commits left to the reflog because backup.rescue_branches is off".into());
+            notes.push(format!(
+                "detached commits at {} are lost because backup.rescue_branches is off (dangling until git gc)",
+                &head[..head.len().min(12)]
+            ));
         }
     }
     if has("locked") {
@@ -1035,7 +1058,7 @@ pub fn admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &[Proc
         warnings.push(e);
     }
     if item.action.kind == ActionKind::WorktreeRemove {
-        warnings.extend(worktree_admit(item, opts.mode)?);
+        warnings.extend(worktree_admit(item, opts)?);
     }
     Ok(warnings)
 }

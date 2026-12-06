@@ -843,7 +843,7 @@ fn worktree_items_with(rule: &Rule, projects: &[FoundProject], raws: &[Raw], ctx
             } else {
                 raw.tier = Some(Tier::Review);
                 raw.reasons.push("detached commits are not on any branch".into());
-                raw.risks.push(Risk::new("unreachable-commits", RiskLevel::Danger, "detached commits on no branch would only survive in the reflog; poo tags them poo/<name> first"));
+                raw.risks.push(Risk::new("unreachable-commits", RiskLevel::Danger, "detached commits on no branch would be lost (dangling until git gc); poo saves them on a poo/<name> branch first when backup.rescue_branches is on"));
             }
             Some(raw)
         })
@@ -1505,7 +1505,7 @@ fn safeguards_for(cfg: &Config, rule: &Rule, action: ActionKind, command: Option
                 v.push(if b.rescue_branches {
                     "Saves detached commits to a poo/ branch first".to_string()
                 } else {
-                    "Leaves detached commits to the reflog (backup.rescue_branches is off)".to_string()
+                    "Loses detached commits (backup.rescue_branches is off; they dangle until git gc)".to_string()
                 });
             }
             if raw.meta.get("merged").and_then(|x| x.as_bool()) == Some(true) {
