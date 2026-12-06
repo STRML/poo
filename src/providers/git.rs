@@ -370,10 +370,41 @@ pub fn is_merged(repo: &Path, head: &str, default: &str) -> bool {
     landed(repo, head, default, None).map_or(false, |l| l.complete())
 }
 
+/// Cached per-repo default branch refs and root tree so checking many worktrees of one repo
+/// does not repeat `git rev-parse` for every checkout.
+#[derive(Debug, Clone, Default)]
+pub struct RepoTargets {
+    pub default: Option<String>,
+    pub targets: Vec<String>,
+    pub primary_tree: Option<String>,
+}
+
+pub fn repo_targets(repo: &Path) -> RepoTargets {
+    let Some(default) = default_branch(repo) else {
+        return RepoTargets::default();
+    };
+    let targets = default_targets(repo, &default);
+    let primary_tree = targets
+        .first()
+        .and_then(|t| git(repo, &["rev-parse", &format!("{}^{{tree}}", t)], 5))
+        .map(|o| o.trim().to_string());
+    RepoTargets { default: Some(default), targets, primary_tree }
+}
+
 /// Whether and how `head`'s work reached the default branch, from cheapest check to dearest.
 /// `branch` enables the upstream check; PR state is asked separately (see `merged_pr`).
 pub fn landed(repo: &Path, head: &str, default: &str, branch: Option<&str>) -> Option<Landed> {
     let targets = default_targets(repo, default);
+    landed_with_targets(repo, head, &targets, None, branch)
+}
+
+pub fn landed_with_targets(
+    repo: &Path,
+    head: &str,
+    targets: &[String],
+    cached_tree: Option<&str>,
+    branch: Option<&str>,
+) -> Option<Landed> {
     if targets.iter().any(|t| succeeds(repo, &["merge-base", "--is-ancestor", head, t])) {
         return Some(Landed::Ancestor);
     }
@@ -383,7 +414,10 @@ pub fn landed(repo: &Path, head: &str, default: &str, branch: Option<&str>) -> O
     let ahead: u64 = git(repo, &["rev-list", "--count", &format!("{}..{}", target, head)], 10)?.trim().parse().ok()?;
     if ahead > 0 && ahead <= 500 {
         let merged_tree = git(repo, &["merge-tree", "--write-tree", target, head], 20).and_then(|o| o.lines().next().map(|l| l.trim().to_string()));
-        let main_tree = git(repo, &["rev-parse", &format!("{}^{{tree}}", target)], 5).map(|o| o.trim().to_string());
+        let main_tree = match cached_tree {
+            Some(t) => Some(t.to_string()),
+            None => git(repo, &["rev-parse", &format!("{}^{{tree}}", target)], 5).map(|o| o.trim().to_string()),
+        };
         if merged_tree.is_some() && merged_tree == main_tree {
             return Some(Landed::Tree);
         }
@@ -440,38 +474,79 @@ pub fn reachable(repo: &Path, head: &str) -> bool {
         .map_or(false, |o| !o.trim().is_empty())
 }
 
-/// Ignored files (not folders) small enough to be config: .env, Local.xcconfig, keys.
-pub fn small_ignored_files(checkout: &Path, max_bytes: u64) -> Result<Vec<PathBuf>, String> {
+/// Ignored files (small enough to be config) and top-level ignored directories in a single
+/// `git ls-files` pass.
+pub fn ignored_entries(checkout: &Path, max_bytes: Option<u64>) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     let dir = checkout.to_str().ok_or("worktree path is not valid UTF-8")?;
     let out = run_capture_bytes(
         &["git", "--no-optional-locks", "-C", dir, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
         30,
-    ).ok_or("could not list ignored files for backup")?;
+    )
+    .ok_or("could not list ignored files for backup")?;
     let mut files = Vec::new();
-    for entry in out.split(|&b| b == 0).filter(|s| !s.is_empty() && !s.ends_with(b"/")) {
-        let path = PathBuf::from(OsStr::from_bytes(entry));
-        let metadata = std::fs::symlink_metadata(checkout.join(&path))
-            .map_err(|e| format!("could not inspect ignored file for backup: {}", e))?;
-        if metadata.is_file() && metadata.len() <= max_bytes {
-            files.push(path);
+    let mut dirs = Vec::new();
+    for entry in out.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        if let Some(d) = entry.strip_suffix(b"/") {
+            dirs.push(checkout.join(OsStr::from_bytes(d)));
+        } else if let Some(limit) = max_bytes {
+            let path = PathBuf::from(OsStr::from_bytes(entry));
+            let metadata = std::fs::symlink_metadata(checkout.join(&path))
+                .map_err(|e| format!("could not inspect ignored file for backup: {}", e))?;
+            if metadata.is_file() && metadata.len() <= limit {
+                files.push(path);
+            }
         }
     }
-    Ok(files)
+    Ok((files, dirs))
+}
+
+/// Ignored files (not folders) small enough to be config: .env, Local.xcconfig, keys.
+pub fn small_ignored_files(checkout: &Path, max_bytes: u64) -> Result<Vec<PathBuf>, String> {
+    ignored_entries(checkout, Some(max_bytes)).map(|(files, _)| files)
+}
+
+/// Checks which of `paths` are ignored by git in `dir` in a single `git check-ignore --stdin` call.
+pub fn batch_check_ignore(dir: &Path, paths: &[&str]) -> std::collections::HashSet<String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut ignored = std::collections::HashSet::new();
+    if paths.is_empty() {
+        return ignored;
+    }
+    let mut child = match Command::new("git")
+        .args(["--no-optional-locks", "-C", &dir.to_string_lossy(), "check-ignore", "-z", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return ignored,
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let mut buf = Vec::new();
+        for p in paths {
+            buf.extend_from_slice(p.as_bytes());
+            buf.push(0);
+        }
+        let _ = std::thread::spawn(move || {
+            let _ = stdin.write_all(&buf);
+        });
+    }
+    if let Ok(out) = child.wait_with_output() {
+        // Exit 0 = some ignored, exit 1 = none ignored, 128 = error.
+        if out.status.code() == Some(0) {
+            for entry in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+                ignored.insert(String::from_utf8_lossy(entry).into_owned());
+            }
+        }
+    }
+    ignored
 }
 
 /// Ignored directories at the top of each ignored subtree, relative to the repo.
 pub fn ignored_dirs(repo: &Path) -> Vec<PathBuf> {
-    let Some(out) = git(
-        repo,
-        &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
-        30,
-    ) else {
-        return vec![];
-    };
-    out.split('\0')
-        .filter(|s| s.ends_with('/'))
-        .map(|s| repo.join(s.trim_end_matches('/')))
-        .collect()
+    ignored_entries(repo, None).map(|(_, dirs)| dirs).unwrap_or_default()
 }
 
 pub fn agent_for_path(path: &Path, homes: &[(PathBuf, String)]) -> Option<String> {

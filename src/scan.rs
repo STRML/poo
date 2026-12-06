@@ -671,6 +671,7 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
         // Save what this scan saw, so the next one only re-measures what changed.
         if opts.roots.is_none() && !opts.no_providers && !opts.roots_only {
             let parts = fingerprint_parts(cfg, cat, &roots);
+            compact_raws(&mut raws);
             save_index(&Index {
                 version: INDEX_VERSION,
                 fingerprint: fingerprint_of(&parts),
@@ -722,7 +723,7 @@ fn worktree_items_with(rule: &Rule, projects: &[FoundProject], raws: &[Raw], ctx
         .filter(|p| p.kind == "repo")
         .map(|p| (p.path.clone(), p))
         .collect();
-    let defaults: Mutex<HashMap<PathBuf, Option<String>>> = Mutex::new(HashMap::new());
+    let defaults: Mutex<HashMap<PathBuf, git::RepoTargets>> = Mutex::new(HashMap::new());
     let real: Vec<&Raw> = raws.iter().filter(|r| !r.is_virtual).collect();
     let real_index = PathIndex::new(real.iter().map(|r| r.path.as_path()));
     projects
@@ -866,17 +867,39 @@ struct WorktreeGit {
 }
 
 /// None for orphans and worktrees whose repository is unknown (git has nothing to say).
-fn worktree_git(p: &FoundProject, defaults: &Mutex<HashMap<PathBuf, Option<String>>>, artifacts: &[PathBuf], cfg: &Config, prs: &providers::prs::PrCache) -> Option<WorktreeGit> {
+fn worktree_git(p: &FoundProject, defaults: &Mutex<HashMap<PathBuf, git::RepoTargets>>, artifacts: &[PathBuf], cfg: &Config, prs: &providers::prs::PrCache) -> Option<WorktreeGit> {
     if p.kind == "orphan" {
         return None;
     }
     let repo = p.repo.clone()?;
-    let default = {
+    let rt = {
         let mut d = defaults.lock().unwrap();
-        d.entry(repo.clone()).or_insert_with(|| git::default_branch(&repo)).clone()
+        d.entry(repo.clone()).or_insert_with(|| git::repo_targets(&repo)).clone()
     };
+    let default = rt.default;
     let head_ref = p.branch.clone().or_else(|| p.head.clone()).unwrap_or_else(|| "HEAD".into());
-    let mut landed = default.as_ref().and_then(|d| git::landed(&repo, &head_ref, d, p.branch.as_deref()));
+    // Run the independent read-only git queries (merge status, small ignored files, dirty status, nested checkouts) in parallel.
+    let ((mut landed, config_files), (dirty, nested)) = rayon::join(
+        || {
+            rayon::join(
+                || {
+                    if rt.targets.is_empty() {
+                        None
+                    } else {
+                        git::landed_with_targets(&repo, &head_ref, &rt.targets, rt.primary_tree.as_deref(), p.branch.as_deref())
+                    }
+                },
+                || {
+                    if cfg.backup.config_files {
+                        git::small_ignored_files(&p.path, cfg.backup.max_file_bytes).ok().map(|files| files.len())
+                    } else {
+                        None
+                    }
+                },
+            )
+        },
+        || rayon::join(|| git::dirty_state(&p.path, artifacts), || Some(git::nested_checkouts(&p.path, artifacts))),
+    );
     // Squash merges of a branch that moved on after merging only show up in the PR.
     if !landed.as_ref().map_or(false, |l| l.complete()) {
         if let Some(b) = &p.branch {
@@ -887,13 +910,6 @@ fn worktree_git(p: &FoundProject, defaults: &Mutex<HashMap<PathBuf, Option<Strin
         }
     }
     let merged = landed.as_ref().map_or(false, |l| l.complete());
-    let config_files = if cfg.backup.config_files {
-        git::small_ignored_files(&p.path, cfg.backup.max_file_bytes).ok().map(|files| files.len())
-    } else {
-        None
-    };
-    let dirty = git::dirty_state(&p.path, artifacts);
-    let nested = Some(git::nested_checkouts(&p.path, artifacts));
     // Only asked when it decides something: not merged and not on a branch.
     let reachable = !merged && p.branch.is_none() && git::reachable(&repo, &head_ref);
     Some(WorktreeGit { default, landed, config_files, dirty, reachable, nested })
@@ -1872,8 +1888,22 @@ pub struct Index {
     pub brew_sig: String,
 }
 
-fn index_path() -> PathBuf {
+pub fn index_path() -> PathBuf {
     state_dir().join("index.json")
+}
+
+/// Drops per-child breakdowns that will never appear in a report (past top 16 or below 1 MB)
+/// so `index.json` stays compact and fast to load.
+fn compact_raws(raws: &mut [Raw]) {
+    for r in raws.iter_mut() {
+        if let Some((sz, children)) = r.sized.as_mut() {
+            if sz.bytes < 1_000_000 {
+                children.clear();
+            } else if children.len() > 16 {
+                children.truncate(16);
+            }
+        }
+    }
 }
 
 pub fn save_index(idx: &Index) {
@@ -1902,9 +1932,11 @@ pub fn forget_in_index(paths: &[String]) {
         ScanTurn::Done(_) => unreachable!("never reuses"),
     };
     if let Some(mut idx) = load_index() {
+        let exact: HashSet<&str> = paths.iter().map(|s| s.as_str()).collect();
+        let prefixes: Vec<String> = paths.iter().map(|g| format!("{}/", g)).collect();
         let gone = |r: &Raw| {
             let p = r.path.to_string_lossy();
-            paths.iter().any(|g| p == g.as_str() || p.starts_with(&format!("{}/", g)))
+            exact.contains(p.as_ref()) || prefixes.iter().any(|gp| p.starts_with(gp.as_str()))
         };
         if idx.raws.iter().any(|r| r.origin == "slow" && gone(r)) {
             idx.slow_at = 0;
@@ -1957,7 +1989,7 @@ fn gated_on(cat: &Catalog) -> Vec<String> {
 static FULL_REASON: Mutex<Option<String>> = Mutex::new(None);
 
 /// Records why an incremental scan falls back to a full walk (`POO_TRACE=1` prints it).
-fn full_walk_because(started: &Instant, reason: String) -> Option<Report> {
+fn full_walk_because<T>(started: &Instant, reason: String) -> Option<T> {
     trace(started, &format!("full walk: {}", reason));
     *FULL_REASON.lock().unwrap() = Some(reason);
     None
@@ -2031,11 +2063,17 @@ pub fn nearest_known(p: &Path, known: &HashSet<PathBuf>) -> Option<PathBuf> {
 
 /// Rescans using the index and the FSEvents journal. None when a full scan is needed.
 pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Option<Report> {
+    scan_incremental_with_cache(cfg, cat, opts, None).map(|(r, _)| r)
+}
+
+/// Like `scan_incremental`, reusing an in-memory `Index` when provided and returning the
+/// updated `Index` so long-lived callers (`poo watch`) do not re-parse `index.json` twice.
+pub fn scan_incremental_with_cache(cfg: &Config, cat: &Catalog, opts: &ScanOptions, cached: Option<Index>) -> Option<(Report, Index)> {
     let started = Instant::now();
     if opts.roots.is_some() || opts.no_providers || opts.roots_only {
         return full_walk_because(&started, "partial scan (roots or providers chosen)".into());
     }
-    let Some(idx) = load_index() else { return full_walk_because(&started, "no index".into()) };
+    let Some(idx) = cached.or_else(load_index) else { return full_walk_because(&started, "no index".into()) };
     if idx.version != INDEX_VERSION {
         return full_walk_because(&started, format!("index version {} (now {})", idx.version, INDEX_VERSION));
     }
@@ -2391,7 +2429,8 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     dirs.extend(std::mem::take(&mut *ctx.big.lock().unwrap()));
     dirs.sort_by(|a, b| a.0.cmp(&b.0));
     dirs.dedup_by(|a, b| a.0 == b.0);
-    save_index(&Index {
+    compact_raws(&mut raws);
+    let new_idx = Index {
         version: INDEX_VERSION,
         fingerprint: idx.fingerprint,
         parts: idx.parts,
@@ -2406,13 +2445,14 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
         projects: projects.clone(),
         slow_at,
         dirs,
-    });
+    };
+    save_index(&new_idx);
     trace(&started, "index");
     warnings.extend(blocked_warnings());
     let mut report = build_report(cfg, cat, raws, projects, &procs_list, roots, warnings, started);
     trace(&started, "report");
     report.warnings.retain(|w| !w.is_empty());
-    Some(report)
+    Some((report, new_idx))
 }
 
 /// Incremental when possible, full otherwise.

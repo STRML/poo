@@ -412,7 +412,9 @@ final class Store {
                 await reloadCachedReport()
                 selection.subtract(items.map(\.id))
                 await loadHistory()
-                await scan()
+                // The CLI already removed cleaned items from report.json; when `poo watch` is
+                // running it will pick up any remaining changes without spawning a competing scan.
+                if !watching { await scan() }
             }
         }
         return session
@@ -453,7 +455,7 @@ final class Store {
         selection.removeAll()
         updateFreeSpace()
         await loadHistory()
-        await scan()
+        if !watching { await scan() }
     }
 
     /// Below the low-disk guard's threshold, or under 10% free.

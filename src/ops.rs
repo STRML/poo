@@ -67,9 +67,11 @@ pub fn report(ctx: &Ctx, rescan: bool, opts: ScanOptions) -> Result<Report> {
 /// cached one still serves. Missing ids or an old cache fall back to `report`.
 pub fn report_for_ids(ctx: &Ctx, keys: &[String], opts: ScanOptions) -> Result<Report> {
     let cached = scan::load_report().filter(|r| {
-        r.version == crate::VERSION
-            && now() - r.scanned_at < ctx.cfg.scan.cache_minutes as i64 * 60
-            && keys.iter().all(|k| find_item(r, k).is_some())
+        if r.version != crate::VERSION || now() - r.scanned_at >= ctx.cfg.scan.cache_minutes as i64 * 60 {
+            return false;
+        }
+        let id_set: std::collections::HashSet<&str> = r.items.iter().map(|i| i.id.as_str()).collect();
+        keys.iter().all(|k| id_set.contains(k.as_str()) || find_item(r, k).is_some())
     });
     match cached {
         Some(r) if now() - r.scanned_at < IDS_FRESH_SECS => Ok(r),
@@ -161,9 +163,11 @@ impl std::error::Error for ReportOnlyError {}
 /// The items to clean for these ids or paths. Report-only items are refused here, so the
 /// CLI, the app and MCP all say the same thing.
 pub fn resolve_ids(r: &Report, keys: &[String]) -> Result<Vec<Item>> {
-    let mut out = vec![];
+    let by_id: std::collections::HashMap<&str, &Item> = r.items.iter().map(|i| (i.id.as_str(), i)).collect();
+    let mut out = Vec::with_capacity(keys.len());
     for k in keys {
-        match find_item(r, k) {
+        let found = by_id.get(k.as_str()).copied().or_else(|| find_item(r, k));
+        match found {
             Some(i) if i.report_only => {
                 return Err(ReportOnlyError(format!("{} is report-only: {}", i.name, crate::clean::report_only_message(i))).into())
             }
@@ -199,8 +203,9 @@ pub fn forget_cleaned(ctx: &Ctx, r: &mut Report, res: &crate::clean::CleanResult
     if gone.is_empty() {
         return;
     }
+    let gone_prefixes: Vec<String> = gone.iter().map(|g| format!("{}/", g)).collect();
     r.items.retain(|i| {
-        !gone.contains(i.path.as_str()) && !gone.iter().any(|g| i.path.starts_with(&format!("{}/", g)))
+        !gone.contains(i.path.as_str()) && !gone_prefixes.iter().any(|gp| i.path.starts_with(gp.as_str()))
     });
     r.total_bytes = r.items.iter().map(|i| i.bytes).sum();
     for b in &mut r.buckets {

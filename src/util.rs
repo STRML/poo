@@ -259,6 +259,92 @@ pub fn run_capture(cmd: &[&str], timeout_secs: u64) -> Option<String> {
     run_capture_bytes(cmd, timeout_secs).map(|out| String::from_utf8_lossy(&out).into_owned())
 }
 
+/// Waits for `child` to exit until `deadline`, stopping its process group on expiry.
+/// On macOS, uses kqueue `EVFILT_PROC` (`NOTE_EXIT`) so fast commands wake immediately with
+/// zero polling sleep.
+#[cfg(target_os = "macos")]
+fn wait_until(child: &mut std::process::Child, deadline: std::time::Instant) -> Result<Option<std::process::ExitStatus>, std::io::Error> {
+    if let Some(st) = child.try_wait()? {
+        return Ok(Some(st));
+    }
+    let pid = child.id() as usize;
+    let kq = unsafe { libc::kqueue() };
+    if kq >= 0 {
+        struct Kq(libc::c_int);
+        impl Drop for Kq {
+            fn drop(&mut self) {
+                unsafe { libc::close(self.0) };
+            }
+        }
+        let _kq = Kq(kq);
+        let kev = libc::kevent {
+            ident: pid,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        loop {
+            if let Some(st) = child.try_wait()? {
+                return Ok(Some(st));
+            }
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                stop_group(child);
+                return Ok(None);
+            };
+            let ts = libc::timespec {
+                tv_sec: left.as_secs() as libc::time_t,
+                tv_nsec: left.subsec_nanos() as libc::c_long,
+            };
+            let mut out: libc::kevent = unsafe { std::mem::zeroed() };
+            let n = unsafe { libc::kevent(kq, &kev, 1, &mut out, 1, &ts) };
+            if n > 0 {
+                return child.wait().map(Some);
+            }
+            if n == 0 {
+                if let Some(st) = child.try_wait()? {
+                    return Ok(Some(st));
+                }
+                stop_group(child);
+                return Ok(None);
+            }
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::EINTR {
+                continue;
+            }
+            // ESRCH: child exited before EVFILT_PROC registered.
+            if err == libc::ESRCH {
+                return child.wait().map(Some);
+            }
+            break;
+        }
+    }
+    wait_poll_until(child, deadline)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn wait_until(child: &mut std::process::Child, deadline: std::time::Instant) -> Result<Option<std::process::ExitStatus>, std::io::Error> {
+    wait_poll_until(child, deadline)
+}
+
+fn wait_poll_until(child: &mut std::process::Child, deadline: std::time::Instant) -> Result<Option<std::process::ExitStatus>, std::io::Error> {
+    let mut nap = std::time::Duration::from_millis(1);
+    loop {
+        match child.try_wait()? {
+            Some(status) => return Ok(Some(status)),
+            None => {
+                if std::time::Instant::now() > deadline {
+                    stop_group(child);
+                    return Ok(None);
+                }
+                std::thread::sleep(nap);
+                nap = (nap * 2).min(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+}
+
 pub(crate) fn run_capture_bytes(cmd: &[&str], timeout_secs: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
@@ -279,26 +365,15 @@ pub(crate) fn run_capture_bytes(cmd: &[&str], timeout_secs: u64) -> Option<Vec<u
         let _ = tx.send(stdout.read_to_end(&mut buf).ok().map(|_| buf));
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    // Most commands (git, simctl) answer in a few ms: poll often at first, then back off.
-    let mut nap = std::time::Duration::from_millis(1);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let out = finish_reading(&child, &rx, deadline);
-                return if status.success() { out } else { None };
-            }
-            Ok(None) => {
-                if std::time::Instant::now() > deadline {
-                    stop_group(&mut child);
-                    return None;
-                }
-                std::thread::sleep(nap);
-                nap = (nap * 2).min(std::time::Duration::from_millis(20));
-            }
-            Err(_) => {
-                stop_group(&mut child);
-                return None;
-            }
+    match wait_until(&mut child, deadline) {
+        Ok(Some(status)) => {
+            let out = finish_reading(&child, &rx, deadline);
+            if status.success() { out } else { None }
+        }
+        Ok(None) => None,
+        Err(_) => {
+            stop_group(&mut child);
+            None
         }
     }
 }
@@ -377,22 +452,16 @@ pub fn run_probe(argv: &[String], stdin: Option<&[u8]>, timeout_secs: u64) -> Pr
         let _ = tx.send(if a.trim().is_empty() { b } else { a });
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let text = finish_reading(&child, &rx, deadline);
-                let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(300).collect::<String>();
-                return if status.success() { Probe::Yes } else { Probe::No(line) };
-            }
-            Ok(None) if std::time::Instant::now() > deadline => {
-                stop_group(&mut child);
-                return Probe::Unknown(format!("`{}` did not answer within {}s", argv.join(" "), timeout_secs.max(1)));
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
-            Err(e) => {
-                stop_group(&mut child);
-                return Probe::Unknown(e.to_string());
-            }
+    match wait_until(&mut child, deadline) {
+        Ok(Some(status)) => {
+            let text = finish_reading(&child, &rx, deadline);
+            let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(300).collect::<String>();
+            if status.success() { Probe::Yes } else { Probe::No(line) }
+        }
+        Ok(None) => Probe::Unknown(format!("`{}` did not answer within {}s", argv.join(" "), timeout_secs.max(1))),
+        Err(e) => {
+            stop_group(&mut child);
+            Probe::Unknown(e.to_string())
         }
     }
 }

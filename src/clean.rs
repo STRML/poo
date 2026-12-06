@@ -391,7 +391,7 @@ fn floor_check_inner(item: &Item, rule_kind: Option<RuleKind>, rule_system: bool
 }
 
 /// Re-checks that an artifact still looks like what its rule describes.
-fn still_matches(item: &Item, cat: &Catalog) -> Result<(), String> {
+fn still_matches(item: &Item, cat: &Catalog, prechecked_ignored: Option<&std::collections::HashSet<String>>) -> Result<(), String> {
     let Some(rule) = cat.rule(&item.rule) else {
         return Err(format!("rule `{}` no longer exists", item.rule));
     };
@@ -408,11 +408,14 @@ fn still_matches(item: &Item, cat: &Catalog) -> Result<(), String> {
             return Err("no longer matches its rule".into());
         }
         if rule.ignored {
-            let ok = std::process::Command::new("git")
-                .args(["--no-optional-locks", "-C", &parent.to_string_lossy(), "check-ignore", "-q", &item.path])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
+            let ok = match prechecked_ignored {
+                Some(set) => set.contains(&item.path),
+                None => std::process::Command::new("git")
+                    .args(["--no-optional-locks", "-C", &parent.to_string_lossy(), "check-ignore", "-q", &item.path])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false),
+            };
             if !ok {
                 return Err("git no longer ignores it".into());
             }
@@ -735,38 +738,41 @@ fn remove_worktree(item: &Item, opts: &CleanOptions, notes: &mut Vec<String>) ->
     } else {
         label
     };
+    let artifacts = worktree_artifacts(item);
+    // 1 & 2 (pre-check): list ignored files+dirs once and check dirty state in parallel.
+    let (ignored_res, dirty_res) = rayon::join(
+        || git::ignored_entries(wt, cfgb.config_files.then_some(cfgb.max_file_bytes)),
+        || git::dirty_state(wt, &artifacts),
+    );
+    let (small, ignored_dirs) = ignored_res?;
     // 1. Copy small ignored files (.env, Local.xcconfig...) that removal would delete.
-    if cfgb.config_files {
-        let small = git::small_ignored_files(wt, cfgb.max_file_bytes)?;
-        if !small.is_empty() {
-            let dest = crate::backup::new_folder(&label).map_err(|e| format!("could not create worktree backup: {}", e))?;
-            let total = copy_ignored_files(wt, &dest, &small, cfgb.max_total_bytes).map_err(|e| {
-                let _ = std::fs::remove_dir_all(&dest);
-                format!("could not back up ignored files: {}", e)
-            })?;
-            let copied = small.len() as u64;
-            let b = crate::backup::record(crate::backup::Backup {
-                id: String::new(),
-                at: now(),
-                kind: "files".into(),
-                label: label.clone(),
-                source: item.path.clone(),
-                item: Some(item.id.clone()),
-                path: Some(dest.to_string_lossy().to_string()),
-                repo: Some(repo.clone()),
-                r#ref: None,
-                files: copied,
-                bytes: total,
-                exists: true,
-            })
-            .map_err(|e| format!("could not record worktree backup: {}", e))?;
-            notes.push(format!("backed up {} to {} (backup {})", crate::util::plural(copied, "ignored config file"), tilde(&dest), b.id));
-        }
+    if cfgb.config_files && !small.is_empty() {
+        let dest = crate::backup::new_folder(&label).map_err(|e| format!("could not create worktree backup: {}", e))?;
+        let total = copy_ignored_files(wt, &dest, &small, cfgb.max_total_bytes).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&dest);
+            format!("could not back up ignored files: {}", e)
+        })?;
+        let copied = small.len() as u64;
+        let b = crate::backup::record(crate::backup::Backup {
+            id: String::new(),
+            at: now(),
+            kind: "files".into(),
+            label: label.clone(),
+            source: item.path.clone(),
+            item: Some(item.id.clone()),
+            path: Some(dest.to_string_lossy().to_string()),
+            repo: Some(repo.clone()),
+            r#ref: None,
+            files: copied,
+            bytes: total,
+            exists: true,
+        })
+        .map_err(|e| format!("could not record worktree backup: {}", e))?;
+        notes.push(format!("backed up {} to {} (backup {})", crate::util::plural(copied, "ignored config file"), tilde(&dest), b.id));
     }
     let has = |tag: &str| item.risks.iter().any(|r| r.tag == tag);
     // 2. Re-check uncommitted work now. Build output poo knows about does not count.
-    let artifacts = worktree_artifacts(item);
-    let dirty = git::dirty_state(wt, &artifacts).ok_or("could not read git status")?;
+    let dirty = dirty_res.ok_or("could not read git status")?;
     if dirty.is_dirty() {
         if mode < RiskLevel::Force {
             return Err(format!("has uncommitted work ({}); needs --include-in-use, which stashes it first", dirty.summary()));
@@ -842,7 +848,7 @@ fn remove_worktree(item: &Item, opts: &CleanOptions, notes: &mut Vec<String>) ->
     }
     // 4. Move ignored folders (node_modules, target, DerivedData) aside first, so git only
     // deletes the checked-in files one by one; if git refuses, they go back.
-    let staged = stage_ignored(wt);
+    let staged = stage_ignored_dirs(wt, ignored_dirs);
     // 5. Remove. What is left is committed, stashed, ignored or known build output, so
     // --force only skips git's refusal over untracked build folders.
     if let Err(e) = git_out(&repo, &["worktree", "remove", "--force", &item.path]) {
@@ -871,10 +877,10 @@ fn remove_worktree(item: &Item, opts: &CleanOptions, notes: &mut Vec<String>) ->
 /// Moves a worktree's ignored folders into a staging area on the same volume, so removing the
 /// worktree leaves git only the checked-in files. Only real folders inside the worktree (no
 /// symlink on the way, same volume) move; a folder that cannot move stays for git to delete.
-fn stage_ignored(wt: &Path) -> Option<crate::delete::Staging> {
+fn stage_ignored_dirs(wt: &Path, raw_dirs: Vec<PathBuf>) -> Option<crate::delete::Staging> {
     let dev = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| std::os::unix::fs::MetadataExt::dev(&m));
     let wt_dev = dev(wt)?;
-    let dirs: Vec<PathBuf> = git::ignored_dirs(wt)
+    let dirs: Vec<PathBuf> = raw_dirs
         .into_iter()
         .filter(|d| {
             let Ok(rel) = d.strip_prefix(wt) else { return false };
@@ -1053,6 +1059,16 @@ pub fn admit_static(item: &Item, cat: &Catalog, mode: RiskLevel, max_tier: Optio
 
 /// Why an item cannot be cleaned in this mode, or the warnings accepted to clean it.
 pub fn admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &[Proc]) -> Result<Vec<String>, String> {
+    admit_with(item, cat, opts, procs_list, None)
+}
+
+fn admit_with(
+    item: &Item,
+    cat: &Catalog,
+    opts: &CleanOptions,
+    procs_list: &[Proc],
+    prechecked_ignored: Option<&std::collections::HashSet<String>>,
+) -> Result<Vec<String>, String> {
     // Snapshots are backups: never removed by a schedule or a hook, only when someone asks.
     let snapshot_cmd = item.action.command.as_ref().is_some_and(|c| c.iter().any(|a| a == "deletelocalsnapshots"));
     let report_only = item.report_only || cat.rule(&item.rule).is_some_and(|r| r.report_only);
@@ -1091,7 +1107,7 @@ pub fn admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &[Proc
         }
     }
     if !item.path.contains("://") {
-        if let Err(e) = still_matches(item, cat) {
+        if let Err(e) = still_matches(item, cat, prechecked_ignored) {
             if opts.mode < RiskLevel::Danger || e == "no longer exists" {
                 return Err(e);
             }
@@ -1179,6 +1195,45 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
     // Nested artifacts first, worktrees last, so git worktree remove sees fewer files.
     let mut ordered: Vec<&Item> = items.iter().collect();
     ordered.sort_by_key(|i| (i.action.kind == ActionKind::WorktreeRemove, std::cmp::Reverse(i.path.len())));
+    // Batch `git check-ignore` per repo/parent in parallel instead of spawning one git per artifact.
+    let prechecked_ignored: Option<std::collections::HashSet<String>> = {
+        use rayon::prelude::*;
+        let mut by_dir: std::collections::HashMap<PathBuf, Vec<&str>> = std::collections::HashMap::new();
+        for item in &ordered {
+            if item.path.contains("://") {
+                continue;
+            }
+            if let Some(rule) = cat.rule(&item.rule) {
+                if rule.kind == RuleKind::Artifact && rule.ignored {
+                    let p = Path::new(&item.path);
+                    let dir = item
+                        .project
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .filter(|proj| p.starts_with(proj))
+                        .or_else(|| p.parent().map(Path::to_path_buf));
+                    if let Some(d) = dir {
+                        by_dir.entry(d).or_default().push(item.path.as_str());
+                    }
+                }
+            }
+        }
+        if by_dir.is_empty() {
+            None
+        } else {
+            let groups: Vec<(PathBuf, Vec<&str>)> = by_dir.into_iter().collect();
+            let sets: Vec<std::collections::HashSet<String>> = groups
+                .par_iter()
+                .map(|(dir, paths)| git::batch_check_ignore(dir, paths))
+                .collect();
+            let mut merged = std::collections::HashSet::new();
+            for s in sets {
+                merged.extend(s);
+            }
+            Some(merged)
+        }
+    };
+    let mut probe_cache: std::collections::HashMap<Vec<String>, Result<(), String>> = std::collections::HashMap::new();
     for item in ordered {
         if CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
             cancelled = true;
@@ -1197,7 +1252,7 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
             warnings: vec![],
             notes: vec![],
         };
-        if procs_at.elapsed() >= std::time::Duration::from_secs(2) {
+        if procs_at.elapsed() >= std::time::Duration::from_secs(5) {
             let fresh = procs::try_list();
             procs_unknown = fresh.is_none();
             procs_list = fresh.unwrap_or_default();
@@ -1206,7 +1261,7 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
         let admitted = if procs_unknown {
             Err("could not read the list of running processes, so poo cannot tell whether something is using this; skipped to be safe".to_string())
         } else {
-            admit(item, cat, opts, &procs_list)
+            admit_with(item, cat, opts, &procs_list, prechecked_ignored.as_ref())
         };
         match admitted {
             Err(e) => {
@@ -1220,7 +1275,16 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
             }
             Ok(w) => res.warnings = w,
         }
-        if let Err(e) = probe_ok(item, cat) {
+        let probe_res = if item.action.kind == ActionKind::Command {
+            if let Some(probe) = cat.rule(&item.rule).and_then(|r| r.probe.clone()).filter(|p| !p.is_empty()) {
+                probe_cache.entry(probe).or_insert_with(|| probe_ok(item, cat)).clone()
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+        if let Err(e) = probe_res {
             if !opts.dry_run && e.contains("could not tell") {
                 log_skip(item, &opts.actor, opts.mode, &e);
                 crate::telemetry::clean_skipped(item, &e, opts);
