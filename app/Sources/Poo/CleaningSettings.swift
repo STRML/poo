@@ -24,7 +24,7 @@ struct CleaningSettings: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Schedules and the low-disk guard clean")
-                        Text("How far routine cleanups go without asking.").font(.caption).foregroundStyle(.secondary)
+                        Text("How far routine cleanups go without asking.").textStyle(.caption).foregroundStyle(.secondary)
                     }
                 }
                 Picker(selection: Binding(get: { store.agentTier ?? "cold" }, set: { v in Task { await store.setAgentTier(v) } })) {
@@ -32,14 +32,14 @@ struct CleaningSettings: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Agents clean without asking")
-                        Text("Coding agents ask you before cleaning anything beyond this.").font(.caption).foregroundStyle(.secondary)
+                        Text("Coding agents ask you before cleaning anything beyond this.").textStyle(.caption).foregroundStyle(.secondary)
                     }
                 }
             } header: {
                 Text("On its own")
             } footer: {
                 Text("If the disk is still nearly full after cleaning what nothing uses, the low-disk guard also cleans items in use, least regret first. Active, check-first and kept items are only cleaned when you pick them.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .textStyle(.caption).foregroundStyle(.secondary)
             }
 
             Section {
@@ -60,7 +60,7 @@ struct CleaningSettings: View {
                 Text("When things count as unused")
             } footer: {
                 Text("Relaxed doubles every window and eager halves it. A rule can set its own days in Rules.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .textStyle(.caption).foregroundStyle(.secondary)
             }
 
             ForEach(SafetyList.allCases) { SafetyListSection(list: $0) }
@@ -68,13 +68,13 @@ struct CleaningSettings: View {
             Section {
                 LabeledContent("Saved in") {
                     HStack {
-                        Text(Fmt.tilde(ConfigFile.url.path)).font(.callout.monospaced()).textSelection(.enabled)
+                        Text(Fmt.tilde(ConfigFile.url.path)).textStyle(.callout, design: .monospaced).textSelection(.enabled)
                         Button("Open") { ConfigFile.openInEditor() }
                         Button("Reveal") { NSWorkspace.shared.activateFileViewerSelecting([ConfigFile.url]) }
                     }
                 }
                 Text("Edit config.toml by hand, or ask your agent: it can run `poo config keys` and `poo config add safety.keep <folder>`. Poo picks up changes right away.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .textStyle(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -93,12 +93,12 @@ struct CleaningSettings: View {
         } label: {
             HStack(spacing: 6) {
                 Text(tier.label)
-                    .font(.caption.weight(.medium))
+                    .textStyle(.caption, weight: .medium)
                     .foregroundStyle(tier == .warm || tier == .hot ? Color.secondary : tier.color)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1)
                     .background(.quaternary.opacity(0.6), in: Capsule())
-                    .frame(width: 84, alignment: .leading)
+                    .scaledFrame(width: 84, alignment: .leading)
                 Text(title)
             }
         }
@@ -119,7 +119,7 @@ struct SafetyListSection: View {
                     Image(systemName: Self.symbol(e)).foregroundStyle(.secondary).frame(width: 18)
                     Text(display(e)).lineLimit(1).truncationMode(.middle)
                     if display(e) != e {
-                        Text(e).font(.caption.monospaced()).foregroundStyle(.tertiary).lineLimit(1)
+                        Text(e).textStyle(.caption, design: .monospaced).foregroundStyle(.tertiary).lineLimit(1)
                     }
                     Spacer()
                     Button {
@@ -161,7 +161,7 @@ struct SafetyListSection: View {
         } header: {
             Label(list.title, systemImage: list.symbol)
         } footer: {
-            Text(list.detail).font(.caption).foregroundStyle(.secondary)
+            Text(list.detail).textStyle(.caption).foregroundStyle(.secondary)
         }
     }
 

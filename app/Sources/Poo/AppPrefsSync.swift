@@ -3,7 +3,7 @@ import ServiceManagement
 
 /// Poo.app's preferences live in config.toml with everything else, so you, your agent
 /// (`poo config set menubar.show false`) and the app all change the same file:
-/// `menubar.show`, `[app]` and `[updates]`. UserDefaults only mirrors them, for `@AppStorage`
+/// `menubar.show`, `[app]` (text size included) and `[updates]`. UserDefaults only mirrors them, for `@AppStorage`
 /// views and the first frame. Window state (selected tab, expanded rows) stays in UserDefaults.
 @MainActor
 enum AppPrefsSync {
@@ -19,6 +19,7 @@ enum AppPrefsSync {
         }
         if let v = p.app?.overview_items, d.string(forKey: "overviewItems") != v { d.set(v, forKey: "overviewItems") }
         if let v = p.app?.overview_area_style, d.string(forKey: "overviewAreaStyle") != v { d.set(v, forKey: "overviewAreaStyle") }
+        if let v = p.app?.text_size, d.string(forKey: TextSize.key) != v { d.set(v, forKey: TextSize.key) }
         if let u = p.updates { Updater.shared?.follow(check: u.check ?? true, auto: u.auto ?? true) }
         await LoginItem.sync(config: p.app?.open_at_login)
     }

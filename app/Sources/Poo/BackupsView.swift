@@ -17,6 +17,7 @@ struct BackupsView: View {
         List(selection: $selection) {
             ForEach(backups) { b in
                 BackupRow(backup: b)
+                    .textStyle(.body)
                     .tag(b.id)
                     .contextMenu { menu(for: b) }
             }
@@ -63,7 +64,7 @@ struct BackupsView: View {
         let cfg = store.backupConfig
         let total = list?.total_bytes ?? backups.reduce(0) { $0 + ($1.bytes ?? 0) }
         return HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "archivebox").font(.title2).foregroundStyle(.secondary)
+            Image(systemName: "archivebox").textStyle(.title2).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 2) {
                 Group {
                     if let budget = list?.budget_bytes ?? cfg?.max_backup_bytes, budget > 0 {
@@ -72,22 +73,22 @@ struct BackupsView: View {
                         Text("\(Fmt.bytes(total)) of backups")
                     }
                 }
-                .font(.headline)
+                .textStyle(.headline)
                 .monospacedDigit()
                 .help("Backups use this much of their budget. The oldest file backups go first past it.")
-                Text(keepSentence(days: list?.auto_prune_days ?? cfg?.auto_prune_days, git: cfg?.auto_prune_git == true)).font(.callout).foregroundStyle(.secondary)
+                Text(keepSentence(days: list?.auto_prune_days ?? cfg?.auto_prune_days, git: cfg?.auto_prune_git == true)).textStyle(.callout).foregroundStyle(.secondary)
             }
             Spacer()
             if let dir = list?.dir {
                 Button("Open Folder") { NSWorkspace.shared.open(URL(fileURLWithPath: dir)) }
-                    .controlSize(.small)
+                    .scaledControlSize(.small)
             }
             Button("Settings…") {
                 UserDefaults.standard.set("safety", forKey: "settingsTab")
                 NSApp.activate()
                 openSettings()
             }
-            .controlSize(.small)
+            .scaledControlSize(.small)
             .help("Backup budget and pruning")
         }
         .lineLimit(1)
@@ -162,14 +163,14 @@ struct BackupRow: View {
                 .frame(width: 20)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(b.title).fontWeight(.medium)
-                    Text(b.kindLabel).font(.caption2).padding(.horizontal, 5).padding(.vertical, 1).background(.quaternary, in: Capsule())
+                    Text(b.title).fontWeight(.medium).textStyle(.body)
+                    Text(b.kindLabel).textStyle(.caption2).padding(.horizontal, 5).padding(.vertical, 1).background(.quaternary, in: Capsule())
                     if b.exists == false {
-                        Text("Missing").font(.caption2).foregroundStyle(.secondary)
+                        Text("Missing").textStyle(.caption2).foregroundStyle(.secondary)
                     }
                 }
                 Text(detail(b))
-                    .font(.caption)
+                    .textStyle(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -177,11 +178,11 @@ struct BackupRow: View {
             }
             Spacer(minLength: 8)
             VStack(alignment: .trailing, spacing: 2) {
-                Text(Fmt.ago(b.date)).font(.callout).foregroundStyle(.secondary)
+                Text(Fmt.ago(b.date)).textStyle(.callout).foregroundStyle(.secondary)
                     .help(b.date.formatted(date: .abbreviated, time: .shortened))
                 if b.kind == "files" {
                     Text([b.files.map { "\($0) file\($0 == 1 ? "" : "s")" }, b.bytes.map(Fmt.bytes)].compactMap { $0 }.joined(separator: " · "))
-                        .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                        .textStyle(.caption).monospacedDigit().foregroundStyle(.secondary)
                 }
             }
             if b.kind == "files", let path = b.path {
@@ -191,7 +192,7 @@ struct BackupRow: View {
                     .accessibilityLabel("Reveal in Finder")
                     .disabled(b.exists == false)
                 Button("Restore") { confirmRestore = true }
-                    .controlSize(.small)
+                    .scaledControlSize(.small)
                     .disabled(b.exists == false || store.busy)
             }
         }

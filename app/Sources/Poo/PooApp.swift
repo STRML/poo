@@ -7,6 +7,7 @@ struct PooApp: App {
     @State private var updater: Updater
     @State private var nav = Navigation()
     @AppStorage("showInMenuBar") private var showInMenuBar = true
+    @AppStorage(TextSize.key) private var textSize = TextSize.standard.rawValue
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
     init() {
@@ -25,6 +26,7 @@ struct PooApp: App {
                 .environment(store)
                 .environment(updater)
                 .environment(nav)
+                .appTextSize()
         } label: {
             MenuBarLabel(store: store)
         }
@@ -35,6 +37,7 @@ struct PooApp: App {
                 .environment(store)
                 .environment(updater)
                 .environment(nav)
+                .appTextSize()
                 .frame(minWidth: 900, minHeight: 560)
                 .onAppear { NSApp.setActivationPolicy(.regular) }
                 .onDisappear { AppDelegate.updateActivationPolicy(windowOpen: false) }
@@ -54,6 +57,17 @@ struct PooApp: App {
                 Button("Rescan Everything") { Task { await store.scan(full: true) } }
                     .keyboardShortcut("r", modifiers: [.command, .shift])
                     .disabled(store.scanning)
+                Divider()
+                let size = TextSize(rawValue: textSize) ?? .standard
+                Button("Make Text Bigger") { size.step(1).map(TextSize.set) }
+                    .keyboardShortcut("+")
+                    .disabled(size.step(1) == nil)
+                Button("Make Text Smaller") { size.step(-1).map(TextSize.set) }
+                    .keyboardShortcut("-")
+                    .disabled(size.step(-1) == nil)
+                Button("Actual Size") { TextSize.set(.standard) }
+                    .keyboardShortcut("0")
+                    .disabled(size == .standard)
                 Divider()
             }
             CommandGroup(replacing: .help) {
@@ -116,6 +130,7 @@ struct PooApp: App {
                 .environment(store)
                 .environment(nav)
                 .environment(updater)
+                .appTextSize()
         }
         .windowResizability(.contentSize)
         .windowStyle(.hiddenTitleBar)
@@ -126,6 +141,7 @@ struct PooApp: App {
                 .environment(store)
                 .environment(updater)
                 .environment(nav)
+                .appTextSize()
         }
         .windowResizability(.contentSize)
         .commandsRemoved()
@@ -134,6 +150,7 @@ struct PooApp: App {
         Window("Poo Review", id: "confirm-preview") {
             CleanConfirmView(planID: "stale", free: nil)
                 .environment(store)
+                .appTextSize()
         }
         .windowResizability(.contentSize)
         .commandsRemoved()
@@ -143,6 +160,7 @@ struct PooApp: App {
         Window("Poo Cleaning", id: "cleaning-preview") {
             CleaningPreview()
                 .environment(store)
+                .appTextSize()
         }
         .windowResizability(.contentSize)
         .commandsRemoved()
@@ -151,7 +169,8 @@ struct PooApp: App {
             SettingsView()
                 .environment(store)
                 .environment(updater)
-                .frame(width: 720, height: 520)
+                .scaledFrame(width: 720, height: 520)
+                .appTextSize()
         }
     }
 }

@@ -205,18 +205,18 @@ struct SegmentCard: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 LegendSwatch(kind: segment.kind)
-                Text(segment.label).font(.callout.weight(.semibold))
+                Text(segment.label).textStyle(.callout, weight: .semibold)
                 Spacer(minLength: 4)
-                Text(Fmt.bytes(segment.bytes)).font(.callout.weight(.semibold)).monospacedDigit()
+                Text(Fmt.bytes(segment.bytes)).textStyle(.callout, weight: .semibold).monospacedDigit()
             }
             Text("\(percent) of the disk · \(note ?? segment.help)")
-                .font(.caption)
+                .textStyle(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if let onReview {
                 Button("Clean…", action: onReview)
                     .buttonStyle(.link)
-                    .font(.caption)
+                    .textStyle(.caption)
                     .padding(.top, 2)
             }
         }

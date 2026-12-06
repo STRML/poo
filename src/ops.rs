@@ -417,6 +417,9 @@ pub fn check_config(old: &Config, new: &Config, cat: &Catalog) -> Result<()> {
     if !["grouped", "ranked", "classic"].contains(&new.app.overview_area_style.as_str()) {
         bail!("app.overview_area_style is grouped, ranked or classic");
     }
+    if !["default", "large", "larger", "largest"].contains(&new.app.text_size.as_str()) {
+        bail!("app.text_size is default, large, larger or largest");
+    }
     Ok(())
 }
 

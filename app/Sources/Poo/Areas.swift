@@ -180,13 +180,13 @@ struct AreaGroupedList: View {
                 let bytes = rows.reduce(0) { $0 + $1.reclaim }
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(cost.title).font(.subheadline.weight(.semibold))
+                        Text(cost.title).textStyle(.subheadline, weight: .semibold)
                             .help(cost.subtitle)
                         Spacer()
                         Button("Clean \(Fmt.bytes(bytes))…") {
                             onReview(rows.flatMap(\.items).filter(\.isCleanable))
                         }
-                        .controlSize(.small)
+                        .scaledControlSize(.small)
                         .help("\(cost.subtitle) You review it before anything goes.")
                     }
                     VStack(spacing: 0) {
@@ -228,7 +228,7 @@ struct AreaListRow: View {
                     Text(Self.percent(share)).foregroundStyle(.secondary).monospacedDigit()
                 }
                 Text(area.detail)
-                    .font(.caption)
+                    .textStyle(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -244,7 +244,7 @@ struct AreaListRow: View {
                 .help("Show these items in Browse")
                 .accessibilityLabel("Show in Browse")
         }
-        .font(.callout)
+        .textStyle(.callout)
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(Color.primary.opacity(hovering ? 0.04 : 0))
@@ -302,9 +302,9 @@ struct AreaRankList: View {
                         Text("\(rest.count) more area\(rest.count == 1 ? "" : "s")")
                         Spacer()
                         Text(Fmt.bytes(rest.reduce(0) { $0 + $1.reclaim })).monospacedDigit()
-                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                        Image(systemName: "chevron.right").textStyle(.caption2).foregroundStyle(.tertiary)
                     }
-                    .font(.callout)
+                    .textStyle(.callout)
                     .foregroundStyle(.secondary)
                     .padding(.leading, 28)
                     .padding(.horizontal, 10)
@@ -337,12 +337,12 @@ struct AreaRankRow: View {
                         Text(area.bucket.name).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Text(area.note)
-                        .font(.caption)
+                        .textStyle(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-                .frame(minWidth: 220, maxWidth: 380, alignment: .leading)
+                .scaledFrame(minWidth: 220, maxWidth: 380, alignment: .leading)
                 .layoutPriority(1)
                 RankBar(fraction: fraction)
                     .frame(minWidth: 60)
@@ -352,15 +352,15 @@ struct AreaRankRow: View {
                         .monospacedDigit()
                         .contentTransition(.numericText())
                     Text("\(area.count) item\(area.count == 1 ? "" : "s")")
-                        .font(.caption)
+                        .textStyle(.caption)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                         .contentTransition(.numericText())
                 }
-                .frame(width: 76, alignment: .trailing)
-                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                .scaledFrame(width: 76, alignment: .trailing)
+                Image(systemName: "chevron.right").textStyle(.caption2).foregroundStyle(.tertiary)
             }
-            .font(.callout)
+            .textStyle(.callout)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(Color.primary.opacity(hovering ? 0.04 : 0))
@@ -417,7 +417,7 @@ struct AreaPicker: View {
         VStack(alignment: .leading, spacing: 0) {
             if areas.isEmpty {
                 Label("Nothing to clean", systemImage: "checkmark.circle")
-                    .font(.callout)
+                    .textStyle(.callout)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 14)
@@ -468,7 +468,7 @@ struct AreaPicker: View {
             Button { withAnimation(.snappy) { expanded.toggle() } } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
+                        .textStyle(.caption2, weight: .semibold)
                         .rotationEffect(.degrees(expanded ? 90 : 0))
                         .frame(width: 10)
                     Text(excluded > 0 ? "\(areas.count - excluded) of \(areas.count) areas" : "\(areas.count) area\(areas.count == 1 ? "" : "s")")
@@ -493,7 +493,7 @@ struct AreaPicker: View {
                 .help(store.menuExcludedAreas.isEmpty ? "Untick every area" : "Tick every area")
             }
         }
-        .font(.caption)
+        .textStyle(.caption)
         .foregroundStyle(.secondary)
         .padding(.horizontal, 14)
         .padding(.top, 8)
@@ -530,10 +530,10 @@ struct AreaPicker: View {
                 // Colored check circles, one color per area, like Telegram's storage screen.
                 Image(systemName: on ? "checkmark.circle.fill" : "circle")
                     .foregroundStyle(on ? color : Color.secondary)
-                    .font(.title3)
+                    .textStyle(.title3)
                 VStack(alignment: .leading, spacing: 0) {
                     Text(title).lineLimit(1)
-                    Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(detail).textStyle(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 6)
                 Text(Fmt.bytes(bytes))

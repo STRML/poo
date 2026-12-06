@@ -171,7 +171,7 @@ struct OnboardingView: View {
                         .buttonStyle(.borderless)
                         .accessibilityLabel("Dismiss")
                 }
-                .font(.caption)
+                .textStyle(.caption)
                 .foregroundStyle(.secondary)
                 .help(e)
                 .frame(maxWidth: 340)
@@ -183,7 +183,7 @@ struct OnboardingView: View {
                         .monospacedDigit()
                         .contentTransition(.numericText())
                 }
-                .font(.caption)
+                .textStyle(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .fixedSize()
@@ -200,7 +200,7 @@ struct OnboardingView: View {
 
     private func header(_ subtitle: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(step.title).font(.title.weight(.semibold))
+            Text(step.title).textStyle(.title, weight: .semibold)
             Text(subtitle).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .padding(.bottom, 8)
@@ -215,9 +215,9 @@ struct OnboardingView: View {
                 .resizable()
                 .frame(width: 96, height: 96)
             VStack(spacing: 6) {
-                Text("Welcome to Poo").font(.largeTitle.weight(.semibold))
+                Text("Welcome to Poo").textStyle(.largeTitle, weight: .semibold)
                 Text("Finds the space your dev tools leave behind and frees it, without touching anything you use.")
-                    .font(.title3)
+                    .textStyle(.title3)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 420)
@@ -244,7 +244,7 @@ struct OnboardingView: View {
             .keyboardShortcut(.defaultAction)
             .disabled(engineMissing)
             Text("About a minute. Change anything later in Settings.")
-                .font(.caption)
+                .textStyle(.caption)
                 .foregroundStyle(.tertiary)
         }
         .frame(maxWidth: .infinity)
@@ -271,7 +271,7 @@ struct OnboardingView: View {
                                     ProgressView().controlSize(.mini)
                                 }
                             }
-                            .font(.callout).foregroundStyle(.secondary)
+                            .textStyle(.callout).foregroundStyle(.secondary)
                             Button { removeRoot(r) } label: {
                                 Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
                             }
@@ -299,7 +299,7 @@ struct OnboardingView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Label("Poo couldn't read your dev folders.", systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
-                    Text(rootsError).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                    Text(rootsError).textStyle(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                     Button("Try Again") { Task { await reloadRoots() } }
                 }
@@ -307,12 +307,12 @@ struct OnboardingView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .card()
             } else {
-                ProgressView().controlSize(.small)
+                ProgressView().scaledControlSize(.small)
             }
             Button { pickFolder() } label: { Label("Add Folder…", systemImage: "plus") }
             Spacer(minLength: 0)
             Text("Poo also checks the caches your tools keep in your Library, wherever your code is.")
-                .font(.caption).foregroundStyle(.secondary)
+                .textStyle(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -328,7 +328,7 @@ struct OnboardingView: View {
                         .foregroundStyle(.green)
                         .symbolEffect(.bounce, value: justGranted)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Full Disk Access is on").font(.title3.weight(.semibold))
+                        Text("Full Disk Access is on").textStyle(.title3, weight: .semibold)
                         Text(justGranted ? "Poo is taking another look with everything in view." : "Poo can see the whole disk.")
                             .foregroundStyle(.secondary)
                     }
@@ -349,7 +349,7 @@ struct OnboardingView: View {
                     numbered(2, "Turn on Poo in Full Disk Access") {
                         if Onboarding.isBundled {
                             HStack(spacing: 8) {
-                                Text("Not in the list? Drag it in:").font(.caption).foregroundStyle(.secondary)
+                                Text("Not in the list? Drag it in:").textStyle(.caption).foregroundStyle(.secondary)
                                 AppTile()
                             }
                         }
@@ -357,7 +357,7 @@ struct OnboardingView: View {
                     numbered(3, "Come back here") {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.mini)
-                            Text("Poo notices on its own.").font(.caption).foregroundStyle(.secondary)
+                            Text("Poo notices on its own.").textStyle(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -368,7 +368,7 @@ struct OnboardingView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "arrow.clockwise.circle").foregroundStyle(.secondary)
                         Text("Turned it on and nothing changed? macOS applies it after Poo reopens.")
-                            .font(.callout).foregroundStyle(.secondary)
+                            .textStyle(.callout).foregroundStyle(.secondary)
                         Spacer()
                         Button("Quit & Reopen") {
                             savedStep = Step.access.rawValue
@@ -380,7 +380,7 @@ struct OnboardingView: View {
             }
             Spacer(minLength: 0)
             Label("Poo only reads to measure. It never sends your files anywhere.", systemImage: "lock")
-                .font(.caption).foregroundStyle(.secondary)
+                .textStyle(.caption).foregroundStyle(.secondary)
         }
         .animation(.smooth, value: fullDiskAccess)
         .animation(.smooth, value: openedSettings)
@@ -396,7 +396,7 @@ struct OnboardingView: View {
     private func numbered<C: View>(_ n: Int, _ title: String, @ViewBuilder _ content: () -> C) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Text("\(n)")
-                .font(.callout.weight(.semibold))
+                .textStyle(.callout, weight: .semibold)
                 .foregroundStyle(.white)
                 .frame(width: 22, height: 22)
                 .background(Circle().fill(Color.accentColor))
@@ -433,11 +433,11 @@ struct OnboardingView: View {
             }
             .card()
             if let loginError {
-                Text(loginError).font(.caption).foregroundStyle(.secondary)
+                Text(loginError).textStyle(.caption).foregroundStyle(.secondary)
             } else if loginItem == .needsApproval {
                 HStack(spacing: 8) {
-                    Text(LoginItem.approvalHint).font(.caption).foregroundStyle(.secondary)
-                    Button("Open System Settings") { LoginItem.openSettings() }.controlSize(.small)
+                    Text(LoginItem.approvalHint).textStyle(.caption).foregroundStyle(.secondary)
+                    Button("Open System Settings") { LoginItem.openSettings() }.scaledControlSize(.small)
                 }
             }
             Spacer(minLength: 0)
@@ -450,7 +450,7 @@ struct OnboardingView: View {
                 Image(systemName: symbol).foregroundStyle(Color.accentColor).frame(width: 20)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title)
-                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                    Text(detail).textStyle(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
             }
@@ -474,11 +474,11 @@ struct OnboardingView: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Skill and MCP server")
                         Text(detected.isEmpty ? "No coding agents found" : detected.map(\.name).joined(separator: ", "))
-                            .font(.caption).foregroundStyle(.secondary)
+                            .textStyle(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
                     if !detected.isEmpty && detected.allSatisfy({ $0.skill_current && $0.mcp_registered }) {
-                        Label("Installed", systemImage: "checkmark.circle.fill").foregroundStyle(.green).font(.callout)
+                        Label("Installed", systemImage: "checkmark.circle.fill").foregroundStyle(.green).textStyle(.callout)
                     } else {
                         Button("Install") {
                             working = true
@@ -501,7 +501,7 @@ struct OnboardingView: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text("Clean up after agents")
                                 Text("When a session ends in a worktree whose work landed, clean its build output. Never code.")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                    .textStyle(.caption).foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                         }
@@ -528,7 +528,7 @@ struct OnboardingView: View {
                     store.flash("Copied")
                 }
                 Text(store.toast ?? "Paste it into your agent to tune Poo to your projects.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .textStyle(.caption).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
         }
@@ -552,7 +552,7 @@ struct OnboardingView: View {
                     case .unavailable: Text("Not bundled in this build")
                     }
                 }
-                .font(.caption).foregroundStyle(.secondary)
+                .textStyle(.caption).foregroundStyle(.secondary)
                 .textSelection(.enabled)
             }
             Spacer()
@@ -564,7 +564,7 @@ struct OnboardingView: View {
                     store.flash("Copied. Paste it in Terminal.")
                 }
             case .linked, .separate:
-                Label("Installed", systemImage: "checkmark.circle.fill").foregroundStyle(.green).font(.callout)
+                Label("Installed", systemImage: "checkmark.circle.fill").foregroundStyle(.green).textStyle(.callout)
             case .notInstalled:
                 Button("Install") {
                     if let err = CommandLineTool.linkNow() { store.flash(err) }
@@ -594,7 +594,7 @@ struct OnboardingView: View {
                         .monospacedDigit()
                         .contentTransition(.numericText())
                     Text(safe > 0 ? "you can free right now, nothing in use" : "Nothing needs cleaning. Poo keeps watching.")
-                        .font(.title3).foregroundStyle(.secondary)
+                        .textStyle(.title3).foregroundStyle(.secondary)
                 }
                 if !areas.isEmpty {
                     VStack(spacing: 0) {
@@ -631,7 +631,7 @@ struct OnboardingView: View {
                 }
                 Label(showInMenuBar ? "Poo lives in your menu bar, at the top right." : "Open Poo from the Dock or Spotlight any time.",
                       systemImage: showInMenuBar ? "arrow.up.right" : "dock.rectangle")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .textStyle(.caption).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity)
             .transition(.opacity)
@@ -650,7 +650,7 @@ struct OnboardingView: View {
                 .font(.system(size: 36))
                 .foregroundStyle(.orange)
             Text("Poo couldn't finish its first look.")
-                .font(.title2.weight(.semibold))
+                .textStyle(.title2, weight: .semibold)
             if let e = store.scanError ?? (engineMissing ? "Poo's engine is missing from this copy. Reinstall Poo from poo.morajabi.com." : nil) {
                 Text(e)
                     .foregroundStyle(.secondary)
@@ -670,7 +670,7 @@ struct OnboardingView: View {
                     .disabled(engineMissing)
             }
             Text("Poo tries again on its own later. Settings has the rest.")
-                .font(.caption).foregroundStyle(.secondary)
+                .textStyle(.caption).foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
     }
@@ -683,7 +683,7 @@ struct OnboardingView: View {
         } icon: {
             Image(systemName: symbol).foregroundStyle(Color.accentColor).frame(width: 22)
         }
-        .font(.body)
+        .textStyle(.body)
     }
 
     /// nil while the first scan hasn't counted projects yet.
@@ -821,7 +821,7 @@ struct AppTile: View {
             Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
                 .resizable()
                 .frame(width: 28, height: 28)
-            Text(FileManager.default.displayName(atPath: url.path)).font(.callout)
+            Text(FileManager.default.displayName(atPath: url.path)).textStyle(.callout)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)

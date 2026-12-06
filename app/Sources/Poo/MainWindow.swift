@@ -4,6 +4,7 @@ struct MainWindow: View {
     @Environment(Store.self) private var store
     @Environment(Navigation.self) private var nav
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.textScale) private var textScale
 
     var body: some View {
         @Bindable var nav = nav
@@ -11,13 +12,13 @@ struct MainWindow: View {
             List(selection: $nav.section) {
                 ForEach(Array(Navigation.menuSections.enumerated()), id: \.offset) { _, s in
                     HStack {
-                        Label(s.title, systemImage: s.symbol)
+                        Label(s.title, systemImage: s.symbol).textStyle(.body)
                         Spacer()
                         if s.section == .elsewhere, let r = store.report, case let b = ElsewhereView.bytes(r, items: store.reportOnly, purgeable: store.purgeable), b > 0 {
-                            Text(Fmt.bytes(b)).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                            Text(Fmt.bytes(b)).textStyle(.caption).monospacedDigit().foregroundStyle(.secondary)
                         }
                         if s.section == .downloads, case let b = store.bigDownloads.reduce(0, { $0 + $1.total_bytes }), b > 0 {
-                            Text(Fmt.bytes(b)).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                            Text(Fmt.bytes(b)).textStyle(.caption).monospacedDigit().foregroundStyle(.secondary)
                         }
                     }
                     .tag(s.section)
@@ -26,9 +27,10 @@ struct MainWindow: View {
                     ForEach(store.report?.visibleBuckets.sorted { $0.bytes > $1.bytes } ?? []) { b in
                         HStack {
                             Label(b.name, systemImage: b.symbol)
+                                .textStyle(.body)
                                 .foregroundStyle(.primary)
                             Spacer()
-                            Text(Fmt.bytes(b.bytes)).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                            Text(Fmt.bytes(b.bytes)).textStyle(.caption).monospacedDigit().foregroundStyle(.secondary)
                         }
                         .tag(Navigation.Section.bucket(b.id))
                         .listItemTint(b.swiftColor)
@@ -36,7 +38,7 @@ struct MainWindow: View {
                     }
                 }
             }
-            .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 320)
+            .navigationSplitViewColumnWidth(min: 200 * textScale, ideal: 230 * textScale, max: 320 * textScale)
         } detail: {
             Group {
                 switch nav.section ?? .overview {
@@ -83,6 +85,7 @@ struct MainWindow: View {
                     nav.review = nil
                     nav.section = .backups
                 })
+                .appTextSize()
             }
             .task {
                 LaunchFlow.run(openWindow)
@@ -117,11 +120,11 @@ struct ItemInspector: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(item.name).font(.headline).textSelection(.enabled)
-                    Text(Fmt.tilde(item.path)).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                    Text(item.name).textStyle(.headline).textSelection(.enabled)
+                    Text(Fmt.tilde(item.path)).textStyle(.caption, design: .monospaced).foregroundStyle(.secondary).textSelection(.enabled)
                     HStack(spacing: 6) {
                         TierBadge(tier: item.tier)
-                        Text(item.tier.explanation).font(.caption).foregroundStyle(.secondary)
+                        Text(item.tier.explanation).textStyle(.caption).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -131,7 +134,7 @@ struct ItemInspector: View {
                     Button("Reveal") { store.reveal(item) }.disabled(item.isVirtual)
                     Spacer()
                 }
-                .controlSize(.small)
+                .scaledControlSize(.small)
                 Divider()
                 Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 4) {
                     row("Size", Fmt.bytes(item.total_bytes) + (item.total_bytes > item.bytes ? " (incl. nested)" : ""))
@@ -146,23 +149,23 @@ struct ItemInspector: View {
                     if let rb = item.rebuild { row("Rebuild", rb) }
                     row("Rule", item.rule)
                 }
-                .font(.callout)
+                .textStyle(.callout)
                 if !item.reasons.isEmpty {
                     section("Why") {
-                        ForEach(item.reasons, id: \.self) { Text($0).font(.callout).fixedSize(horizontal: false, vertical: true) }
+                        ForEach(item.reasons, id: \.self) { Text($0).textStyle(.callout).fixedSize(horizontal: false, vertical: true) }
                     }
                 }
                 section("When cleaned") {
                     ForEach(SafeguardSummary.sentences(for: item), id: \.self) { s in
                         Label(s, systemImage: SafeguardSummary.symbol(for: s, rebuild: item.rebuild))
-                            .font(.callout)
+                            .textStyle(.callout)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 if let risks = item.risks?.filter(\.isWarning), !risks.isEmpty {
                     section("Skipped unless you include it") {
                         ForEach(risks, id: \.tag) { r in
-                            Text(r.message).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            Text(r.message).textStyle(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -173,9 +176,9 @@ struct ItemInspector: View {
                             HStack(spacing: 8) {
                                 Text(c.name).lineLimit(1).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)
                                 PartBar(part: c.bytes, whole: biggest, height: 4).frame(width: 60)
-                                Text(Fmt.bytes(c.bytes)).monospacedDigit().foregroundStyle(.secondary).frame(width: 64, alignment: .trailing)
+                                Text(Fmt.bytes(c.bytes)).monospacedDigit().foregroundStyle(.secondary).scaledFrame(width: 64, alignment: .trailing)
                             }
-                            .font(.caption)
+                            .textStyle(.caption)
                         }
                     }
                 }
@@ -186,7 +189,7 @@ struct ItemInspector: View {
 
     private func section<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.subheadline.weight(.semibold))
+            Text(title).textStyle(.subheadline, weight: .semibold)
             content()
         }
     }
@@ -215,6 +218,7 @@ struct ProjectsView: View {
                 switch row {
                 case .project(let p, let items):
                     projectRow(p, items)
+                        .textStyle(.body)
                         .tag(row.id as String?)
                 case .item(let i):
                     ItemRow(item: i, subtitle: "\(i.group) · \(i.why)")
@@ -285,7 +289,7 @@ struct ProjectsView: View {
                 withAnimation(.snappy) { if open { expanded.remove(p.path) } else { expanded.insert(p.path) } }
             } label: {
                 Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
+                    .textStyle(.caption, weight: .semibold)
                     .foregroundStyle(.secondary)
                     .rotationEffect(.degrees(open ? 90 : 0))
                     .frame(width: 14, height: 14)
@@ -329,35 +333,36 @@ struct ProjectRow: View {
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(p.name).fontWeight(.medium)
+                    Text(p.name).fontWeight(.medium).textStyle(.body)
                     if let a = p.agent {
-                        Text(a).font(.caption2).padding(.horizontal, 4).background(.quaternary, in: Capsule())
+                        Text(a).textStyle(.caption2).padding(.horizontal, 4).background(.quaternary, in: Capsule())
                     }
                 }
-                Text(Fmt.tilde(p.path)).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Text(Fmt.tilde(p.path)).textStyle(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 8)
-            Text(p.stacks.joined(separator: ", ")).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
-                .frame(width: 140, alignment: .trailing)
+            Text(p.stacks.joined(separator: ", ")).textStyle(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                .scaledFrame(width: 140, alignment: .trailing)
             Text(statusText(p))
                 .lineLimit(1)
-                .font(.caption)
+                .textStyle(.caption)
                 .foregroundStyle(.secondary)
-                .frame(width: 92, alignment: .trailing)
+                .scaledFrame(width: 92, alignment: .trailing)
                 .help("Last activity \(Fmt.ago(p.last_activity.map { Date(timeIntervalSince1970: TimeInterval($0)) }))")
             // Only a policy someone chose is worth a column; Auto is the quiet default.
             Group {
                 if p.policy != "auto" {
                     Label(Self.policyLabel(p.policy), systemImage: p.policy == "protected" ? "lock.fill" : p.policy == "active" ? "pin.fill" : "moon.zzz")
                         .labelStyle(.titleAndIcon)
-                        .font(.caption)
+                        .textStyle(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
-            .frame(width: 92, alignment: .trailing)
+            .scaledFrame(width: 92, alignment: .trailing)
             Text(Fmt.bytes(p.artifact_bytes))
+                .textStyle(.body)
                 .monospacedDigit()
-                .frame(width: 72, alignment: .trailing)
+                .scaledFrame(width: 72, alignment: .trailing)
         }
         .padding(.vertical, 2)
         .contextMenu {
@@ -433,7 +438,7 @@ struct WorktreesView: View {
                     }
                 } header: {
                     HStack {
-                        Text(Fmt.tilde(g.id)).font(.headline).lineLimit(1).truncationMode(.middle)
+                        Text(Fmt.tilde(g.id)).textStyle(.headline).lineLimit(1).truncationMode(.middle)
                         Spacer()
                         Text("\(Fmt.count(g.checkouts.count, "checkout")) · \(Fmt.bytes(g.bytes))")
                             .monospacedDigit()
@@ -484,19 +489,19 @@ struct WorktreeRow: View {
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
-                    Text(title).lineLimit(1).truncationMode(.middle)
+                    Text(title).textStyle(.body).lineLimit(1).truncationMode(.middle)
                     if let a = project.agent {
-                        Text(a).font(.caption2).padding(.horizontal, 4).background(.quaternary, in: Capsule())
+                        Text(a).textStyle(.caption2).padding(.horizontal, 4).background(.quaternary, in: Capsule())
                     }
                 }
-                Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(subtitle).textStyle(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 8)
             Group {
                 if let item { TierBadge(tier: item.tier) } else { Color.clear }
             }
-            .frame(width: 92, height: 16, alignment: .leading)
-            Text(Fmt.bytes(item?.total_bytes ?? project.artifact_bytes)).monospacedDigit().frame(width: 80, alignment: .trailing)
+            .scaledFrame(width: 92, height: 16, alignment: .leading)
+            Text(Fmt.bytes(item?.total_bytes ?? project.artifact_bytes)).textStyle(.body).monospacedDigit().scaledFrame(width: 80, alignment: .trailing)
         }
         .padding(.vertical, 2)
         .contextMenu {
@@ -526,7 +531,7 @@ struct ErrorBanner: View {
                     .keyboardShortcut(.cancelAction)
                     .accessibilityLabel("Dismiss")
             }
-            .font(.callout)
+            .textStyle(.callout)
             .padding(.horizontal, 16)
             .padding(.vertical, 7)
             Divider()

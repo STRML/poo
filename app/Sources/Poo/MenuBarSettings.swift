@@ -80,7 +80,7 @@ struct MenuBarSettingsView: View {
                 Text("Panel")
             } footer: {
                 Text("Drag to reorder. Stored under [menubar] in config.toml.")
-                    .font(.caption)
+                    .textStyle(.caption)
                     .foregroundStyle(.secondary)
             }
         }

@@ -30,7 +30,7 @@ struct BigDownloadsView: View {
         List {
             Section {
                 Text("These take a long download to get back, so Poo never removes them on its own, not even when space runs low. Open a group, check what each one is, and pick what you no longer need.")
-                    .font(.callout)
+                    .textStyle(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -79,8 +79,8 @@ struct BigDownloadsView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(on ? "Deselect \(g.name)" : "Select all \(g.name)")
-            Text(g.name).font(.headline)
-            Text("\(g.items.count)").font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            Text(g.name).textStyle(.headline)
+            Text("\(g.items.count)").textStyle(.caption).foregroundStyle(.secondary).monospacedDigit()
             Spacer()
             Text(Fmt.bytes(g.bytes)).monospacedDigit().foregroundStyle(.secondary)
         }
@@ -95,8 +95,8 @@ struct BigDownloadsView: View {
                 .toggleStyle(.checkbox)
                 .labelsHidden()
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(i.name).lineLimit(1).truncationMode(.middle)
-                    Text(summary(i)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(i.name).textStyle(.body).lineLimit(1).truncationMode(.middle)
+                    Text(summary(i)).textStyle(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 8)
                 Text(Fmt.bytes(i.total_bytes)).monospacedDigit()
@@ -133,7 +133,7 @@ struct BigDownloadsView: View {
             if i.reasons.count > 1 { line("Notes", i.reasons.joined(separator: "; ")) }
             if !i.isVirtual { line("Where", Fmt.tilde(i.path)) }
         }
-        .font(.caption)
+        .textStyle(.caption)
         .textSelection(.enabled)
     }
 

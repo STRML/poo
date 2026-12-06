@@ -66,12 +66,12 @@ struct OverviewView: View {
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("\(Fmt.bytes(d.free)) free")
-                    .font(.title2.weight(.semibold))
+                    .textStyle(.title2, weight: .semibold)
                     .monospacedDigit()
                     .contentTransition(.numericText())
                     .foregroundStyle(store.menubarWarns ? Color.orange : Color.primary)
                 Text("of \(Fmt.bytes(d.total))")
-                    .font(.callout)
+                    .textStyle(.callout)
                     .foregroundStyle(.secondary)
                     .help(d.caption + (d.trackedExceedsUsed ? ". Poo tracks some data on other volumes (simulator runtimes), so it can exceed what this disk reports as used." : ""))
                 Spacer(minLength: 8)
@@ -121,7 +121,7 @@ struct OverviewView: View {
             Text(Fmt.bytes(s.bytes)).monospacedDigit().fontWeight(.medium)
                 .contentTransition(.numericText())
         }
-        .font(.callout)
+        .textStyle(.callout)
         .lineLimit(1)
         .fixedSize()
         .contentShape(Rectangle())
@@ -212,7 +212,7 @@ struct OverviewView: View {
         let items = itemScope == "all" ? store.largest : Array(store.notInUse.prefix(12))
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("Largest items").font(.headline)
+                Text("Largest items").textStyle(.headline)
                 Picker("", selection: Binding(get: { itemScope == "all" ? "all" : "not_in_use" }, set: { v in
                     itemScope = v
                     AppPrefsSync.write("app.overview_items", v)
@@ -222,7 +222,7 @@ struct OverviewView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .controlSize(.small)
+                .scaledControlSize(.small)
                 .fixedSize()
                 Spacer()
                 Button("Browse all") { nav.browse(statuses: itemScope == "all" ? [] : [.notInUse]) }
@@ -230,7 +230,7 @@ struct OverviewView: View {
             }
             if items.isEmpty {
                 Text(itemScope == "all" ? "Nothing found yet." : "Nothing is sitting unused.")
-                    .font(.callout).foregroundStyle(.secondary).padding(.vertical, 6)
+                    .textStyle(.callout).foregroundStyle(.secondary).padding(.vertical, 6)
             } else {
                 DenseList(items) { i in
                     DenseItemRow(item: i)
@@ -241,7 +241,7 @@ struct OverviewView: View {
 
     private func header(_ title: String, action: String, perform: @escaping () -> Void) -> some View {
         HStack {
-            Text(title).font(.headline)
+            Text(title).textStyle(.headline)
             Spacer()
             Button(action, action: perform).buttonStyle(.link)
         }
@@ -259,7 +259,7 @@ struct OverviewView: View {
                 }
                 ForEach(lines, id: \.self) { Text($0) }
             }
-            .font(.caption)
+            .textStyle(.caption)
             .foregroundStyle(.secondary)
         }
     }
@@ -316,9 +316,9 @@ struct AreaRow: View {
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
                 .frame(width: 84, alignment: .leading)
-            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+            Image(systemName: "chevron.right").textStyle(.caption2).foregroundStyle(.tertiary)
         }
-        .font(.callout)
+        .textStyle(.callout)
     }
 }
 
@@ -349,7 +349,7 @@ struct DenseItemRow: View {
             SizeLabel(item: item)
                 .frame(width: 96, alignment: .trailing)
         }
-        .font(.callout)
+        .textStyle(.callout)
         .contentShape(Rectangle())
         .contextMenu { ItemContextMenu(item: item) }
     }

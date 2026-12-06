@@ -352,11 +352,13 @@ pub struct AppConfig {
     /// A notification when schedules or the low-disk guard clean something. Off silences them
     /// all; a schedule's own `notify` can still turn one off.
     pub notify_cleans: bool,
+    /// Text size in Poo.app: default | large | larger | largest.
+    pub text_size: String,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
-        Self { open_at_login: None, overview_items: "all".into(), overview_area_style: "grouped".into(), notify_cleans: true }
+        Self { open_at_login: None, overview_items: "all".into(), overview_area_style: "grouped".into(), notify_cleans: true, text_size: "default".into() }
     }
 }
 
@@ -445,6 +447,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("app.open_at_login", "Open Poo.app at login (unset: left as macOS has it)."),
     ("app.overview_items / app.overview_area_style", "The overview's largest items (all | not_in_use) and how it draws areas (grouped | ranked | classic)."),
     ("app.notify_cleans", "Notify when a schedule or the low-disk guard cleans something (default on)."),
+    ("app.text_size", "Text size in Poo.app: default | large | larger | largest (View › Make Text Bigger)."),
 ];
 
 /// Common places developers keep projects. Used when no roots are configured.

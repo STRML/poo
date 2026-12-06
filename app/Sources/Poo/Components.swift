@@ -15,7 +15,7 @@ struct TierBadge: View {
             if let sym = tier.symbol { Image(systemName: sym).imageScale(.small) }
             Text(tier.label)
         }
-        .font(.caption2.weight(.medium))
+        .textStyle(.caption2, weight: .medium)
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
         .background(tier.color.opacity(0.14), in: Capsule())
@@ -59,7 +59,7 @@ struct DiskBar: View {
                 legend(Palette.reclaim, "\(Fmt.bytes(reclaim)) not in use")
                 legend(Palette.neutral, "\(Fmt.bytes(other)) in use")
             }
-            .font(.callout)
+            .textStyle(.callout)
             .monospacedDigit()
             }
         }
@@ -143,6 +143,8 @@ struct ItemRow: View {
             }
         }
         .padding(.vertical, 2)
+        // List rows reset the font; this is the default the row's own styles refine.
+        .textStyle(.body)
     }
 
     private func row(showsAge: Bool, compact: Bool = false) -> some View {
@@ -153,20 +155,20 @@ struct ItemRow: View {
                     if compact {
                         Circle().fill(item.tier.color).frame(width: 7, height: 7).help(item.tier.label)
                     }
-                    Text(item.name).lineLimit(1).truncationMode(.middle).layoutPriority(1)
+                    Text(item.name).textStyle(.body).lineLimit(1).truncationMode(.middle).layoutPriority(1)
                     if let a = item.agent {
-                        Text(a).font(.caption2).padding(.horizontal, 4).background(.quaternary, in: Capsule()).fixedSize()
+                        Text(a).textStyle(.caption2).padding(.horizontal, 4).background(.quaternary, in: Capsule()).fixedSize()
                     }
                 }
                 Text(subtitle ?? item.why)
-                    .font(.caption)
+                    .textStyle(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
             // ViewThatFits compares ideal widths: pin the ideal to the minimum, so the choice
             // follows the space there is, not how long this row's subtitle happens to be.
-            .frame(minWidth: compact ? 0 : showsAge ? 180 : 140, idealWidth: compact ? 0 : showsAge ? 180 : 140, maxWidth: .infinity, alignment: .leading)
+            .scaledFrame(minWidth: compact ? 0 : showsAge ? 180 : 140, idealWidth: compact ? 0 : showsAge ? 180 : 140, maxWidth: .infinity, alignment: .leading)
             .layoutPriority(1)
             if !compact {
                 TierBadge(tier: item.tier)
@@ -174,13 +176,13 @@ struct ItemRow: View {
             }
             if showsAge {
                 Text(Fmt.ago(item.lastUsedDate))
-                    .font(.caption)
+                    .textStyle(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .frame(width: 64, alignment: .trailing)
+                    .scaledFrame(width: 64, alignment: .trailing)
             }
             SizeLabel(item: item)
-                .frame(width: compact ? 76 : 96, alignment: .trailing)
+                .scaledFrame(width: compact ? 76 : 96, alignment: .trailing)
         }
         .help(showsAge ? "" : "\(item.tier.label) · used \(Fmt.ago(item.lastUsedDate))")
     }
@@ -193,10 +195,10 @@ struct SizeLabel: View {
     var body: some View {
         // Each line stays on one line: a narrow column must never wrap "frees 122.9 MB".
         VStack(alignment: .trailing, spacing: 0) {
-            Text(Fmt.bytes(item.total_bytes)).monospacedDigit().lineLimit(1).fixedSize()
+            Text(Fmt.bytes(item.total_bytes)).textStyle(.body).monospacedDigit().lineLimit(1).fixedSize()
             if item.freesDiffers, let f = item.frees {
                 Text("frees \(Fmt.bytes(f))")
-                    .font(.caption2)
+                    .textStyle(.caption2)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
                     .lineLimit(1)

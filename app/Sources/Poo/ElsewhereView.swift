@@ -43,11 +43,11 @@ struct ElsewhereView: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text("Folders macOS guards")
                             Text("Downloads, other apps' data and more, until Poo has Full Disk Access")
-                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                .textStyle(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                         Spacer(minLength: 8)
                         Button("Open System Settings") { openSettings() }
-                            .controlSize(.small)
+                            .scaledControlSize(.small)
                     }
                     .help(access.joined(separator: "\n"))
                     .contextMenu {
@@ -58,10 +58,10 @@ struct ElsewhereView: View {
                         HStack(spacing: 8) {
                             Image(systemName: "arrow.clockwise.circle").foregroundStyle(.secondary).frame(width: 20)
                             Text("Turned it on and nothing changed? macOS applies it after Poo reopens.")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .textStyle(.caption).foregroundStyle(.secondary)
                             Spacer(minLength: 8)
                             Button("Quit & Reopen") { AppRelaunch.now() }
-                                .controlSize(.small)
+                                .scaledControlSize(.small)
                         }
                     }
                 }
@@ -107,14 +107,14 @@ struct ElsewhereRow: View {
             Image(systemName: symbol).foregroundStyle(.secondary).frame(width: 20)
             VStack(alignment: .leading, spacing: 1) {
                 Text(title).lineLimit(1)
-                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Text(detail).textStyle(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 8)
             if let bytes { Text(Fmt.bytes(bytes)).monospacedDigit().foregroundStyle(.secondary) }
             if let settings {
-                Button("Manage…") { open(settings) }.controlSize(.small)
+                Button("Manage…") { open(settings) }.scaledControlSize(.small)
             } else if let path {
-                Button("Reveal") { reveal(path) }.controlSize(.small)
+                Button("Reveal") { reveal(path) }.scaledControlSize(.small)
             }
         }
         .padding(.vertical, 2)

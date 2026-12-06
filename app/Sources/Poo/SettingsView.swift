@@ -34,6 +34,7 @@ struct GeneralSettings: View {
     @Environment(Store.self) private var store
     @Environment(Updater.self) private var updater
     @AppStorage("showInMenuBar") private var showInMenuBar = true
+    @AppStorage(TextSize.key) private var textSize = TextSize.standard.rawValue
     /// What macOS has, read again whenever Poo comes forward (System Settings can change it).
     @State private var login = LoginItem.state
     @State private var loginError: String?
@@ -44,7 +45,7 @@ struct GeneralSettings: View {
             Section("Dev folders") {
                 if let roots = store.roots {
                     if roots.detected {
-                        Text("Detected automatically. Add or remove one to pin the list.").font(.caption).foregroundStyle(.secondary)
+                        Text("Detected automatically. Add or remove one to pin the list.").textStyle(.caption).foregroundStyle(.secondary)
                     }
                     ForEach(roots.roots, id: \.self) { r in
                         HStack {
@@ -76,10 +77,13 @@ struct GeneralSettings: View {
                     AppPrefsSync.write("updates.auto", on)
                 }))
                     .disabled(!updater.enabled || !updater.automaticallyChecks)
-                Text("Updates the app and its bundled poo CLI together.").font(.caption).foregroundStyle(.secondary)
-                if let s = updater.status { Text(s).font(.caption).foregroundStyle(.secondary) }
+                Text("Updates the app and its bundled poo CLI together.").textStyle(.caption).foregroundStyle(.secondary)
+                if let s = updater.status { Text(s).textStyle(.caption).foregroundStyle(.secondary) }
             }
             Section("App") {
+                Picker("Text size", selection: Binding(get: { TextSize(rawValue: textSize) ?? .standard }, set: { TextSize.set($0) })) {
+                    ForEach(TextSize.allCases) { Text($0.title).tag($0) }
+                }
                 Toggle("Open at login", isOn: Binding(
                     get: { login.isOn },
                     set: { on in
@@ -93,10 +97,10 @@ struct GeneralSettings: View {
                 ))
                 .disabled(login == .unavailable || loginWorking)
                 if let loginError {
-                    Text("Couldn't change that: \(loginError)").font(.caption).foregroundStyle(.secondary)
+                    Text("Couldn't change that: \(loginError)").textStyle(.caption).foregroundStyle(.secondary)
                 } else if login == .needsApproval {
                     HStack {
-                        Text(LoginItem.approvalHint).font(.caption).foregroundStyle(.secondary)
+                        Text(LoginItem.approvalHint).textStyle(.caption).foregroundStyle(.secondary)
                         Spacer()
                         Button("Open System Settings") { LoginItem.openSettings() }
                     }
@@ -111,7 +115,7 @@ struct GeneralSettings: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Send anonymous error reports")
                         Text("When a clean fails or Poo crashes: the rule, the error with every path and name removed, and the Poo and macOS versions. Never your files or projects.")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .textStyle(.caption).foregroundStyle(.secondary)
                     }
                 }
                 .disabled(store.telemetryEnabled == nil)
@@ -127,7 +131,7 @@ struct GeneralSettings: View {
                 Text("Data")
             } footer: {
                 Text("Every setting, the app's included, lives in config.toml. Edit it by hand or with `poo config`; Poo follows changes right away.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .textStyle(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -159,7 +163,7 @@ struct BucketSettings: View {
                 ForEach(store.catalog?.buckets ?? []) { b in BucketRow(bucket: b) }
             } footer: {
                 Text("Edit a name to rename the bucket. Changes are saved to config.toml.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .textStyle(.caption).foregroundStyle(.secondary)
             }
             Section("New bucket") {
                 HStack {
@@ -172,7 +176,7 @@ struct BucketSettings: View {
                     }
                     .disabled(newID.isEmpty)
                 }
-                Text("Move rules into it from the Rules tab.").font(.caption).foregroundStyle(.secondary)
+                Text("Move rules into it from the Rules tab.").textStyle(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -216,7 +220,7 @@ struct BucketRow: View {
                 Task { await store.configure(["buckets", "set", bucket.id, "--hidden", h ? "true" : "false"], rescan: true) }
             }))
             .toggleStyle(.checkbox)
-            Text(bucket.id).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).frame(width: 90, alignment: .trailing)
+            Text(bucket.id).textStyle(.caption, design: .monospaced).foregroundStyle(.secondary).lineLimit(1).frame(width: 90, alignment: .trailing)
         }
         .onAppear {
             name = bucket.name
@@ -281,10 +285,10 @@ struct RuleSettings: View {
                                                       where: { ($0.tags ?? []).contains(p.tag) }) { $0.enabled = on }
                             }
                         })) {
-                            Text("\(p.tag) \(p.enabled)/\(p.total)").font(.caption)
+                            Text("\(p.tag) \(p.enabled)/\(p.total)").textStyle(.caption)
                         }
                         .toggleStyle(.button)
-                        .controlSize(.small)
+                        .scaledControlSize(.small)
                         .help("Turn every rule tagged \(p.tag) on or off")
                     }
                 }
@@ -298,12 +302,12 @@ struct RuleSettings: View {
                     .accessibilityLabel(r.name)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(r.name).font(.callout.weight(.medium)).lineLimit(1)
+                            Text(r.name).textStyle(.callout, weight: .medium).lineLimit(1)
                             if let h = store.report?.rule_hits?[r.id], h.count == 2 {
-                                Text("\(Fmt.bytes(h[1])) here").font(.caption).foregroundStyle(.teal).fixedSize()
+                                Text("\(Fmt.bytes(h[1])) here").textStyle(.caption).foregroundStyle(.teal).fixedSize()
                             }
                         }
-                        Text(r.description).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        Text(r.description).textStyle(.caption).foregroundStyle(.secondary).lineLimit(2)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .help(r.id)
@@ -313,18 +317,18 @@ struct RuleSettings: View {
                         ForEach(store.catalog?.buckets ?? []) { b in Text(b.name).tag(b.id) }
                     }
                     .labelsHidden()
-                    .controlSize(.small)
-                    .frame(width: 150)
+                    .scaledControlSize(.small)
+                    .scaledFrame(width: 150)
                     // Rules that age out get "unused after N days"; the rest keep the column empty.
                     HStack(spacing: 2) {
                         if r.cost != "none" && r.tier == nil {
                             Text(r.warm_days == 0 ? "Default" : "\(r.warm_days)d")
-                                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                                .textStyle(.caption).monospacedDigit().foregroundStyle(.secondary)
                             Stepper("Days", value: Binding(get: { r.warm_days }, set: { d in
                                 Task { await store.editRules(["rules", "set", r.id, "warm_days=\(d)"], where: { $0.id == r.id }) { $0.warm_days = d } }
                             }), in: 0...365)
                             .labelsHidden()
-                            .controlSize(.small)
+                            .scaledControlSize(.small)
                         }
                     }
                     .frame(width: 70, alignment: .trailing)
@@ -352,7 +356,7 @@ struct AutomationSettings: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Tell me when it cleans")
                         Text("A short notification with what a routine or the low-disk guard freed.")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .textStyle(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
@@ -370,9 +374,9 @@ struct AutomationSettings: View {
                     })) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(p.id.capitalized)
-                            Text(Self.plain(p.description)).font(.caption).foregroundStyle(.secondary)
+                            Text(Self.plain(p.description)).textStyle(.caption).foregroundStyle(.secondary)
                             if let e = existing, e.schedule.enabled || e.last_run != nil {
-                                Text(detail(e)).font(.caption).foregroundStyle(.tertiary)
+                                Text(detail(e)).textStyle(.caption).foregroundStyle(.tertiary)
                             }
                         }
                     }
@@ -384,7 +388,7 @@ struct AutomationSettings: View {
                 Text("Routine cleanups")
             } footer: {
                 Text("Each run rescans first and only cleans items without warnings.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .textStyle(.caption).foregroundStyle(.secondary)
             }
             // Schedules an agent or the CLI added beyond the presets.
             let custom = store.schedules.filter { e in e.id != "guard" && !store.presets.contains { $0.id == e.id } }
@@ -394,7 +398,7 @@ struct AutomationSettings: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("\(e.schedule.id) · \(e.schedule.plan) every \(e.schedule.every)\(e.schedule.at.map { " at \($0)" } ?? "")")
-                                Text(detail(e)).font(.caption).foregroundStyle(.secondary)
+                                Text(detail(e)).textStyle(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
                             Menu {
@@ -474,13 +478,13 @@ struct AgentSettings: View {
                             Task { await store.configure(["integration", "install", t.id], failure: "Couldn't install it") }
                         }
                     }
-                    .font(.callout)
+                    .textStyle(.callout)
                 }
                 Button("Install for All Agents") { Task { await store.configure(["integration", "install", "all"], failure: "Couldn't install it") } }
             }
             HooksSection()
             Section("Let your agent configure Poo") {
-                Text(Self.setupPrompt).font(.callout).textSelection(.enabled)
+                Text(Self.setupPrompt).textStyle(.callout).textSelection(.enabled)
                 Button(copied ? "Copied" : "Copy Prompt") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(Self.setupPrompt, forType: .string)
@@ -504,7 +508,7 @@ struct ModSettings: View {
                         VStack(alignment: .leading) {
                             Text(m.name)
                             Text(m.builtin ? "built in · \(m.rules) rules" : "\(m.path.map(Fmt.tilde) ?? "") · \(m.rules) rules")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .textStyle(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
                         Toggle("", isOn: Binding(get: { m.enabled }, set: { on in
@@ -514,7 +518,7 @@ struct ModSettings: View {
                     }
                 }
                 if let errors = store.catalog?.errors, !errors.isEmpty {
-                    ForEach(errors, id: \.self) { Text($0).font(.caption).foregroundStyle(.red) }
+                    ForEach(errors, id: \.self) { Text($0).textStyle(.caption).foregroundStyle(.red) }
                 }
             }
             Section {
@@ -524,7 +528,7 @@ struct ModSettings: View {
                     NSWorkspace.shared.open(url)
                 }
                 Text("Mods teach Poo new folders, tweak or disable rules, add buckets, plans and guards. Ask your coding agent to write one: it can run `poo mods docs`.")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .textStyle(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -550,7 +554,7 @@ struct SafetySettings: View {
             if store.backupConfig == nil {
                 Section {
                     Label("These settings need a newer poo command-line tool. Defaults are shown.", systemImage: "info.circle")
-                        .font(.callout).foregroundStyle(.secondary)
+                        .textStyle(.callout).foregroundStyle(.secondary)
                 }
             }
             Section {
@@ -564,7 +568,7 @@ struct SafetySettings: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Largest file to copy")
-                        Text("Bigger ignored files are usually build output or data that can be regenerated.").font(.caption).foregroundStyle(.secondary)
+                        Text("Bigger ignored files are usually build output or data that can be regenerated.").textStyle(.caption).foregroundStyle(.secondary)
                     }
                 }
                 .disabled(cfg.config_files == false)
@@ -591,7 +595,7 @@ struct SafetySettings: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Backup budget")
-                        Text("When backups grow past this, Poo drops the oldest file backups first.").font(.caption).foregroundStyle(.secondary)
+                        Text("When backups grow past this, Poo drops the oldest file backups first.").textStyle(.caption).foregroundStyle(.secondary)
                     }
                 }
 
@@ -603,7 +607,7 @@ struct SafetySettings: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Prune backups after")
-                        Text("Never keeps every backup until you prune it in Backups.").font(.caption).foregroundStyle(.secondary)
+                        Text("Never keeps every backup until you prune it in Backups.").textStyle(.caption).foregroundStyle(.secondary)
                     }
                 }
 
@@ -626,13 +630,13 @@ struct SafetySettings: View {
         Toggle(isOn: Binding(get: { on }, set: { set(key, $0 ? "true" : "false") })) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                Text(detail).font(.caption).foregroundStyle(.secondary)
+                Text(detail).textStyle(.caption).foregroundStyle(.secondary)
             }
         }
     }
 
     private func help(_ s: String) -> some View {
-        Text(s).font(.caption).foregroundStyle(.secondary)
+        Text(s).textStyle(.caption).foregroundStyle(.secondary)
     }
 }
 
@@ -669,13 +673,13 @@ struct GuardSection: View {
             .disabled(entry?.schedule.enabled != true)
             if let l = entry?.last_run {
                 Text("Last ran \(Fmt.ago(Date(timeIntervalSince1970: TimeInterval(l.at)))), \(l.status == "ran" ? "freed \(Fmt.bytes(l.freed_bytes))" : l.status)")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .textStyle(.caption).foregroundStyle(.secondary)
             }
         } header: {
             Text("Low-disk guard")
         } footer: {
             Text("Cleans what nothing is using, oldest and cheapest first. Only if that can't get back above the threshold does it clean things in use, least regret first. Never removes big downloads like simulator runtimes or models; those wait for you. Checks every minute while Poo runs.")
-                .font(.caption).foregroundStyle(.secondary)
+                .textStyle(.caption).foregroundStyle(.secondary)
         }
         .onAppear {
             if let b = entry?.schedule.when_free_below { below = b }
@@ -709,11 +713,11 @@ struct HooksSection: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(t.name)
-                            if let f = t.file { Text(f).font(.caption).foregroundStyle(.secondary) }
+                            if let f = t.file { Text(f).textStyle(.caption).foregroundStyle(.secondary) }
                         }
                         Spacer()
                         if t.installed == true {
-                            Label("Installed", systemImage: "checkmark.circle.fill").foregroundStyle(.green).font(.caption)
+                            Label("Installed", systemImage: "checkmark.circle.fill").foregroundStyle(.green).textStyle(.caption)
                         }
                         Button(t.installed == true ? "Remove" : "Install") {
                             Task { await store.setHook(t.id, installed: t.installed != true) }
@@ -734,20 +738,20 @@ struct HooksSection: View {
                     })) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Also remove landed worktrees")
-                            Text("Only worktrees without uncommitted changes.").font(.caption).foregroundStyle(.secondary)
+                            Text("Only worktrees without uncommitted changes.").textStyle(.caption).foregroundStyle(.secondary)
                         }
                     }
                     .disabled((h.on_agent_done ?? "landed") == "off")
                 }
             } else {
                 Text(store.hooksAvailable ? "Loading…" : "Agent hooks need a newer poo command-line tool.")
-                    .font(.callout).foregroundStyle(.secondary)
+                    .textStyle(.callout).foregroundStyle(.secondary)
             }
         } header: {
             Text("Clean up after agents")
         } footer: {
             Text("When an agent finishes in a worktree, Poo cleans that worktree's build output. Never code.")
-                .font(.caption).foregroundStyle(.secondary)
+                .textStyle(.caption).foregroundStyle(.secondary)
         }
     }
 }

@@ -57,18 +57,18 @@ struct CleanConfirmView: View {
 
     private var review: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(title).font(.title3.weight(.semibold))
+            Text(title).textStyle(.title3, weight: .semibold)
             if let d = plan?.description {
-                Text(d).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text(d).textStyle(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if loading && items == nil {
                 ProgressView().frame(maxWidth: .infinity, minHeight: 200)
             } else if let planError {
                 VStack(spacing: 8) {
                     Label("Couldn't prepare this cleanup.", systemImage: "exclamationmark.triangle")
-                        .font(.headline)
+                        .textStyle(.headline)
                     Text(planError)
-                        .font(.callout).foregroundStyle(.secondary)
+                        .textStyle(.callout).foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
@@ -83,20 +83,21 @@ struct CleanConfirmView: View {
                     let blocked = !allowedIDs.contains(i.id)
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
-                            Text(i.name).lineLimit(1).truncationMode(.middle)
+                            Text(i.name).textStyle(.body).lineLimit(1).truncationMode(.middle)
                             Spacer(minLength: 8)
                             TierBadge(tier: i.tier)
-                            Text(Fmt.bytes(i.total_bytes)).monospacedDigit().frame(width: 72, alignment: .trailing)
+                            Text(Fmt.bytes(i.total_bytes)).textStyle(.body).monospacedDigit().scaledFrame(width: 72, alignment: .trailing)
                         }
-                        Text(([i.comesBack] + i.reasons).joined(separator: " · ")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Text(([i.comesBack] + i.reasons).joined(separator: " · ")).textStyle(.caption).foregroundStyle(.secondary).lineLimit(1)
                         ForEach((i.risks ?? []).filter(\.isWarning), id: \.tag) { r in
                             Label(r.message, systemImage: r.isDangerous ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
-                                .font(.caption)
+                                .textStyle(.caption)
                                 .foregroundStyle(r.isDangerous ? .red : .orange)
                         }
                     }
                     .opacity(blocked ? 0.45 : 1)
                     .help(blocked ? "Skipped in this mode" : "")
+                    .textStyle(.body)
                 }
                 .frame(minHeight: 200)
                 WhatHappensView(items: allowed)
@@ -108,11 +109,11 @@ struct CleanConfirmView: View {
                             }
                         }
                         .pickerStyle(.radioGroup)
-                        Text(mode.help).font(.caption).foregroundStyle(.secondary)
+                        Text(mode.help).textStyle(.caption).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         if mode == .dangerous {
                             Toggle("I understand these items may hold work, data or running builds", isOn: $dangerAck)
-                                .toggleStyle(.checkbox).font(.caption)
+                                .toggleStyle(.checkbox).textStyle(.caption)
                         }
                     }
                 }
@@ -131,7 +132,7 @@ struct CleanConfirmView: View {
             }
         }
         .padding(20)
-        .frame(width: 620)
+        .scaledFrame(width: 620)
         .task {
             if let initialMode, initialMode != .dangerous { mode = initialMode.rank <= needed.rank ? initialMode : needed }
             await loadPlan()
@@ -169,13 +170,13 @@ struct WhatHappensView: View {
         let anyDelete = lines.contains { $0.detail.hasPrefix("Deleted permanently") }
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
-                Text("What happens").font(.headline)
+                Text("What happens").textStyle(.headline)
                 if anyDelete {
-                    Text("Deleted folders skip the Trash").font(.caption).foregroundStyle(.secondary)
+                    Text("Deleted folders skip the Trash").textStyle(.caption).foregroundStyle(.secondary)
                 }
             }
             if lines.isEmpty {
-                Text("Nothing will be cleaned in this mode.").font(.callout).foregroundStyle(.secondary)
+                Text("Nothing will be cleaned in this mode.").textStyle(.callout).foregroundStyle(.secondary)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
@@ -186,11 +187,11 @@ struct WhatHappensView: View {
                                     .frame(width: 16)
                                 VStack(alignment: .leading, spacing: 1) {
                                     HStack {
-                                        Text(l.title).font(.callout.weight(.medium))
+                                        Text(l.title).textStyle(.callout, weight: .medium)
                                         Spacer()
-                                        Text(Fmt.bytes(l.bytes)).font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                                        Text(Fmt.bytes(l.bytes)).textStyle(.caption).monospacedDigit().foregroundStyle(.secondary)
                                     }
-                                    Text(Self.short(l.detail)).font(.caption).foregroundStyle(.secondary)
+                                    Text(Self.short(l.detail)).textStyle(.caption).foregroundStyle(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
@@ -202,7 +203,7 @@ struct WhatHappensView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 if lines.contains(where: \.keepsBackup) {
                     Label("Backups stay in Poo › Backups until you prune them.", systemImage: "archivebox")
-                        .font(.caption)
+                        .textStyle(.caption)
                         .foregroundStyle(.secondary)
                 }
             }

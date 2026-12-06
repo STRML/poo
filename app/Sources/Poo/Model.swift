@@ -665,6 +665,7 @@ struct AppPrefs: Codable, Equatable {
         var overview_items: String?
         var overview_area_style: String?
         var notify_cleans: Bool?
+        var text_size: String?
     }
     struct Updates: Codable, Equatable {
         var check: Bool?

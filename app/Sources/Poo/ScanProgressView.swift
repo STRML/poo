@@ -33,17 +33,17 @@ struct ScanProgressView: View {
         let p = store.progress
         if compact {
             HStack(spacing: 10) {
-                ProgressView().controlSize(.small)
-                Text(Self.title(p?.phase)).font(.callout.weight(.medium)).lineLimit(1).fixedSize()
+                ProgressView().scaledControlSize(.small)
+                Text(Self.title(p?.phase)).textStyle(.callout, weight: .medium).lineLimit(1).fixedSize()
                 if let p, p.bytes > 0 {
                     Text("\(Fmt.bytes(p.bytes)) · \(p.files.formatted()) files")
-                        .font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                        .textStyle(.callout).foregroundStyle(.secondary).monospacedDigit()
                         .lineLimit(1).fixedSize()
                         .contentTransition(.numericText())
                 }
                 Spacer(minLength: 8)
                 if let d = p?.detail, !d.isEmpty {
-                    Text(Fmt.tilde(d)).font(.caption).foregroundStyle(.tertiary)
+                    Text(Fmt.tilde(d)).textStyle(.caption).foregroundStyle(.tertiary)
                         .lineLimit(1).truncationMode(.middle)
                         .frame(maxWidth: 260, alignment: .trailing)
                 }
@@ -57,7 +57,7 @@ struct ScanProgressView: View {
                     .symbolEffect(.pulse, options: .repeating)
                 VStack(spacing: 4) {
                     Text(Self.title(p?.phase))
-                        .font(.title3.weight(.semibold))
+                        .textStyle(.title3, weight: .semibold)
                         .contentTransition(.opacity)
                     Text(p.map { "\(Fmt.bytes($0.bytes)) in \($0.files.formatted()) files" } ?? "Looking at your dev folders")
                         .foregroundStyle(.secondary)
@@ -67,14 +67,14 @@ struct ScanProgressView: View {
                 ProgressView(value: Self.fraction(p?.phase))
                     .frame(maxWidth: 280)
                 Text(p.map { Fmt.tilde($0.detail) } ?? " ")
-                    .font(.caption)
+                    .textStyle(.caption)
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .frame(maxWidth: 360)
                 if store.report == nil {
                     Text("The first look takes up to a minute. After that Poo keeps up as files change.")
-                        .font(.caption)
+                        .textStyle(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 320)

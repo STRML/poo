@@ -15,7 +15,7 @@ struct CleaningView: View {
             }
         }
         .padding(24)
-        .frame(width: 620)
+        .scaledFrame(width: 620)
         .animation(.smooth(duration: 0.35), value: session.phase)
     }
 
@@ -27,10 +27,10 @@ struct CleaningView: View {
                 .frame(height: 110)
             VStack(spacing: 4) {
                 Text(session.cancelling ? "Stopping after this item…" : session.preparing ? "Preparing…" : "Cleaning \(min(session.done + 1, max(session.total, 1))) of \(session.total)")
-                    .font(.headline)
+                    .textStyle(.headline)
                     .monospacedDigit()
                 Text(session.current.flatMap { $0.isEmpty ? nil : $0 } ?? " ")
-                    .font(.callout)
+                    .textStyle(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -51,11 +51,11 @@ struct CleaningView: View {
                     Spacer()
                     Text("of \(Fmt.bytes(session.totalBytes))").foregroundStyle(.secondary).monospacedDigit()
                 }
-                .font(.callout)
+                .textStyle(.callout)
             }
             HStack {
                 if session.dryRun {
-                    Label("Dry run: nothing is deleted", systemImage: "eye").font(.caption).foregroundStyle(.secondary)
+                    Label("Dry run: nothing is deleted", systemImage: "eye").textStyle(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Stop") { session.cancel() }
@@ -86,7 +86,7 @@ struct CleaningView: View {
             .frame(height: 80)
             VStack(spacing: 4) {
                 Text("\(session.dryRun ? "Would free" : "Freed") \(Fmt.bytes(r?.freed_bytes ?? session.freedBytes))")
-                    .font(.title2.weight(.semibold))
+                    .textStyle(.title2, weight: .semibold)
                     .monospacedDigit()
                 if let before = session.freeBefore, let after = session.freeAfter, !session.dryRun {
                     Text("\(Fmt.bytes(before)) → \(Fmt.bytes(after)) free").foregroundStyle(.secondary).monospacedDigit()
@@ -94,12 +94,12 @@ struct CleaningView: View {
                 }
                 if session.erasingBytes > 0 {
                     Text("\(Fmt.bytes(session.erasingBytes)) still erasing")
-                        .font(.callout).foregroundStyle(.tertiary).monospacedDigit()
+                        .textStyle(.callout).foregroundStyle(.tertiary).monospacedDigit()
                         .contentTransition(.numericText())
                         .help("Poo moved these folders aside and erases them in the background. Free space catches up on its own.")
                         .transition(.opacity)
                 }
-                Text(summaryLine(r)).font(.callout).foregroundStyle(.secondary)
+                Text(summaryLine(r)).textStyle(.callout).foregroundStyle(.secondary)
             }
             .animation(.smooth, value: session.erasingBytes)
             if !skipped.isEmpty || !failed.isEmpty || !notes.isEmpty || r?.snapshot_note != nil {
@@ -126,7 +126,7 @@ struct CleaningView: View {
                             }
                         }
                     }
-                    .font(.callout)
+                    .textStyle(.callout)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)
                 }
@@ -158,7 +158,7 @@ struct CleaningView: View {
     private func group<C: View>(_ title: String, _ symbol: String, _ color: Color, @ViewBuilder _ content: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Label(title, systemImage: symbol)
-                .font(.callout.weight(.semibold))
+                .textStyle(.callout, weight: .semibold)
                 .foregroundStyle(color == .secondary ? Color.primary : color)
             VStack(alignment: .leading, spacing: 3) { content() }
                 .padding(.leading, 24)
@@ -179,8 +179,8 @@ struct CleaningView: View {
     private func failed(_ message: String) -> some View {
         VStack(spacing: 14) {
             Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 36)).foregroundStyle(.orange)
-            Text("The clean didn't finish").font(.headline)
-            Text(message).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            Text("The clean didn't finish").textStyle(.headline)
+            Text(message).textStyle(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 .textSelection(.enabled)
             HStack { Spacer(); Button("Done", action: onDone).keyboardShortcut(.defaultAction) }
         }

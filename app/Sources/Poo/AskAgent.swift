@@ -58,7 +58,7 @@ struct ToastOverlay: View {
     var body: some View {
         if let t = store.toast {
             Label(t, systemImage: "checkmark.circle.fill")
-                .font(.callout)
+                .textStyle(.callout)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
                 .glassBackground(in: Capsule())

@@ -9,6 +9,7 @@ struct BrowseView: View {
     @State private var inspected: Item.ID?
     @State private var collapsed: Set<String> = []
     @State private var density: ItemRow.Density = .full
+    @Environment(\.textScale) private var textScale
 
     struct ItemGroup: Identifiable {
         var id: String
@@ -45,7 +46,7 @@ struct BrowseView: View {
             }
         }
         .listStyle(.inset)
-        .onGeometryChange(for: ItemRow.Density.self) { ItemRow.Density(width: $0.size.width) } action: { density = $0 }
+        .onGeometryChange(for: ItemRow.Density.self) { ItemRow.Density(width: $0.size.width / textScale) } action: { density = $0 }
         .overlay {
             if report == nil {
                 NoReportView()
@@ -158,7 +159,7 @@ struct BrowseView: View {
             if let sym = g.symbol {
                 Image(systemName: sym).foregroundStyle(g.color ?? .secondary)
             }
-            Text(g.title).font(.headline).foregroundStyle(.primary).lineLimit(1).layoutPriority(2)
+            Text(g.title).textStyle(.headline).foregroundStyle(.primary).lineLimit(1).layoutPriority(2)
             if let s = g.subtitle { Text(s).foregroundStyle(.secondary).lineLimit(1) }
             Text("\(g.items.count)").foregroundStyle(.tertiary).fixedSize()
             Spacer(minLength: 4)
@@ -168,7 +169,7 @@ struct BrowseView: View {
                     .accessibilityLabel("Select not in use")
                     .help("Tick the \(g.notInUse.count) items nothing is using (\(Fmt.bytes(g.notInUse.reduce(0) { $0 + $1.total_bytes })))")
             }
-            Text(Fmt.bytes(g.bytes)).font(.headline).monospacedDigit().foregroundStyle(.primary).fixedSize()
+            Text(Fmt.bytes(g.bytes)).textStyle(.headline).monospacedDigit().foregroundStyle(.primary).fixedSize()
         }
         .contentShape(Rectangle())
         .contextMenu {
@@ -204,7 +205,7 @@ struct BrowseView: View {
                     }
                 }
                 .toggleStyle(.button)
-                .controlSize(.small)
+                .scaledControlSize(.small)
                 .fixedSize()
                 .help(iconOnly ? "\(s.label): \(statusHelp(s))" : statusHelp(s))
             }
@@ -230,10 +231,10 @@ struct BrowseView: View {
                     ForEach(store.report?.visibleBuckets ?? []) { b in Text(b.name).tag(String?.some(b.id)) }
                 }
                 .labelsHidden()
-                .controlSize(.small)
+                .scaledControlSize(.small)
                 .fixedSize()
             } else if let bucket {
-                Text(bucket.description).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(bucket.description).textStyle(.caption).foregroundStyle(.secondary).lineLimit(1)
                     .help(bucket.description)
             }
             if let g = nav.browse.group {
@@ -241,7 +242,7 @@ struct BrowseView: View {
                     Label(g, systemImage: "xmark.circle.fill").labelStyle(.titleAndIcon)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .scaledControlSize(.small)
                 .help("Show every group")
             }
             Spacer()
