@@ -37,7 +37,7 @@ final class LiveSync {
         configWatcher = FileWatcher(url: ConfigFile.url)
         configWatcher.onChange = { [weak store] in
             // `poo config set`, an agent or an editor changed config.toml.
-            Task { @MainActor in await store?.loadMenubar() }
+            Task { @MainActor in await store?.configChanged() }
         }
     }
 

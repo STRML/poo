@@ -10,6 +10,7 @@ struct SettingsView: View {
         TabView(selection: $tab) {
             GeneralSettings().tabItem { Label("General", systemImage: "gearshape") }.tag("general")
             MenuBarSettingsView().tabItem { Label("Menu Bar", systemImage: "menubar.rectangle") }.tag("menubar")
+            CleaningSettings().tabItem { Label("Cleaning", systemImage: "slider.horizontal.3") }.tag("cleaning")
             SafetySettings().tabItem { Label("Safety & backups", systemImage: "checkmark.shield") }.tag("safety")
             AutomationSettings().tabItem { Label("Automation", systemImage: "clock.arrow.2.circlepath") }.tag("automation")
             BucketSettings().tabItem { Label("Buckets", systemImage: "square.stack.3d.up") }.tag("buckets")
@@ -53,9 +54,15 @@ struct GeneralSettings: View {
                     Button(updater.available.map { "Install \($0)…" } ?? "Check for Updates…") { updater.checkForUpdates() }
                         .disabled(!updater.enabled || !updater.canCheck)
                 }
-                Toggle("Check for updates automatically", isOn: $updater.automaticallyChecks)
+                Toggle("Check for updates automatically", isOn: Binding(get: { updater.automaticallyChecks }, set: { on in
+                    updater.automaticallyChecks = on
+                    AppPrefsSync.write("updates.check", on)
+                }))
                     .disabled(!updater.enabled)
-                Toggle("Download and install updates automatically", isOn: $updater.automaticallyDownloads)
+                Toggle("Download and install updates automatically", isOn: Binding(get: { updater.automaticallyDownloads }, set: { on in
+                    updater.automaticallyDownloads = on
+                    AppPrefsSync.write("updates.auto", on)
+                }))
                     .disabled(!updater.enabled || !updater.automaticallyChecks)
                 Text("Updates the app and its bundled poo CLI together.").font(.caption).foregroundStyle(.secondary)
                 if let s = updater.status { Text(s).font(.caption).foregroundStyle(.secondary) }
@@ -63,7 +70,10 @@ struct GeneralSettings: View {
             Section("App") {
                 Toggle("Open at login", isOn: Binding(
                     get: { SMAppService.mainApp.status == .enabled },
-                    set: { on in try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister() }
+                    set: { on in
+                        try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister()
+                        AppPrefsSync.write("app.open_at_login", on)
+                    }
                 ))
                 .disabled(!Onboarding.isBundled)
                 Button("Run Setup Again…") { AppDelegate.shared?.show("onboarding", title: "Set Up Poo") }
@@ -79,11 +89,17 @@ struct GeneralSettings: View {
                 .disabled(store.telemetryEnabled == nil)
                 .task { await store.loadTelemetry() }
             }
-            Section("Data") {
+            Section {
                 Button("Rescan Now") { Task { await store.scan() } }
+                Button("Open config.toml") { ConfigFile.openInEditor() }
                 Button("Open Config Folder") {
-                    NSWorkspace.shared.open(URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".config/poo"))
+                    NSWorkspace.shared.open(ConfigFile.url.deletingLastPathComponent())
                 }
+            } header: {
+                Text("Data")
+            } footer: {
+                Text("Every setting, the app's included, lives in config.toml. Edit it by hand or with `poo config`; Poo follows changes right away.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -284,6 +300,8 @@ struct RuleSettings: View {
                     .help("Unused this many days counts as unused. Default follows scan.warm_days.")
                 }
                 .contextMenu {
+                    SafetyPicker(entry: "rule:\(r.id)", title: "Every “\(r.name)” Item")
+                    Divider()
                     Button("Copy Rule ID") { Pasteboard.copy(r.id) }
                 }
             }
@@ -613,7 +631,7 @@ struct GuardSection: View {
         } header: {
             Text("Low-disk guard")
         } footer: {
-            Text("Cleans only what nothing is using, oldest and cheapest first. Never removes big downloads like simulator runtimes or models; those wait for you. Checks every minute while Poo runs.")
+            Text("Cleans what nothing is using, oldest and cheapest first. Only if that can't get back above the threshold does it clean things in use, least regret first. Never removes big downloads like simulator runtimes or models; those wait for you. Checks every minute while Poo runs.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .onAppear {

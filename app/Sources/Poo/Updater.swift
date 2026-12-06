@@ -35,6 +35,9 @@ final class Updater: NSObject {
     /// False in builds without a feed or signing key; the settings say why.
     let enabled: Bool
 
+    /// The one updater, for following `[updates]` in config.toml.
+    @ObservationIgnored static weak var shared: Updater?
+
     @ObservationIgnored private var controller: SPUStandardUpdaterController!
     @ObservationIgnored private var observation: NSKeyValueObservation?
     /// Installs a downloaded update and relaunches. A menu bar app rarely quits, so this
@@ -55,6 +58,7 @@ final class Updater: NSObject {
         enabled = Bundle.main.bundleURL.pathExtension == "app" && !key.isEmpty && !feed.isEmpty
             && ProcessInfo.processInfo.environment["POO_NO_SPARKLE"] == nil
         super.init()
+        Self.shared = self
         controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: self)
         guard enabled else {
             status = "Updates are off in this build (no Sparkle feed or key)."
@@ -65,6 +69,13 @@ final class Updater: NSObject {
             let can = u.canCheckForUpdates
             Task { @MainActor in self?.canCheck = can }
         }
+    }
+
+    /// `updates.check` and `updates.auto` from config.toml.
+    func follow(check: Bool, auto: Bool) {
+        guard enabled else { return }
+        if automaticallyChecks != check { automaticallyChecks = check }
+        if automaticallyDownloads != auto { automaticallyDownloads = auto }
     }
 
     /// Shows Sparkle's update window: checks, then offers to download and install.

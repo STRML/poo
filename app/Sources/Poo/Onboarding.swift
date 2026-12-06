@@ -366,7 +366,10 @@ struct OnboardingView: View {
             }
             .card()
             VStack(spacing: 0) {
-                toggleRow("menubar.rectangle", "Show in the menu bar", "Free space at a glance, one click to clean", $showInMenuBar)
+                toggleRow("menubar.rectangle", "Show in the menu bar", "Free space at a glance, one click to clean", Binding(get: { showInMenuBar }, set: { on in
+                    showInMenuBar = on
+                    AppPrefsSync.write("menubar.show", on)
+                }))
                 Divider().padding(.leading, 44)
                 toggleRow("power", "Open at login", "Keeps the menu bar and the guard running",
                           Binding(get: { loginItem }, set: { setLogin($0) }))
@@ -637,6 +640,7 @@ struct OnboardingView: View {
         do {
             if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
             loginItem = on
+            AppPrefsSync.write("app.open_at_login", on)
             loginError = nil
         } catch {
             loginItem = SMAppService.mainApp.status == .enabled

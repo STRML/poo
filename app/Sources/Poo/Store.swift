@@ -126,8 +126,13 @@ final class Store {
         derive()
         if let f = FreeSpace.read() { applyFree(f.free, total: f.total, animated: false) }
         // No scan before setup: the first scan waits for dev folders and permissions.
+        Task {
+            await AppPrefsSync.migrate()
+            await loadAppPrefs()
+        }
         if Onboarding.isDone {
             Task { await refreshIfStale() }
+            Task { await loadCleaning() }
             diskGuard = LowDiskGuard(store: self)
             diskGuard?.start()
             startLive()
@@ -485,6 +490,67 @@ final class Store {
             self.error = error.localizedDescription
         }
         await loadTelemetry()
+    }
+
+    // MARK: Cleaning rules: [safety] and the [scan] windows in config.toml
+
+    var safety: SafetyConfig?
+    var scanWindows: ScanWindows?
+    /// `agents.auto_clean_max_tier`.
+    var agentTier: String?
+    @ObservationIgnored private var rescanTask: Task<Void, Never>?
+
+    func loadCleaning() async {
+        struct Agents: Codable { var auto_clean_max_tier: String? }
+        if let s = try? await PooCLI.json(SafetyConfig.self, ["config", "get", "safety"]), s != safety { safety = s }
+        if let w = try? await PooCLI.json(ScanWindows.self, ["config", "get", "scan"]), w != scanWindows { scanWindows = w }
+        agentTier = (try? await PooCLI.json(Agents.self, ["config", "get", "agents"]))?.auto_clean_max_tier ?? "cold"
+    }
+
+    /// Changes one key. Changes to how items are tiered rescan once the edits settle.
+    func setConfig(_ key: String, _ value: String, retier: Bool = true) async {
+        await editConfig(["config", "set", key, value], retier: retier)
+    }
+
+    /// Puts an entry in one safety list, or in none (poo decides).
+    func setSafety(_ entry: String, _ list: SafetyList?) async {
+        if let list {
+            await editConfig(["config", "add", list.key, entry])
+        } else if let current = safety?.list(for: entry) {
+            await editConfig(["config", "rm", current.key, entry])
+        }
+    }
+
+    private func editConfig(_ args: [String], retier: Bool = true) async {
+        do {
+            _ = try await PooCLI.run(args)
+        } catch {
+            self.error = error.localizedDescription
+        }
+        await loadCleaning()
+        if retier { scheduleRescan() }
+    }
+
+    /// One rescan after a burst of edits (stepper clicks), to re-tier items.
+    func scheduleRescan() {
+        rescanTask?.cancel()
+        rescanTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
+            await self?.scan()
+        }
+    }
+
+    /// config.toml changed (the app, `poo config`, an agent or an editor).
+    func configChanged() async {
+        await loadMenubar()
+        await loadAppPrefs()
+        if safety != nil || scanWindows != nil { await loadCleaning() }
+    }
+
+    func loadAppPrefs() async {
+        guard let p = try? await PooCLI.json(AppPrefs.self, ["config", "show"]) else { return }
+        AppPrefsSync.apply(p)
     }
 
     func loadBackupConfig() async {

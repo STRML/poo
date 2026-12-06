@@ -213,8 +213,11 @@ struct OverviewView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text("Largest items").font(.headline)
-                Picker("", selection: $itemScope) {
-                    Text("Not in use").tag("notInUse")
+                Picker("", selection: Binding(get: { itemScope == "all" ? "all" : "not_in_use" }, set: { v in
+                    itemScope = v
+                    AppPrefsSync.write("app.overview_items", v)
+                })) {
+                    Text("Not in use").tag("not_in_use")
                     Text("All").tag("all")
                 }
                 .pickerStyle(.segmented)
@@ -356,6 +359,7 @@ struct DenseItemRow: View {
 struct ItemContextMenu: View {
     @Environment(Store.self) private var store
     @Environment(Navigation.self) private var nav
+    @Environment(\.openSettings) private var openSettings
     var item: Item
 
     var body: some View {
@@ -382,9 +386,39 @@ struct ItemContextMenu: View {
             }
         }
         Divider()
+        Menu("Safety") {
+            if !item.isVirtual {
+                SafetyPicker(entry: Fmt.tilde(item.path), title: "This Folder")
+            }
+            SafetyPicker(entry: "rule:\(item.rule)", title: "Every “\(store.catalog?.rules.first { $0.id == item.rule }?.name ?? item.rule)” Item")
+            Divider()
+            Button("Cleaning Settings…") {
+                UserDefaults.standard.set("cleaning", forKey: "settingsTab")
+                openSettings()
+            }
+        }
+        Divider()
         Button("Show All “\(item.group)”") { nav.browse(bucket: item.bucket, group: item.group) }
         Button("Turn Off Rule “\(item.rule)”") { Task { await store.configure(["rules", "disable", item.rule], rescan: true) } }
             .help("Poo stops listing this kind of item. Turn it back on in Settings › Rules.")
+    }
+}
+
+/// Which `[safety]` list an entry is in, as an inline picker for context menus.
+struct SafetyPicker: View {
+    @Environment(Store.self) private var store
+    var entry: String
+    var title: String
+
+    var body: some View {
+        Picker(title, selection: Binding(
+            get: { store.safety?.list(for: entry)?.rawValue ?? "auto" },
+            set: { v in Task { await store.setSafety(entry, SafetyList(rawValue: v)) } }
+        )) {
+            Text("Poo Decides").tag("auto")
+            ForEach(SafetyList.allCases) { Text($0.menuTitle).tag($0.rawValue) }
+        }
+        .pickerStyle(.inline)
     }
 }
 

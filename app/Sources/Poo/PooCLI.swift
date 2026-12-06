@@ -53,6 +53,8 @@ struct PooCLI {
             // Tells the CLI the app started it (history and anonymous error reports say "app").
             var env = ProcessInfo.processInfo.environment
             env["POO_CLIENT"] = "app"
+            // The app acts on the user's own clicks, even when it was started from an agent's shell.
+            env["POO_AGENT"] = "0"
             p.environment = env
             let out = Pipe()
             let err = Pipe()
