@@ -1,10 +1,12 @@
 //! Anonymous error reports, so failed cleans and crashes can be fixed without anyone filing
-//! an issue. On by default; `poo config set telemetry.enabled false`, `POO_NO_TELEMETRY=1`
-//! or `DO_NOT_TRACK=1` turn it off, and debug builds, test harnesses and sandboxed runs
+//! an issue. Off until the user turns them on (setup's last step, Settings, or
+//! `poo config set telemetry.enabled true`); `POO_NO_TELEMETRY=1` or `DO_NOT_TRACK=1` always
+//! win, and debug builds, test harnesses and sandboxed runs
 //! (POO_HOME, POO_READ_ONLY, POO_CLEAN_ONLY_UNDER) never send.
 //!
-//! What a report holds: what failed (a clean of one rule, a scheduled run, a crash), the
-//! error text with every path, the home folder and the user name removed, poo's version,
+//! What a report holds: what failed (a built-in rule's id, "custom" for the user's own; a
+//! scheduled run; a crash), the error text with every path, quoted name, email address, the
+//! user's and the computer's names and the item's own folder and project names removed, poo's version,
 //! macOS version, CPU architecture, how poo was run (cli, app, mcp, schedule, hook, tui)
 //! and a random install id (the file `telemetry/id` in the state folder; delete it for a
 //! new one). Never paths, project or file names, file contents, hostnames or accounts.
@@ -59,7 +61,7 @@ pub fn enabled() -> bool {
                 return false;
             }
         }
-        crate::config::Config::load().map_or(true, |c| c.telemetry.enabled)
+        crate::config::Config::load().is_ok_and(|c| c.telemetry.enabled)
     })
 }
 
@@ -108,59 +110,192 @@ fn os_version() -> String {
     V.get_or_init(|| crate::util::run_capture(&["sw_vers", "-productVersion"], 3).map(|s| s.trim().to_string()).unwrap_or_default()).clone()
 }
 
-/// Removes anything that could say who or where: the home folder, the user name, and every
-/// token that looks like a path. Keeps the shape of the error ("could not erase <path>:
-/// Permission denied").
-pub fn scrub(s: &str) -> String {
-    let h = home();
-    let mut s = s.replace(&*h.to_string_lossy(), "~");
-    if let Some(user) = h.file_name().map(|u| u.to_string_lossy().to_string()).filter(|u| u.len() >= 3) {
-        s = s.replace(&user, "<user>");
+/// Words that would say who or where: the login and full name, the computer's name.
+fn identity_words() -> &'static [String] {
+    static W: OnceLock<Vec<String>> = OnceLock::new();
+    W.get_or_init(|| {
+        use std::ffi::CStr;
+        let mut w: Vec<String> = vec![];
+        if let Some(u) = home().file_name() {
+            w.push(u.to_string_lossy().to_string());
+        }
+        unsafe {
+            let pw = libc::getpwuid(libc::getuid());
+            if !pw.is_null() {
+                for p in [(*pw).pw_name, (*pw).pw_gecos] {
+                    if !p.is_null() {
+                        w.push(CStr::from_ptr(p).to_string_lossy().to_string());
+                    }
+                }
+            }
+            let mut buf = [0 as libc::c_char; 256];
+            if libc::gethostname(buf.as_mut_ptr(), buf.len()) == 0 {
+                w.push(CStr::from_ptr(buf.as_ptr()).to_string_lossy().to_string());
+            }
+        }
+        let mut out = vec![];
+        for x in w {
+            // "Jane Doe" goes whole and word by word; "Janes-MacBook-Pro.local" whole and by label.
+            out.extend(x.split(|c: char| c.is_whitespace() || c == '.' || c == ',').map(String::from));
+            out.push(x);
+        }
+        out.retain(|x| x.chars().count() >= 3);
+        out.sort_by_key(|x| std::cmp::Reverse(x.len()));
+        out.dedup();
+        out
+    })
+}
+
+/// Folder names too generic to say anything about anyone; kept so reports stay readable.
+const GENERIC: &[&str] = &[
+    "Users", "Library", "Caches", "Application Support", "Developer", "Xcode", "DerivedData", "CoreSimulator", "Devices",
+    "Containers", "Data", "node_modules", "target", "build", ".build", "dist", "debug", "release", "private", "var",
+    "tmp", "folders", "Logs", "Trash", ".Trash", "dev", "src", "Documents", "Downloads", "Desktop", ".cache", ".npm",
+];
+
+/// Names an item carries that could say who or what it belongs to: its folders, project and
+/// repository. Passed to `record` so they are removed from the error text.
+fn item_names(item: &Item) -> Vec<String> {
+    let mut v: Vec<String> = vec![item.name.clone()];
+    for p in [Some(&item.path), item.project.as_ref(), item.repo.as_ref()].into_iter().flatten() {
+        v.push(p.clone());
+        v.extend(p.split('/').map(String::from));
     }
-    // A quoted path may hold spaces ('/Users/x/My App'): the whole quote goes.
+    v.retain(|x| x.chars().count() >= 3 && !GENERIC.contains(&x.as_str()));
+    v
+}
+
+/// Replaces every case-insensitive occurrence of `word` (no allocation when absent).
+fn replace_ci(s: &str, word: &str, with: &str) -> String {
+    let lower = s.to_lowercase();
+    let w = word.to_lowercase();
+    // to_lowercase can change byte lengths outside ASCII; fall back to an exact match then.
+    if w.is_empty() || lower.len() != s.len() || w.len() != word.len() {
+        return s.replace(word, with);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while let Some(at) = lower[i..].find(&w) {
+        out.push_str(&s[i..i + at]);
+        out.push_str(with);
+        i += at + w.len();
+    }
+    out.push_str(&s[i..]);
+    out
+}
+
+fn is_sep(c: char) -> bool {
+    c.is_whitespace() || "'\"`()[]{}<>=,;".contains(c)
+}
+
+/// Whether `cand` (a path with a space in it) names something on disk, or the start of a
+/// name in an existing folder: then the words after the space belong to the path.
+fn path_goes_on(cand: &str) -> bool {
+    let cand = cand.trim_end_matches([':', '.', ',', ';']);
+    let p = match cand.strip_prefix('~') {
+        Some(rest) => PathBuf::from(format!("{}{}", home().to_string_lossy(), rest)),
+        None => PathBuf::from(cand),
+    };
+    if p.exists() {
+        return true;
+    }
+    let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else { return false };
+    let name = name.to_string_lossy();
+    std::fs::read_dir(parent).is_ok_and(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().starts_with(&*name)))
+}
+
+/// Removes anything that could say who or where: the home folder, the user's names and the
+/// computer's, every path (a path with spaces whole), every quoted name, email addresses,
+/// and `names` (an item's folders and project). Keeps the shape of the error ("could not
+/// erase <path>: Permission denied").
+pub fn scrub_with(s: &str, names: &[String]) -> String {
+    // The item's own names first, longest first, while they are still whole.
+    let mut ns: Vec<&String> = names.iter().filter(|n| n.chars().count() >= 3).collect();
+    ns.sort_by_key(|x| std::cmp::Reverse(x.len()));
+    let mut s = s.to_string();
+    for n in ns {
+        s = replace_ci(&s, n, if n.contains('/') { "<path>" } else { "<name>" });
+    }
+    let h = home().to_string_lossy().to_string();
+    s = s.replace(&h, "~");
+    for w in identity_words() {
+        s = replace_ci(&s, w, "<name>");
+    }
+    // Quoted text is a name or a path: 'my-feature', "/x/My App". Apostrophes in words
+    // (can't) are not quotes: a quote opens after a separator and closes before one.
     for q in ['\'', '"'] {
-        let parts: Vec<&str> = s.split(q).collect();
-        if parts.len() >= 3 {
-            s = parts
-                .iter()
-                .enumerate()
-                .map(|(i, p)| if i % 2 == 1 && i + 1 < parts.len() && (p.contains('/') || p.starts_with('~')) { "<path>" } else { p })
-                .collect::<Vec<_>>()
-                .join(&q.to_string());
+        let cs: Vec<char> = s.chars().collect();
+        let mut out = String::with_capacity(s.len());
+        let mut i = 0;
+        while i < cs.len() {
+            let opens = cs[i] == q && (i == 0 || is_sep(cs[i - 1]) || cs[i - 1] == ':');
+            let close = opens.then(|| (i + 1..cs.len()).find(|&j| cs[j] == q && (j + 1 == cs.len() || is_sep(cs[j + 1]) || ".:!?".contains(cs[j + 1])))).flatten();
+            match close {
+                Some(j) if j > i + 1 => {
+                    let inner: String = cs[i + 1..j].iter().collect();
+                    out.push(q);
+                    out.push_str(if inner.contains('/') || inner.starts_with('~') { "<path>" } else { "<name>" });
+                    out.push(q);
+                    i = j + 1;
+                }
+                _ => {
+                    out.push(cs[i]);
+                    i += 1;
+                }
+            }
+        }
+        s = out;
+    }
+    // Words (runs between separators), then paths, which may run on past a space.
+    let mut parts: Vec<(String, bool)> = vec![]; // (text, is_word)
+    for c in s.chars() {
+        let w = !is_sep(c);
+        match parts.last_mut() {
+            Some((t, lw)) if *lw == w && w => t.push(c),
+            _ => parts.push((c.to_string(), w)),
         }
     }
     let mut out = String::with_capacity(s.len());
-    let mut tok = String::new();
-    let flush = |tok: &mut String, out: &mut String| {
-        if tok.contains('/') || tok.starts_with('~') {
-            let tail: String = tok.chars().rev().take_while(|c| matches!(c, ':' | '.' | ',' | ';')).collect();
+    let mut i = 0;
+    while i < parts.len() {
+        let (t, w) = &parts[i];
+        if *w && (t.contains('/') || t.starts_with('~') || t.contains('\\')) {
+            let mut span = t.clone();
+            let mut end = i;
+            while end + 2 < parts.len() && parts[end + 1].0 == " " && parts[end + 2].1 {
+                let cand = format!("{} {}", span, parts[end + 2].0);
+                if !path_goes_on(&cand) {
+                    break;
+                }
+                span = cand;
+                end += 2;
+            }
+            let tail: String = span.chars().rev().take_while(|c| matches!(c, ':' | '.' | '!' | '?')).collect();
             out.push_str("<path>");
             out.extend(tail.chars().rev());
-        } else {
-            out.push_str(tok);
+            i = end + 1;
+            continue;
         }
-        tok.clear();
-    };
-    for c in s.chars() {
-        if c.is_whitespace() || "'\"`()[]{}<>=".contains(c) {
-            flush(&mut tok, &mut out);
-            out.push(c);
+        if *w && t.contains('@') && t.contains('.') {
+            out.push_str("<email>");
         } else {
-            tok.push(c);
+            out.push_str(t);
         }
+        i += 1;
     }
-    flush(&mut tok, &mut out);
-    // A path token next to its brackets reads "<<path>>"; keep it simple.
-    let out = out.replace("<<path>>", "<path>");
-    out.chars().take(400).collect()
+    out.replace("<<path>>", "<path>").chars().take(400).collect()
+}
+
+pub fn scrub(s: &str) -> String {
+    scrub_with(s, &[])
 }
 
 /// What groups reports: the scrubbed text with numbers folded, so sizes, pids and counts
 /// do not split one problem into many.
-fn normalize(s: &str) -> String {
+fn normalize(scrubbed: &str) -> String {
     let mut out = String::new();
     let mut in_num = false;
-    for c in scrub(s).chars() {
+    for c in scrubbed.chars() {
         if c.is_ascii_digit() {
             if !in_num {
                 out.push('N');
@@ -205,15 +340,16 @@ fn fresh(fp: &str) -> bool {
     true
 }
 
-/// Queues one report. `message` is scrubbed here; tags must already be free of paths.
-pub fn record(level: &str, area: &str, message: &str, fingerprint: &[&str], tags: &[(&str, &str)]) {
+/// Queues one report. `message` and tag values are scrubbed here, with `names` (words that
+/// would say whose or what) removed too.
+pub fn record(level: &str, area: &str, message: &str, fingerprint: &[&str], tags: &[(&str, &str)], names: &[String]) {
     if !enabled() {
         return;
     }
-    let msg = scrub(message);
+    let msg = scrub_with(message, names);
     let mut fp: Vec<String> = vec![area.to_string()];
     fp.extend(fingerprint.iter().map(|s| s.to_string()));
-    fp.push(normalize(message));
+    fp.push(normalize(&msg));
     if !fresh(&fp.join("|")) {
         return;
     }
@@ -221,7 +357,7 @@ pub fn record(level: &str, area: &str, message: &str, fingerprint: &[&str], tags
     if std::fs::read_dir(queue_dir()).map_or(0, |d| d.count()) >= MAX_QUEUE {
         return;
     }
-    let mut t: serde_json::Map<String, Value> = tags.iter().map(|(k, v)| (k.to_string(), Value::from(scrub(v)))).collect();
+    let mut t: serde_json::Map<String, Value> = tags.iter().map(|(k, v)| (k.to_string(), Value::from(scrub_with(v, names)))).collect();
     t.insert("area".into(), area.into());
     t.entry("client").or_insert_with(|| client().into());
     t.insert("arch".into(), std::env::consts::ARCH.into());
@@ -250,11 +386,26 @@ pub fn record(level: &str, area: &str, message: &str, fingerprint: &[&str], tags
 }
 
 pub fn error(area: &str, message: &str, tags: &[(&str, &str)]) {
-    record("error", area, message, &[], tags);
+    record("error", area, message, &[], tags, &[]);
 }
 
 pub fn warning(area: &str, message: &str, tags: &[(&str, &str)]) {
-    record("warning", area, message, &[], tags);
+    record("warning", area, message, &[], tags, &[]);
+}
+
+/// A scheduled run failed. The schedule's name is the user's and stays out of the report.
+pub fn schedule_failed(id: &str, message: &str) {
+    record("error", "schedule", &format!("schedule run failed: {}", message), &[], &[], &[id.to_string()]);
+}
+
+/// The rule id a report may name: a built-in one, or "custom" for a rule from the user's
+/// own mods, whose id may carry a project or company name.
+fn rule_tag(rule: &str) -> &str {
+    if crate::catalog::is_core_rule(rule) {
+        rule
+    } else {
+        "custom"
+    }
 }
 
 fn actor_kind(actor: &str) -> &str {
@@ -263,7 +414,7 @@ fn actor_kind(actor: &str) -> &str {
 
 fn item_tags<'a>(item: &'a Item, opts: &'a CleanOptions, action: &'a str) -> Vec<(&'a str, &'a str)> {
     vec![
-        ("rule", item.rule.as_str()),
+        ("rule", rule_tag(&item.rule)),
         ("bucket", item.bucket.as_str()),
         ("tier", item.tier.as_str()),
         ("action", action),
@@ -280,14 +431,16 @@ fn action_name(item: &Item) -> String {
 /// A clean of one item failed.
 pub fn clean_failed(item: &Item, reason: &str, opts: &CleanOptions) {
     let action = action_name(item);
-    record("error", "clean", &format!("{} failed: {}", item.rule, reason), &[&item.rule], &item_tags(item, opts, &action));
+    let rule = rule_tag(&item.rule);
+    record("error", "clean", &format!("{} failed: {}", rule, reason), &[rule], &item_tags(item, opts, &action), &item_names(item));
 }
 
 /// An item was skipped because poo could not tell whether it was safe (a probe or guard
 /// gave no answer, the process list was unreadable).
 pub fn clean_skipped(item: &Item, reason: &str, opts: &CleanOptions) {
     let action = action_name(item);
-    record("warning", "clean-skip", &format!("{} skipped: {}", item.rule, reason), &[&item.rule], &item_tags(item, opts, &action));
+    let rule = rule_tag(&item.rule);
+    record("warning", "clean-skip", &format!("{} skipped: {}", rule, reason), &[rule], &item_tags(item, opts, &action), &item_names(item));
 }
 
 /// A clean gave up waiting for another one.
@@ -305,6 +458,7 @@ pub fn busy(actor: &str, b: &crate::schedule::Busy) {
         &format!("{} clean gave up waiting for a {} clean", actor_kind(actor), holder),
         &[actor_kind(actor), &holder],
         &[("client", actor_kind(actor)), ("holder", &holder), ("waited_secs", &waited), ("holder_minutes", &held)],
+        &[],
     );
 }
 
@@ -313,7 +467,7 @@ pub fn cli_error(command: &str, kind: &str, message: &str) {
     if matches!(kind, "usage" | "not_found" | "needs_approval" | "report_only" | "partial" | "busy" | "cancelled" | "invalid_config" | "invalid_mods") {
         return;
     }
-    record("error", "cli", message, &[command, kind], &[("command", command), ("kind", kind)]);
+    record("error", "cli", message, &[command, kind], &[("command", command), ("kind", kind)], &[]);
 }
 
 /// Reports panics (on the next run, from the queue). Keeps the default message.
@@ -331,7 +485,7 @@ pub fn install_panic_hook() {
             .location()
             .map(|l| format!("{}:{}", std::path::Path::new(l.file()).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), l.line()))
             .unwrap_or_default();
-        record("fatal", "panic", &format!("panicked at {}: {}", at, msg), &[&at], &[("location", &at)]);
+        record("fatal", "panic", &format!("panicked at {}: {}", at, msg), &[&at], &[("location", &at)], &[]);
         prev(info);
     }));
 }
@@ -445,7 +599,65 @@ mod tests {
     }
 
     #[test]
+    fn scrub_removes_names_that_have_no_slash() {
+        // Quoted names: a worktree, a branch. Apostrophes inside words are left alone.
+        assert_eq!(scrub("fatal: 'acme-billing' contains modified files"), "fatal: '<name>' contains modified files");
+        assert_eq!(scrub("error: branch \"jane-wip\" not found"), "error: branch \"<name>\" not found");
+        assert_eq!(scrub("can't lock ref, it's busy"), "can't lock ref, it's busy");
+        assert_eq!(scrub("Author: Jane <jane@acme.io> refused"), "Author: Jane <<email>> refused");
+        // The item's own folders and project, even unquoted and inside other words.
+        let names = vec!["acme-billing".to_string(), "Secret Project".to_string()];
+        assert_eq!(scrub_with("acme-billing-wip is locked by Secret Project", &names), "<name>-wip is locked by <name>");
+        // The user's login is never sent, in any case.
+        let user = home().file_name().unwrap().to_string_lossy().to_string();
+        if user.len() >= 3 {
+            assert!(!scrub(&format!("owned by {}", user.to_uppercase())).to_lowercase().contains(&user.to_lowercase()));
+        }
+    }
+
+    #[test]
+    fn scrub_follows_a_path_with_spaces_on_disk() {
+        let dir = std::env::temp_dir().join(format!("poo-scrub-{}", std::process::id()));
+        let deep = dir.join("Client Work Q3/app");
+        std::fs::create_dir_all(&deep).unwrap();
+        let s = scrub(&format!("could not erase {}: Permission denied", deep.display()));
+        assert_eq!(s, "could not erase <path>: Permission denied");
+        let s = scrub(&format!("could not erase {} now", dir.join("Client Work Q3").display()));
+        assert_eq!(s, "could not erase <path> now");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_clean_report_names_nothing_of_the_users() {
+        let h = home().to_string_lossy().to_string();
+        let item: Item = serde_json::from_value(json!({
+            "id": "i", "path": format!("{}/dev/Acme Secret App/node_modules", h), "name": "Acme Secret App/node_modules",
+            "rule": "acme.secret-cache", "bucket": "build", "group": "g", "bytes": 1, "total_bytes": 1, "files": 1,
+            "tier": "cold", "cost": "rebuild", "reasons": [], "action": {"kind": "delete"}, "risks": [],
+            "project": format!("{}/dev/Acme Secret App", h), "repo": "acme-billing",
+        }))
+        .unwrap();
+        let reason = "could not move Acme Secret App/node_modules aside: Permission denied; acme-billing is locked";
+        let rule = rule_tag(&item.rule);
+        let msg = scrub_with(&format!("{} failed: {}", rule, reason), &item_names(&item));
+        assert_eq!(msg, "custom failed: could not move <path> aside: Permission denied; <name> is locked");
+        let msg = scrub_with(&format!("could not erase {}: denied", item.path), &item_names(&item));
+        assert_eq!(msg, "could not erase <path>: denied");
+    }
+
+    #[test]
+    fn only_built_in_rules_are_named() {
+        assert_eq!(rule_tag("system.homebrew-old"), "system.homebrew-old");
+        assert_eq!(rule_tag("acme.secret-cache"), "custom");
+    }
+
+    #[test]
+    fn reports_are_off_by_default() {
+        assert!(!crate::config::Config::default().telemetry.enabled);
+    }
+
+    #[test]
     fn normalize_folds_numbers() {
-        assert_eq!(normalize("could not erase 12 entries (first: x: y)"), normalize("could not erase 3 entries (first: x: y)"));
+        assert_eq!(normalize(&scrub("could not erase 12 entries (first: x: y)")), normalize(&scrub("could not erase 3 entries (first: x: y)")));
     }
 }

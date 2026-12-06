@@ -607,7 +607,7 @@ pub fn tick() -> Result<Vec<(String, RunRecord)>> {
             }
             Err(e) => {
                 log_line(&format!("{}: failed: {:#}", s.id, e));
-                crate::telemetry::error("schedule", &format!("schedule run failed: {:#}", e), &[("schedule", s.id.as_str())]);
+                crate::telemetry::schedule_failed(&s.id, &format!("{:#}", e));
                 state.last_run.insert(s.id.clone(), RunRecord { at: now(), status: "error".into(), message: format!("{:#}", e), ..Default::default() });
                 state.first_seen.remove(&s.id);
             }

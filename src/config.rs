@@ -394,9 +394,11 @@ pub struct TelemetryConfig {
     pub enabled: bool,
 }
 
+/// Off until the user opts in: error text comes from git and the system, so poo can only
+/// promise it removes names, not that no new message shape ever carries one.
 impl Default for TelemetryConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self { enabled: false }
     }
 }
 
@@ -441,7 +443,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("menubar.notify", "Notify once when free space falls below menubar.warn_below (default off)."),
     ("menubar.sections", "Panel sections in order: health, disk, areas, buckets, freed, schedules (default [areas])."),
     ("menubar.area_order / menubar.max_areas", "Areas in the panel by size | bucket | name, and how many before the rest fold (default size, 6)."),
-    ("telemetry.enabled", "Send anonymous error reports when a clean fails or poo crashes: the rule, the error with every path removed, poo and macOS versions, and a random install id (default on). Off, or POO_NO_TELEMETRY=1 / DO_NOT_TRACK=1, sends nothing."),
+    ("telemetry.enabled", "Send anonymous error reports when a clean fails or poo crashes: the built-in rule, the error with every path and name removed, poo and macOS versions, and a random install id (default off). POO_NO_TELEMETRY=1 / DO_NOT_TRACK=1 always send nothing."),
     ("updates.check", "Check for new versions once a day, in the background, from an interactive terminal (default on). Poo.app follows it for its own automatic update checks."),
     ("updates.auto", "Install new versions in the background when poo was installed by the script (default on). Off: print a one-line hint instead. Poo.app follows it for downloading and installing updates on its own; Homebrew installs update through brew."),
     ("app.open_at_login", "Open Poo.app at login (unset: left as macOS has it)."),

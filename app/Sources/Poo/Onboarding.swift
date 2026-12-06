@@ -452,6 +452,7 @@ struct OnboardingView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title)
                     Text(detail).textStyle(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
             }
@@ -614,10 +615,16 @@ struct OnboardingView: View {
                     .card()
                     .frame(maxWidth: 400)
                 }
-                toggleRow("arrow.down.circle", "Keep Poo up to date (recommended)", "New versions install on their own while you're away. Nothing to click.",
-                          Binding(get: { autoUpdate }, set: { setAutoUpdate($0) }))
-                    .card()
-                    .frame(maxWidth: 400)
+                VStack(spacing: 0) {
+                    toggleRow("arrow.down.circle", "Auto-update (recommended)", "Installs quietly while you're away",
+                              Binding(get: { autoUpdate }, set: { setAutoUpdate($0) }))
+                    Divider().padding(.leading, 44)
+                    toggleRow("ladybug", "Anonymous error reports", "No files, paths or names, ever",
+                              Binding(get: { store.telemetryEnabled ?? false }, set: { on in Task { await store.setTelemetry(on) } }))
+                }
+                .card()
+                .frame(maxWidth: 400)
+                .task { await store.loadTelemetry() }
                 Spacer(minLength: 0)
                 HStack(spacing: 12) {
                     Button("Done") { finish(review: false) }

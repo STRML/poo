@@ -11,6 +11,20 @@ use std::path::{Path, PathBuf};
 
 static CORE: Dir = include_dir!("$CARGO_MANIFEST_DIR/rules/core");
 
+/// Whether `id` is a rule shipped in the built-in mod. Error reports name only these; a
+/// rule from a user's own mod may carry a project or company name.
+pub fn is_core_rule(id: &str) -> bool {
+    static IDS: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    IDS.get_or_init(|| {
+        CORE.files()
+            .filter_map(|f| f.contents_utf8())
+            .flat_map(|t| t.lines())
+            .filter_map(|l| l.trim().strip_prefix("id = \"").and_then(|r| r.split('"').next()).map(String::from))
+            .collect()
+    })
+    .contains(id)
+}
+
 pub const PROVIDERS: &[(&str, &str)] = &[
     ("git-worktrees", "Linked git worktrees of every repo found, with dirty, merged and agent status"),
     ("git-ignored", "Large git-ignored folders no other rule explains"),

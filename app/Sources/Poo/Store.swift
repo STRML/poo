@@ -518,7 +518,7 @@ final class Store {
 
     func loadTelemetry() async {
         struct T: Codable { var enabled: Bool? }
-        telemetryEnabled = (try? await PooCLI.json(T.self, ["config", "get", "telemetry"]))?.enabled ?? true
+        telemetryEnabled = (try? await PooCLI.json(T.self, ["config", "get", "telemetry"]))?.enabled ?? false
     }
 
     func setTelemetry(_ on: Bool) async {

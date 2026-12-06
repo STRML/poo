@@ -111,10 +111,10 @@ struct GeneralSettings: View {
                 login = LoginItem.state
             }
             Section("Privacy") {
-                Toggle(isOn: Binding(get: { store.telemetryEnabled ?? true }, set: { on in Task { await store.setTelemetry(on) } })) {
+                Toggle(isOn: Binding(get: { store.telemetryEnabled ?? false }, set: { on in Task { await store.setTelemetry(on) } })) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Send anonymous error reports")
-                        Text("When a clean fails or Poo crashes: the rule, the error with every path and name removed, and the Poo and macOS versions. Never your files or projects.")
+                        Text("When a clean fails or Poo crashes: what failed, with every path and name removed, and the Poo and macOS versions. Never your files, paths, project names or anything that identifies you. Off unless you turn it on.")
                             .textStyle(.caption).foregroundStyle(.secondary)
                     }
                 }

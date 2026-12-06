@@ -109,12 +109,14 @@ and `poo config set updates.auto false` turns that into a one-line hint.
   saved to a branch. `poo backups` lists and restores them.
 - **Full Disk Access is optional.** It is one switch in System Settings. Without it, poo
   skips the folders macOS guards and says so once, instead of prompting folder by folder.
-- **No account; anonymous error reports you can turn off.** When a clean fails or poo
-  crashes, it sends what failed (the rule and the error with every path, project and user
-  name removed), the poo and macOS versions, and a random install id, so failures nobody
-  reports still get fixed. Never your files, paths or project names. Turn it off with
-  `poo config set telemetry.enabled false`, `POO_NO_TELEMETRY=1` or `DO_NOT_TRACK=1`, or in
-  the app's Settings. The other network calls are update checks to GitHub, and
+- **No account. Error reports only if you turn them on.** Setup's last step asks, off by
+  default. When on and a clean fails or poo crashes, it sends what failed (a built-in rule's
+  id, and the error with every path, quoted name, email address, your user, full and
+  computer names and the item's own folder and project names removed), the poo and macOS
+  versions, and a random install id. Never your files, paths or project names. Turn it on or
+  off in the app's Settings or with `poo config set telemetry.enabled true|false`;
+  `POO_NO_TELEMETRY=1` or `DO_NOT_TRACK=1` always win. The other network calls are update
+  checks to GitHub, and
   [sharing a rule](#share-a-rule) when you ask for it.
 
 Under the hood, poo never deletes outside your home and temp folders (or a rule's
