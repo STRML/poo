@@ -1039,7 +1039,7 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
                 println!("Cancelled.");
                 return Ok(());
             }
-        } else if !confirm(&format!("Clean {}, {}{}?", plural(items.len() as u64, "item"), bytes(total), if risky > 0 { format!(" ({} with warnings)", risky) } else { String::new() })) {
+        } else if !confirm(&clean_question(&items, total, opts.trash, risky)) {
             println!("Cancelled.");
             return Ok(());
         }
@@ -1124,6 +1124,39 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
         return Err(CliError::new("partial", 6, format!("{} failed", plural(res.failed as u64, "item"))));
     }
     Ok(())
+}
+
+/// The question before a clean: permanent or the Trash, and how things come back.
+/// "Delete 2 items permanently, 68.2 MB? They come back with cargo build / npm install."
+fn clean_question(items: &[poo::model::Item], total: u64, trash: bool, risky: usize) -> String {
+    use poo::model::{ActionKind, Cost};
+    let n = plural(items.len() as u64, "item");
+    let deletes = items.iter().any(|i| matches!(i.action.kind, ActionKind::Delete | ActionKind::Trash));
+    let mut q = if trash && deletes {
+        format!("Move {}, {}, to the Trash?", n, bytes(total))
+    } else if deletes {
+        format!("Delete {} permanently, {}?", n, bytes(total))
+    } else {
+        format!("Clean {}, {}?", n, bytes(total))
+    };
+    let mut ways: Vec<&str> = vec![];
+    for i in items {
+        if let Some(r) = i.rebuild.as_deref().filter(|r| !ways.contains(r)) {
+            ways.push(r);
+        }
+    }
+    if !ways.is_empty() {
+        let more = if ways.len() > 3 { " and others" } else { "" };
+        q.push_str(&format!(" {} back with {}{}.", if items.len() == 1 { "It comes" } else { "They come" }, ways[..ways.len().min(3)].join(" / "), more));
+    }
+    let data = items.iter().filter(|i| i.cost == Cost::Data).count();
+    if data > 0 {
+        q.push_str(&format!(" {} your data: poo cannot bring {} back.", if data == 1 { "1 is".to_string() } else { format!("{} are", data) }, if data == 1 { "it" } else { "them" }));
+    }
+    if risky > 0 {
+        q.push_str(&format!(" {} with warnings above.", risky));
+    }
+    q
 }
 
 /// How long a clean waits for another one to finish (POO_LOCK_WAIT_SECS overrides).
@@ -2506,6 +2539,24 @@ mod tests {
         for sc in cmd.get_subcommands().filter(|c| !c.is_hide_set()) {
             assert!(seen.contains(sc.get_name()), "`poo {}` is missing from the grouped --help", sc.get_name());
         }
+    }
+
+    fn item(name: &str, cost: &str, rebuild: Option<&str>) -> poo::model::Item {
+        serde_json::from_value(json!({
+            "id": name, "path": format!("/x/{}", name), "name": name, "rule": "r", "bucket": "build", "group": "g",
+            "bytes": 1_000_000, "total_bytes": 1_000_000, "files": 1, "tier": "cold", "cost": cost, "reasons": [],
+            "rebuild": rebuild, "action": {"kind": "delete"},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn clean_question_says_permanent_and_how_it_comes_back() {
+        let items = vec![item("a", "rebuild", Some("cargo build")), item("b", "redownload", Some("npm install")), item("c", "rebuild", Some("cargo build"))];
+        assert_eq!(clean_question(&items, 68_200_000, false, 0), "Delete 3 items permanently, 68.2 MB? They come back with cargo build / npm install.");
+        assert_eq!(clean_question(&items[..1], 1_000_000, true, 0), "Move 1 item, 1.00 MB, to the Trash? It comes back with cargo build.");
+        let data = vec![item("backup", "data", None)];
+        assert_eq!(clean_question(&data, 1_000_000, false, 1), "Delete 1 item permanently, 1.00 MB? 1 is your data: poo cannot bring it back. 1 with warnings above.");
     }
 
     #[test]

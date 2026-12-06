@@ -239,7 +239,43 @@ pub fn overview(r: &Report) {
     }
 }
 
-/// Item table: size, bar, status, last used, name, group.
+/// Why an item is in use, checked first or kept, in a few words, when that is not its age
+/// ("used 2mo ago" next to "in use" needs the reason: a checkout is open, a build runs).
+pub fn short_reason(i: &Item) -> Option<String> {
+    if !matches!(i.tier, Tier::Warm | Tier::Hot | Tier::Review | Tier::Protected) || i.report_only {
+        return None;
+    }
+    let by_age = |r: &str| r.contains("used") || r.contains("touched") || r.contains("superseded");
+    let has = |t: &str| i.risks.iter().any(|r| r.tag == t);
+    // Most telling first.
+    let fixed = if has("build-running") {
+        Some("building now")
+    } else if has("agent-active") {
+        Some("checkout open")
+    } else if has("dirty") {
+        Some("uncommitted work")
+    } else if has("unreachable-commits") {
+        Some("detached commits")
+    } else if has("data") || i.cost == Cost::Data {
+        Some("your data")
+    } else if has("system-path") {
+        Some("system folder")
+    } else {
+        None
+    };
+    if let Some(f) = fixed {
+        return Some(f.to_string());
+    }
+    // "Google Chrome is running", "no simulator uses this runtime": short enough as they are.
+    i.reasons
+        .iter()
+        .find(|r| !by_age(r) && !r.starts_with("its "))
+        .map(|r| r.split([';', ',']).next().unwrap_or(r).trim().to_string())
+        .filter(|r| !r.is_empty())
+}
+
+/// Item table: size, bar, status, last used, name, group. Narrow terminals drop the bar,
+/// then the group, then the used column; names lose their middle, not their end.
 pub fn items(list: &[&Item], show_bucket: bool) {
     let st = Style::new();
     let w = width();
@@ -251,10 +287,12 @@ pub fn items(list: &[&Item], show_bucket: bool) {
     let fixed = id_w + 2 + 9 + 2 + if bar_w > 0 { bar_w + 2 } else { 0 } + 11 + 2 + if show_used { 9 + 2 } else { 0 };
     let rest = w.saturating_sub(fixed);
     let longest_grp = list.iter().map(|i| if show_bucket { cells(&i.bucket) + 3 + cells(&i.group) } else { cells(&i.group) }).max().unwrap_or(0);
-    // The group gets what the longest name leaves over (never less than a third).
-    let longest_name = list.iter().map(|i| cells(&i.name)).max().unwrap_or(0);
-    let grp_w = longest_grp.min(28).min((rest / 3).max(rest.saturating_sub(longest_name + 2)));
-    let name_w = rest.saturating_sub(grp_w + 2).max(10);
+    let reasons: Vec<Option<String>> = list.iter().map(|i| short_reason(i)).collect();
+    // The group gets what the longest name leaves over (never less than a third), and
+    // nothing below 80 columns: the name matters more.
+    let longest_name = list.iter().zip(&reasons).map(|(i, r)| cells(&i.name) + r.as_ref().map_or(0, |r| 3 + cells(r))).max().unwrap_or(0);
+    let grp_w = if w < 80 { 0 } else { longest_grp.min(28).min((rest / 3).max(rest.saturating_sub(longest_name + 2))) };
+    let name_w = rest.saturating_sub(if grp_w > 0 { grp_w + 2 } else { 0 }).max(10);
     println!(
         "{}",
         st.dim(&format!(
@@ -266,10 +304,19 @@ pub fn items(list: &[&Item], show_bucket: bool) {
             if show_used { format!("{:>9}  ", "used") } else { String::new() },
             pad("name", name_w),
             if grp_w > 4 { format!("  {}", fit(if show_bucket { "area / group" } else { "group" }, grp_w)) } else { String::new() }
-        ))
+        ).trim_end())
     );
-    for i in list {
+    for (i, reason) in list.iter().zip(&reasons) {
         let used = i.last_used.map(age).unwrap_or_else(|| "–".into());
+        // "poo/target · building now": the reason goes when there is no room for both.
+        let tail = reason.as_ref().map(|r| format!(" · {}", r)).filter(|t| cells(&i.name).min(16) + cells(t) <= name_w);
+        let name = match &tail {
+            Some(t) => {
+                let n = fit_mid(&i.name, name_w - cells(t));
+                format!("{}{}{}", n, st.dim(t), " ".repeat(name_w.saturating_sub(cells(&n) + cells(t))))
+            }
+            None => pad(&fit_mid(&i.name, name_w), name_w),
+        };
         let grp = if show_bucket { format!("{} / {}", i.bucket, i.group) } else { i.group.clone() };
         let size = if i.total_bytes > i.bytes { format!("{}+", bytes(i.total_bytes)) } else { bytes(i.bytes) };
         let bar = if bar_w > 0 { format!("{}  ", st.bar(i.total_bytes as f64 / max as f64, bar_w, None)) } else { String::new() };
@@ -280,7 +327,7 @@ pub fn items(list: &[&Item], show_bucket: bool) {
             bar,
             if i.report_only { st.dim(&pad("in its app", 11)) } else { st.tier(i.tier) },
             if show_used { format!("{}  ", st.dim(&rpad(&used, 9))) } else { String::new() },
-            pad(&i.name, name_w),
+            name,
             if grp_w > 4 { format!("  {}", st.dim(&fit(&grp, grp_w))) } else { String::new() }
         );
         println!("{}", line.trim_end());
@@ -756,6 +803,23 @@ mod tests {
         let b = st.bar(0.5, 10, Some("#ff0000"));
         assert_eq!(cells(&b), 10);
         assert!(!b.contains('\x1b'));
+    }
+
+    #[test]
+    fn in_use_items_say_why_unless_it_is_age() {
+        let item = |tier: &str, reasons: &[&str], risks: serde_json::Value| -> Item {
+            serde_json::from_value(serde_json::json!({
+                "id": "i", "path": "/x/target", "name": "x/target", "rule": "r", "bucket": "build", "group": "g",
+                "bytes": 1, "total_bytes": 1, "files": 1, "tier": tier, "cost": "rebuild", "reasons": reasons,
+                "action": {"kind": "delete"}, "risks": risks,
+            }))
+            .unwrap()
+        };
+        let open = serde_json::json!([{"tag": "agent-active", "level": "in-use", "message": "claude is open here"}]);
+        assert_eq!(short_reason(&item("warm", &["zsh, claude working in this checkout"], open)).as_deref(), Some("checkout open"));
+        assert_eq!(short_reason(&item("warm", &["last used 3h ago"], serde_json::json!([]))), None);
+        assert_eq!(short_reason(&item("hot", &["Google Chrome is running"], serde_json::json!([]))).as_deref(), Some("Google Chrome is running"));
+        assert_eq!(short_reason(&item("cold", &["orphaned"], serde_json::json!([]))), None);
     }
 
     #[test]
