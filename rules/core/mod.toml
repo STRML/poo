@@ -146,6 +146,15 @@ agent = "codex"
 path = "~/.claude/worktrees"
 agent = "claude"
 
+# Antigravity keeps subagent worktrees in its app data folder (CLI and App).
+[[worktree_home]]
+path = "~/.gemini/antigravity-cli/worktrees"
+agent = "antigravity"
+
+[[worktree_home]]
+path = "~/.gemini/antigravity/worktrees"
+agent = "antigravity"
+
 [[worktree_home]]
 path = "~/conductor/workspaces"
 agent = "conductor"
@@ -413,6 +422,14 @@ kind = "url"
 url = "cursor://anysphere.cursor-deeplink/prompt?text={prompt}"
 detect_app = ["Cursor.app"]
 order = 30
+
+[[launcher]]
+id = "agy"
+name = "Antigravity CLI"
+kind = "terminal"
+command = ["agy", "-i", "{prompt}"]
+detect = ["agy"]
+order = 35
 
 [[launcher]]
 id = "gemini"

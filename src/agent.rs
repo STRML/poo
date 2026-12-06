@@ -22,6 +22,9 @@ pub fn agent_context() -> Option<String> {
         Some("claude".into())
     } else if set("CODEX_THREAD_ID") || set("CODEX_SANDBOX") {
         Some("codex".into())
+    } else if set("ANTIGRAVITY_CONVERSATION_ID") {
+        // Set by the Antigravity CLI and App for the commands their agent runs.
+        Some("antigravity".into())
     } else if let Ok(v) = std::env::var("AI_AGENT") {
         (!v.is_empty()).then_some(v)
     } else {
@@ -68,6 +71,8 @@ struct Spec {
     name: &'static str,
     bin: &'static str,
     dir: PathBuf,
+    /// Other folders whose presence means the agent is installed.
+    also: Vec<PathBuf>,
     skill_dir: Option<PathBuf>,
     mcp: McpKind,
 }
@@ -80,19 +85,37 @@ enum McpKind {
     None,
 }
 
+/// Other names people use for an agent: `agy` is the Antigravity CLI.
+pub fn canonical_id(id: &str) -> &str {
+    match id {
+        "agy" => "antigravity",
+        other => other,
+    }
+}
+
 fn specs() -> Vec<Spec> {
     let claude = env_dir("CLAUDE_CONFIG_DIR", ".claude");
     let codex = env_dir("CODEX_HOME", ".codex");
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config"));
     vec![
-        Spec { id: "claude", name: "Claude Code", bin: "claude", dir: claude.clone(), skill_dir: Some(claude.join("skills/poo")), mcp: McpKind::ClaudeCli },
-        Spec { id: "codex", name: "Codex", bin: "codex", dir: codex.clone(), skill_dir: Some(codex.join("skills/poo")), mcp: McpKind::CodexToml(codex.join("config.toml")) },
-        Spec { id: "cursor", name: "Cursor", bin: "cursor-agent", dir: home().join(".cursor"), skill_dir: Some(home().join(".cursor/skills/poo")), mcp: McpKind::JsonServers(home().join(".cursor/mcp.json")) },
-        Spec { id: "opencode", name: "OpenCode", bin: "opencode", dir: xdg.join("opencode"), skill_dir: Some(xdg.join("opencode/skills/poo")), mcp: McpKind::OpenCode(xdg.join("opencode/opencode.json")) },
-        Spec { id: "gemini", name: "Gemini CLI", bin: "gemini", dir: home().join(".gemini"), skill_dir: None, mcp: McpKind::JsonServers(home().join(".gemini/settings.json")) },
-        Spec { id: "windsurf", name: "Windsurf", bin: "windsurf", dir: home().join(".codeium/windsurf"), skill_dir: None, mcp: McpKind::JsonServers(home().join(".codeium/windsurf/mcp_config.json")) },
-        Spec { id: "claude-desktop", name: "Claude desktop app", bin: "", dir: home().join("Library/Application Support/Claude"), skill_dir: None, mcp: McpKind::JsonServers(home().join("Library/Application Support/Claude/claude_desktop_config.json")) },
-        Spec { id: "agents", name: "Shared skills folder (~/.agents)", bin: "", dir: home().join(".agents"), skill_dir: Some(home().join(".agents/skills/poo")), mcp: McpKind::None },
+        Spec { id: "claude", name: "Claude Code", bin: "claude", dir: claude.clone(), also: vec![], skill_dir: Some(claude.join("skills/poo")), mcp: McpKind::ClaudeCli },
+        Spec { id: "codex", name: "Codex", bin: "codex", dir: codex.clone(), also: vec![], skill_dir: Some(codex.join("skills/poo")), mcp: McpKind::CodexToml(codex.join("config.toml")) },
+        // The Antigravity App and its CLI (agy) read the same ~/.gemini/config folder.
+        Spec {
+            id: "antigravity",
+            name: "Antigravity",
+            bin: "agy",
+            dir: home().join(".gemini/config"),
+            also: vec![home().join(".gemini/antigravity"), home().join(".gemini/antigravity-cli"), PathBuf::from("/Applications/Antigravity.app")],
+            skill_dir: Some(home().join(".gemini/config/skills/poo")),
+            mcp: McpKind::JsonServers(home().join(".gemini/config/mcp_config.json")),
+        },
+        Spec { id: "cursor", name: "Cursor", bin: "cursor-agent", dir: home().join(".cursor"), also: vec![], skill_dir: Some(home().join(".cursor/skills/poo")), mcp: McpKind::JsonServers(home().join(".cursor/mcp.json")) },
+        Spec { id: "opencode", name: "OpenCode", bin: "opencode", dir: xdg.join("opencode"), also: vec![], skill_dir: Some(xdg.join("opencode/skills/poo")), mcp: McpKind::OpenCode(xdg.join("opencode/opencode.json")) },
+        Spec { id: "gemini", name: "Gemini CLI", bin: "gemini", dir: home().join(".gemini"), also: vec![], skill_dir: None, mcp: McpKind::JsonServers(home().join(".gemini/settings.json")) },
+        Spec { id: "windsurf", name: "Windsurf", bin: "windsurf", dir: home().join(".codeium/windsurf"), also: vec![], skill_dir: None, mcp: McpKind::JsonServers(home().join(".codeium/windsurf/mcp_config.json")) },
+        Spec { id: "claude-desktop", name: "Claude desktop app", bin: "", dir: home().join("Library/Application Support/Claude"), also: vec![], skill_dir: None, mcp: McpKind::JsonServers(home().join("Library/Application Support/Claude/claude_desktop_config.json")) },
+        Spec { id: "agents", name: "Shared skills folder (~/.agents)", bin: "", dir: home().join(".agents"), also: vec![], skill_dir: Some(home().join(".agents/skills/poo")), mcp: McpKind::None },
     ]
 }
 
@@ -125,7 +148,7 @@ pub fn status() -> Vec<Target> {
             Target {
                 id: s.id,
                 name: s.name,
-                detected: s.dir.is_dir() || (!s.bin.is_empty() && which(s.bin).is_some()),
+                detected: s.dir.is_dir() || s.also.iter().any(|d| d.exists()) || (!s.bin.is_empty() && which(s.bin).is_some()),
                 skill_path: skill_file.as_ref().map(|f| tilde(f)),
                 skill_installed: text.is_some(),
                 skill_current: text
@@ -173,6 +196,7 @@ pub fn install(id: &str, skill: bool, mcp: bool) -> Result<Vec<String>> {
     if crate::clean::read_only() {
         return Ok(vec![format!("POO_READ_ONLY set: would install the {} integration; nothing was written", id)]);
     }
+    let id = canonical_id(id);
     let spec = specs().into_iter().find(|s| s.id == id).with_context(|| format!("unknown agent `{}`", id))?;
     let mut done = vec![];
     let bin = poo_bin();
@@ -235,6 +259,7 @@ pub fn uninstall(id: &str) -> Result<Vec<String>> {
     if crate::clean::read_only() {
         return Ok(vec![format!("POO_READ_ONLY set: would remove the {} integration; nothing was written", id)]);
     }
+    let id = canonical_id(id);
     let spec = specs().into_iter().find(|s| s.id == id).with_context(|| format!("unknown agent `{}`", id))?;
     let mut done = vec![];
     if let Some(dir) = &spec.skill_dir {
@@ -444,7 +469,7 @@ pub fn setup_brief(cfg: &Config, cat: &Catalog, r: &Report) -> String {
         "Autonomy: may you clean junk and cold items without asking each time (`agents.auto_clean_max_tier = cold`), also idle, only junk, or nothing?",
         "Concurrency: how many checkouts of the same repo do they actively build at once? Set `scan.keep_recent_checkouts` (default 2) and `scan.idle_hours` (default 6).",
         "Routine cleanups: offer `poo schedule add nightly` (clean what nothing uses at 03:30) and `poo schedule add guard` (free space automatically when below 10%). Only add one after the user says yes to that schedule.",
-        "Agent hooks: offer `poo hooks install claude|codex` (clean a worktree's build output when an agent finishes there). They edit the agent's own settings, so install only after the user says yes.",
+        "Agent hooks: offer `poo hooks install claude|codex|antigravity` (clean a worktree's build output when an agent finishes there). They edit the agent's own settings, so install only after the user says yes.",
         "Packs: are there stacks or apps they never want touched, or extra ones to turn on? `poo rules ls --hits` shows what matched; `poo rules disable --tag <t>` turns a pack off.",
         "Buckets: does the default grouping match how they think? Rename, merge, reorder or hide buckets.",
         "Unexplained and unmatched space: the folders above, `poo ls other` and `poo suggest` are space poo cannot act on yet. Also look at their own setup for what no rule names: custom build folders from their build scripts (Makefile, package.json scripts, CI config, .gitignore entries), per-project caches, tool homes in ~/, in-repo datasets and generated code. Write a mod for these in ~/.config/poo/mods/<user>/ so poo matches them, with the right cost, stacks and `running_apps`; with their OK, share the generic ones with `poo mods submit`.",

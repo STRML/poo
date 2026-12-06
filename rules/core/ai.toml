@@ -538,11 +538,40 @@ group = "Agent history"
 kind = "path"
 paths = ["~/.gemini/antigravity"]
 each = true
+# Worktrees are listed by the worktree provider, with its checks for unsaved work.
+exclude = ["worktrees"]
 cost = "data"
 tier = "review"
 tags = ["ai", "agent", "antigravity", "gemini", "history"]
 stacks = ["ai", "gemini"]
 description = "Antigravity conversations, agent artifacts, browser recordings and code tracking, one item per folder."
+
+[[rule]]
+id = "antigravity.cli-history"
+name = "Antigravity CLI history"
+bucket = "ai"
+group = "Agent history"
+kind = "path"
+paths = ["~/.gemini/antigravity-cli/brain", "~/.gemini/antigravity-cli/conversations"]
+each = true
+cost = "data"
+tier = "review"
+tags = ["ai", "agent", "antigravity", "agy", "history"]
+stacks = ["ai", "antigravity"]
+description = "Antigravity CLI (agy) conversations and their artifacts, one item per conversation. `agy conversations clean` removes them from inside agy."
+
+[[rule]]
+id = "antigravity.cli-summaries"
+name = "Antigravity CLI conversation index"
+bucket = "ai"
+group = "Agent history"
+kind = "path"
+paths = ["~/.gemini/antigravity-cli/conversation_summaries.db"]
+cost = "data"
+action = "none"
+tags = ["ai", "agent", "antigravity", "agy", "history"]
+stacks = ["ai", "antigravity"]
+description = "The database agy keeps of past conversations. Shown for its size; poo never deletes it."
 
 [[rule]]
 id = "qwen.tmp"

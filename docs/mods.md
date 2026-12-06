@@ -185,7 +185,7 @@ and branches stay until you prune them unless `backup.auto_prune_git = true`.
 
 ## Agent hooks (opt-in)
 
-`poo hooks install claude|codex|all` adds a hook (Claude Code `SessionEnd`, Codex `Stop`)
+`poo hooks install claude|codex|antigravity|all` adds a hook (Claude Code `SessionEnd`, Codex and Antigravity `Stop`)
 that runs `poo hook agent-done` in the background when an agent finishes in a linked
 worktree. With `hooks.on_agent_done = "landed"` (default) poo cleans that worktree's build
 output once its commits are in the main branch; `"always"` cleans after every Claude Code

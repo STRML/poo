@@ -484,6 +484,9 @@ pub fn agent_for_path(path: &Path, homes: &[(PathBuf, String)]) -> Option<String
     let guesses = [
         ("/.claude/worktrees/", "claude"),
         ("/.codex/worktrees/", "codex"),
+        ("/.gemini/antigravity-cli/worktrees/", "antigravity"),
+        ("/.gemini/antigravity/worktrees/", "antigravity"),
+        ("/.system_generated/worktrees/", "antigravity"),
         ("/conductor/", "conductor"),
         ("/.cursor/worktrees/", "cursor"),
         ("/.opencode/", "opencode"),
