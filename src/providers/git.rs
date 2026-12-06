@@ -170,6 +170,110 @@ pub fn is_dirty(checkout: &Path) -> Option<bool> {
     dirty_state(checkout, &[]).map(|d| d.is_dirty())
 }
 
+/// A checkout inside another one: a clone in vendor/, an agent's worktree under an ignored
+/// .claude/worktrees/, a submodule. Removing the outer checkout removes it too.
+#[derive(Debug, Clone)]
+pub struct Nested {
+    pub path: PathBuf,
+    /// checkout, git worktree or submodule.
+    pub kind: &'static str,
+    /// What removing it loses; None when everything in it is also somewhere else.
+    pub loses: Option<String>,
+}
+
+impl Nested {
+    /// What the user reads: "another checkout at ~/x/vendor/lib: 1 commit on no remote".
+    pub fn describe(&self) -> String {
+        format!("another {} at {}: {}", self.kind, crate::util::tilde(&self.path), self.loses.as_deref().unwrap_or("nothing that is not elsewhere"))
+    }
+}
+
+/// How many folders `nested_checkouts` looks through before it gives up.
+const NESTED_WALK_LIMIT: usize = 100_000;
+
+/// Checkouts below `checkout` (not itself), skipping the folders in `skip` (build output poo
+/// knows) and never following symlinks. A checkout that holds work is not looked inside; one
+/// that does not is, since what is inside it goes too. Err when there is too much to look at.
+pub fn nested_checkouts(checkout: &Path, skip: &[PathBuf]) -> Result<Vec<Nested>, String> {
+    let mut found = vec![];
+    let mut stack = vec![checkout.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        seen += 1;
+        if seen > NESTED_WALK_LIMIT {
+            return Err(format!("more than {} folders to look through for checkouts inside it", NESTED_WALK_LIMIT));
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let mut subdirs = vec![];
+        let mut has_git = false;
+        for e in rd.flatten() {
+            if e.file_name() == ".git" {
+                has_git = true;
+                continue;
+            }
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                subdirs.push(e.path());
+            }
+        }
+        if has_git && dir != checkout {
+            let n = inspect_nested(&dir);
+            let holds_work = n.loses.is_some();
+            found.push(n);
+            if holds_work {
+                continue;
+            }
+        }
+        stack.extend(subdirs.into_iter().filter(|d| !skip.contains(d)));
+    }
+    Ok(found)
+}
+
+/// What removing the checkout at `dir` would lose: uncommitted work, commits no remote has,
+/// a stash. A linked worktree always counts: removing it behind git's back leaves git's
+/// records of it pointing at nothing.
+fn inspect_nested(dir: &Path) -> Nested {
+    let gd = git_dir(dir);
+    let linked = gd.as_ref().is_some_and(|g| g.join("commondir").is_file());
+    let submodule = !linked && dir.join(".git").is_file() && gd.as_ref().is_some_and(|g| g.components().any(|c| c.as_os_str() == "modules"));
+    let mut loses: Vec<String> = vec![];
+    if linked {
+        loses.push("a linked git worktree; removing it from inside another leaves git's records of it behind".into());
+    }
+    match dirty_state(dir, &[]) {
+        None => loses.push("git status failed there".into()),
+        Some(d) if d.is_dirty() => loses.push(format!("uncommitted work ({})", d.summary())),
+        _ => {}
+    }
+    // A linked worktree's branches and stash live in its main repository; a clone's and a
+    // submodule's live in the folder being removed.
+    if !linked {
+        match local_only_commits(dir) {
+            Some(0) => {}
+            Some(n) => loses.push(format!("{} commit{} on no remote", n, if n == 1 { "" } else { "s" })),
+            None => loses.push("could not read its commits".into()),
+        }
+        if git(dir, &["rev-parse", "--verify", "--quiet", "refs/stash"], 5).is_some() {
+            loses.push("stashed changes".into());
+        }
+    }
+    Nested {
+        path: dir.to_path_buf(),
+        kind: if linked { "git worktree" } else if submodule { "submodule" } else { "checkout" },
+        loses: (!loses.is_empty()).then(|| loses.join("; ")),
+    }
+}
+
+/// Commits reachable from HEAD or any local branch that no remote-tracking branch has.
+fn local_only_commits(dir: &Path) -> Option<u64> {
+    let has_head = git(dir, &["rev-parse", "--verify", "--quiet", "HEAD"], 5).is_some();
+    let mut args = vec!["rev-list", "--count"];
+    if has_head {
+        args.push("HEAD");
+    }
+    args.extend(["--branches", "--not", "--remotes"]);
+    git(dir, &args, 20)?.trim().parse().ok()
+}
+
 pub fn default_branch(repo: &Path) -> Option<String> {
     if let Some(out) = git(repo, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], 5) {
         let b = out.trim().to_string();

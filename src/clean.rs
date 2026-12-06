@@ -643,6 +643,37 @@ fn ignored_file_backup_reports_copy_and_size_errors() {
     assert_eq!(contents, b"test");
 }
 
+/// Build output poo found inside a worktree: not work, and not worth looking through.
+fn worktree_artifacts(item: &Item) -> Vec<PathBuf> {
+    item.meta
+        .get("artifacts")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(PathBuf::from)).collect())
+        .unwrap_or_default()
+}
+
+/// What a worktree holds now that removing it would lose for good, whatever the report said:
+/// checkouts inside it (a clone in vendor/, an agent's worktree, a submodule) go with it, and
+/// poo cannot stash or rescue their work. Refused below danger mode; warnings in it.
+fn worktree_admit(item: &Item, mode: RiskLevel) -> Result<Vec<String>, String> {
+    let mut warnings = vec![];
+    match git::nested_checkouts(Path::new(&item.path), &worktree_artifacts(item)) {
+        Ok(nested) => {
+            for n in nested.iter().filter(|n| n.loses.is_some()) {
+                if mode < RiskLevel::Danger {
+                    return Err(format!("contains {} (needs --dangerously-include-protected, which erases it)", n.describe()));
+                }
+                warnings.push(format!("nested-checkout: erases {}", n.describe()));
+            }
+        }
+        Err(e) if mode < RiskLevel::Danger => {
+            return Err(format!("could not check for checkouts inside it ({}) (needs --dangerously-include-protected)", e));
+        }
+        Err(e) => warnings.push(format!("nested-checkout: could not check for checkouts inside it ({})", e)),
+    }
+    Ok(warnings)
+}
+
 /// Removes a linked worktree while keeping everything recoverable. Returns whether part of it
 /// is still being erased in the background.
 fn remove_worktree(item: &Item, opts: &CleanOptions, notes: &mut Vec<String>) -> Result<bool, String> {
@@ -687,12 +718,7 @@ fn remove_worktree(item: &Item, opts: &CleanOptions, notes: &mut Vec<String>) ->
     }
     let has = |tag: &str| item.risks.iter().any(|r| r.tag == tag);
     // 2. Re-check uncommitted work now. Build output poo knows about does not count.
-    let artifacts: Vec<PathBuf> = item
-        .meta
-        .get("artifacts")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(PathBuf::from)).collect())
-        .unwrap_or_default();
+    let artifacts = worktree_artifacts(item);
     let dirty = git::dirty_state(wt, &artifacts).ok_or("could not read git status")?;
     if dirty.is_dirty() {
         if mode < RiskLevel::Force {
@@ -1007,6 +1033,9 @@ pub fn admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &[Proc
             return Err(format!("{} (needs --dangerously-include-protected)", e));
         }
         warnings.push(e);
+    }
+    if item.action.kind == ActionKind::WorktreeRemove {
+        warnings.extend(worktree_admit(item, opts.mode)?);
     }
     Ok(warnings)
 }
