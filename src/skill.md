@@ -98,11 +98,11 @@ windows, protecting a project) never needs it.
 
 ```
 poo                         overview: free space, buckets, plan sizes
-poo scan                    update now: the first full scan takes 10-60s; later scans are
-                            incremental (file-change journal), about a second
-poo scan --full             walk everything again (10-60s)
+poo scan                    update now: the first full scan takes a minute or two on a busy disk;
+                            later scans are incremental (file-change journal), about a second
+poo scan --full             walk everything again (a minute or two on a busy disk)
 poo watch                   keep the report current as files change (JSON lines when piped)
-poo ls [bucket] [--tier cold] [--project PATH] [--min 1G] [--query text]
+poo ls [bucket] [--tier unused] [--project PATH] [--min 1G] [--query text]
 poo show <id|path>          reasons, rebuild cost, what is inside
 poo plan quick|stale|deep|emergency [--free 30G] [--include-in-use]
 poo clean <id>... | --plan stale [--dry-run] [--yes] [--max-tier auto]

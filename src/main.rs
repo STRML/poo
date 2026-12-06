@@ -5,7 +5,7 @@ use poo::ops::{self, BucketEdit, Ctx};
 use poo::plan::{Admission, Filter};
 use poo::render;
 use poo::scan::{Progress, ScanOptions};
-use poo::util::{bytes, is_tty, parse_bytes, plural, tilde};
+use poo::util::{bytes, is_tty, plural, tilde};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::process::ExitCode;
@@ -31,6 +31,21 @@ struct Cli {
     cmd: Option<Cmd>,
 }
 
+/// Status words as `poo ls` prints them; the tier ids (cold, warm, ...) and the words with
+/// a space ("in use") are accepted too.
+fn tier_values() -> clap::builder::PossibleValuesParser {
+    use clap::builder::PossibleValue as V;
+    clap::builder::PossibleValuesParser::new([
+        V::new("junk"),
+        V::new("unused").alias("cold"),
+        V::new("idle"),
+        V::new("in-use").aliases(["in use", "warm"]),
+        V::new("active-now").aliases(["active now", "hot"]),
+        V::new("check-first").aliases(["check first", "review"]),
+        V::new("kept").alias("protected"),
+    ])
+}
+
 #[derive(Args, Clone, Default)]
 struct FilterArgs {
     /// Bucket id: build, xcode, android, worktrees, deps, caches, ai, containers, system, junk,
@@ -39,8 +54,8 @@ struct FilterArgs {
     /// Group within a bucket, as shown in `poo ls`, e.g. Rust or DerivedData.
     #[arg(long)]
     group: Option<String>,
-    /// Only items in this tier.
-    #[arg(long, value_parser = ["junk", "cold", "idle", "warm", "hot", "review", "protected"])]
+    /// Only items with this status, as `poo ls` prints it (tier ids like cold or warm work too).
+    #[arg(long, value_parser = tier_values())]
     tier: Option<String>,
     /// Project, repo or path prefix.
     #[arg(long)]
@@ -65,7 +80,8 @@ enum Cmd {
     },
     /// Scan the disk now and cache the report.
     Scan {
-        /// Walk only these roots.
+        /// Walk only these folders: no global caches, no providers. The saved report then
+        /// covers just them until the next full scan.
         #[arg(long)]
         root: Vec<String>,
         /// Skip simulators, Docker, Homebrew and other providers.
@@ -139,9 +155,10 @@ enum Cmd {
         /// commits (saved to a poo/ branch first). Asks you to type "dangerous".
         #[arg(long = "dangerously-include-protected", alias = "danger")]
         danger: bool,
-        /// Highest tier to clean (default warm, which --include-in-use lifts; a lower tier holds
-        /// in every mode). `auto`: the agent autonomy tier (agents.auto_clean_max_tier), which
-        /// holds in every mode; agents cleaning without asking pass it.
+        /// Highest status to clean: junk, unused, idle or in-use (the default, which
+        /// --include-in-use lifts; a lower one holds in every mode). `auto`: the agent autonomy
+        /// tier (agents.auto_clean_max_tier), which holds in every mode; agents cleaning without
+        /// asking pass it.
         #[arg(long)]
         max_tier: Option<String>,
         /// Stream progress as JSON lines on stderr.
@@ -520,7 +537,7 @@ enum ConfigCmd {
         #[arg(long, short = 'y')]
         yes: bool,
     },
-    /// Add entries to a list setting: `poo config add safety.keep ~/dev/app bucket:models`.
+    /// Add entries to a list setting: `poo config add safety.keep ~/dev/app bucket:ai`.
     Add {
         key: String,
         #[arg(required = true)]
@@ -790,13 +807,96 @@ fn emit(out: &Out, v: &Value) {
     }
 }
 
-/// A bucket id that does not exist is a typo, not an empty bucket.
-fn check_bucket(cat: &poo::catalog::Catalog, id: &str) -> R {
-    if cat.bucket(id).is_some() {
+/// Edit distance, for "did you mean".
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur.push((prev[j] + (ca != *cb) as usize).min(prev[j + 1] + 1).min(cur[j] + 1));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// The valid choice closest to a typo, if one is close enough to be what was meant.
+fn closest<'a>(typo: &str, valid: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let limit = (typo.chars().count() / 3).max(1);
+    valid.into_iter().map(|v| (distance(typo, v), v)).filter(|(d, _)| *d <= limit).min_by_key(|(d, _)| *d).map(|(_, v)| v)
+}
+
+/// An id that must be one of `valid`: a usage error naming the closest one and the list.
+fn unknown(what: &str, id: &str, valid: &[&str]) -> CliError {
+    let msg = match closest(id, valid.iter().copied()) {
+        Some(c) => format!("unknown {} `{}`; did you mean `{}`?", what, id, c),
+        None => format!("unknown {} `{}`", what, id),
+    };
+    CliError::new("usage", 2, msg).hint(format!("{}s: {}", what, valid.join(", ")))
+}
+
+fn check_id(what: &str, id: &str, valid: &[&str]) -> R {
+    if valid.contains(&id) {
+        Ok(())
+    } else {
+        Err(unknown(what, id, valid))
+    }
+}
+
+/// Every dotted setting: the leaves of the defaults plus the documented keys.
+fn setting_keys() -> Vec<String> {
+    fn walk(v: &Value, pre: &str, out: &mut Vec<String>) {
+        match v.as_object() {
+            Some(o) if !o.is_empty() => {
+                for (k, x) in o {
+                    walk(x, &if pre.is_empty() { k.clone() } else { format!("{}.{}", pre, k) }, out);
+                }
+            }
+            _ => out.push(pre.to_string()),
+        }
+    }
+    let mut out = vec![];
+    walk(&serde_json::to_value(poo::config::Config::default()).unwrap_or_default(), "", &mut out);
+    for (k, _) in poo::config::KEYS {
+        for part in k.split(" / ").filter(|p| !p.contains('<')) {
+            if !out.iter().any(|o| o == part) {
+                out.push(part.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// A setting name that does not exist is a typo: say which one was meant.
+fn check_setting(key: &str) -> R {
+    let keys = setting_keys();
+    // Maps take any key below them (a project path, a rule id).
+    let open = ["projects.", "rule_overrides.", "bucket_overrides.", "plan_overrides."];
+    if keys.iter().any(|k| k == key || k.starts_with(&format!("{}.", key))) || open.iter().any(|o| key.starts_with(o)) {
         return Ok(());
     }
+    let msg = match closest(key, keys.iter().map(|k| k.as_str())) {
+        Some(c) => format!("unknown setting `{}`; did you mean `{}`?", key, c),
+        None => format!("unknown setting `{}`", key),
+    };
+    Err(CliError::new("usage", 2, msg).hint("see `poo config keys`"))
+}
+
+/// A folder argument that has to exist: a usage error with an example otherwise.
+fn existing_dir(path: &str, example: &str) -> R {
+    let p = poo::util::expand(path);
+    if p.is_dir() {
+        return Ok(());
+    }
+    let what = if p.exists() { "is not a folder" } else { "does not exist" };
+    Err(CliError::new("usage", 2, format!("{} {}", path, what)).hint(format!("pass a folder, e.g. `{}`", example)))
+}
+
+/// A bucket id that does not exist is a typo, not an empty bucket.
+fn check_bucket(cat: &poo::catalog::Catalog, id: &str) -> R {
     let ids: Vec<&str> = cat.buckets.iter().map(|b| b.id.as_str()).collect();
-    Err(CliError::new("usage", 2, format!("unknown bucket `{}`", id)).hint(format!("buckets: {}", ids.join(", "))))
+    check_id("bucket", id, &ids)
 }
 
 fn filter(f: &FilterArgs, cat: &poo::catalog::Catalog) -> Result<Filter, CliError> {
@@ -811,16 +911,53 @@ fn filter(f: &FilterArgs, cat: &poo::catalog::Catalog) -> Result<Filter, CliErro
             std::fs::canonicalize(&e).unwrap_or(e).to_string_lossy().to_string()
         }),
         tier: match &f.tier {
-            Some(t) => Some(Tier::parse(t).ok_or_else(|| CliError::new("usage", 2, format!("unknown tier `{}`", t)))?),
+            Some(t) => Some(Tier::parse_any(t).ok_or_else(|| CliError::new("usage", 2, format!("unknown status `{}`", t)))?),
             None => None,
         },
         min_bytes: match &f.min {
-            Some(m) => parse_bytes(m).ok_or_else(|| CliError::new("usage", 2, format!("bad size `{}`", m)))?,
+            Some(m) => size(m)?,
             None => 0,
         },
         query: f.query.clone(),
         ..Default::default()
     })
+}
+
+/// A size from the command line: `20G`, `500M`. A bare `20` is refused, not read as bytes.
+fn size(s: &str) -> Result<u64, CliError> {
+    poo::util::parse_size(s).map_err(|e| CliError::new("usage", 2, e).hint(poo::util::SIZE_HINT))
+}
+
+/// Who cleaned, in words: `cli` is you, `schedule:nightly` the nightly schedule.
+fn who(actor: &str) -> String {
+    match actor.split_once(':') {
+        _ if actor == "cli" => "you".into(),
+        _ if actor == "app" => "you, in the app".into(),
+        _ if actor == "mcp" => "an agent (MCP)".into(),
+        Some(("schedule", "guard")) => "low-disk guard".into(),
+        Some(("schedule", s)) => format!("schedule {}", s),
+        Some(("hook", a)) => format!("{} hook", a),
+        _ => actor.to_string(),
+    }
+}
+
+/// `poo history` for people: newest first, when, how much, who, where.
+fn print_history(h: &[Value]) {
+    let st = render::Style::new();
+    let w = render::width();
+    let who_w = h.iter().map(|e| who(e["actor"].as_str().unwrap_or("")).chars().count()).max().unwrap_or(3).min(16);
+    for e in h {
+        let when = poo::util::age(e["at"].as_i64().unwrap_or(0));
+        let path = tilde(std::path::Path::new(e["path"].as_str().unwrap_or("")));
+        let (what, tail) = match e["status"].as_str() {
+            Some(s @ ("skipped" | "failed")) => (st.dim(&format!("{:>9}", s)), e["reason"].as_str().map(|r| format!("  {}", r)).unwrap_or_default()),
+            _ => (st.bold(&format!("{:>9}", bytes(e["bytes"].as_u64().unwrap_or(0)))), String::new()),
+        };
+        let room = w.saturating_sub(9 + 2 + 9 + 2 + who_w + 2).max(16);
+        let path = poo::tui::fmt::fit_mid(&path, room);
+        let tail = poo::tui::fmt::fit(&tail, room.saturating_sub(path.chars().count()));
+        println!("{}  {}  {}  {}{}", st.dim(&format!("{:>9}", when)), what, poo::tui::fmt::pad(&who(e["actor"].as_str().unwrap_or("")), who_w), path, st.dim(&tail));
+    }
 }
 
 /// `poo growth` for people: calm, a few lines.
@@ -829,8 +966,9 @@ fn print_growth(g: &Value) {
         let d = v.as_i64()?;
         Some(format!("{}{}", if d < 0 { "-" } else { "+" }, bytes(d.unsigned_abs())))
     };
-    if g["from"].is_null() {
-        println!("Not enough history for that range yet; poo keeps a sample each time it scans.");
+    let no_history = g["from"].is_null();
+    if no_history {
+        println!("Not enough history yet: poo keeps a sample each time it scans and needs a few days to estimate.");
     } else {
         let days = (g["to"].as_i64().unwrap_or(0) - g["from"].as_i64().unwrap_or(0)) as f64 / 86400.0;
         println!("Since {} ({:.0} days ago)", poo::util::iso8601(g["from"].as_i64().unwrap_or(0)).get(..10).unwrap_or(""), days);
@@ -853,7 +991,8 @@ fn print_growth(g: &Value) {
     for a in g["anomalies"].as_array().into_iter().flatten() {
         println!("Note: {}", a["message"].as_str().unwrap_or(""));
     }
-    if let Some(m) = g["forecast"]["message"].as_str() {
+    // Without history the forecast only repeats the line above.
+    if let Some(m) = g["forecast"]["message"].as_str().filter(|_| !no_history || !g["forecast"]["days_until_full"].is_null()) {
         println!("{}", m);
     }
 }
@@ -867,13 +1006,7 @@ fn scan_opts(out: &Out, progress_json: bool) -> ScanOptions {
             }))
         } else if human {
             Some(Box::new(|p: &Progress| {
-                eprint!(
-                    "\r\x1b[2K{} {} in {} files  {}",
-                    p.phase,
-                    bytes(p.bytes),
-                    p.files,
-                    p.detail.chars().take(60).collect::<String>()
-                );
+                eprint!("\r\x1b[2K{}", progress_words(p));
                 let _ = std::io::stderr().flush();
             }))
         } else {
@@ -881,6 +1014,23 @@ fn scan_opts(out: &Out, progress_json: bool) -> ScanOptions {
         },
         ..Default::default()
     }
+}
+
+/// The scan's progress line for people: what it is doing, in words, and counts once
+/// there are any ("discovering 0 B in 0 files" said nothing).
+fn progress_words(p: &Progress) -> String {
+    let counts = if p.files > 0 { format!(": {} in {} files", bytes(p.bytes), poo::tui::view::thousands(p.files)) } else { String::new() };
+    let detail: String = p.detail.chars().take(60).collect();
+    match p.phase.as_str() {
+        "starting" | "discovering" => "Finding your projects…".into(),
+        "scanning" => format!("Measuring{}  {}", counts, detail),
+        "scanning worktrees" | "checking worktrees" => format!("Checking worktrees{}", counts),
+        "classifying" => "Sorting what it found…".into(),
+        "updating" => format!("Updating {}", detail),
+        other => format!("{}{}  {}", other, counts, detail),
+    }
+    .trim_end()
+    .to_string()
 }
 
 fn clear_progress(out: &Out) {
@@ -965,7 +1115,7 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
                 println!("Cancelled.");
                 return Ok(());
             }
-        } else if !confirm(&format!("Clean {}, {}{}?", plural(items.len() as u64, "item"), bytes(total), if risky > 0 { format!(" ({} with warnings)", risky) } else { String::new() })) {
+        } else if !confirm(&clean_question(&items, total, opts.trash, risky)) {
             println!("Cancelled.");
             return Ok(());
         }
@@ -1052,6 +1202,39 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
     Ok(())
 }
 
+/// The question before a clean: permanent or the Trash, and how things come back.
+/// "Delete 2 items permanently, 68.2 MB? They come back with cargo build / npm install."
+fn clean_question(items: &[poo::model::Item], total: u64, trash: bool, risky: usize) -> String {
+    use poo::model::{ActionKind, Cost};
+    let n = plural(items.len() as u64, "item");
+    let deletes = items.iter().any(|i| matches!(i.action.kind, ActionKind::Delete | ActionKind::Trash));
+    let mut q = if trash && deletes {
+        format!("Move {}, {}, to the Trash?", n, bytes(total))
+    } else if deletes {
+        format!("Delete {} permanently, {}?", n, bytes(total))
+    } else {
+        format!("Clean {}, {}?", n, bytes(total))
+    };
+    let mut ways: Vec<&str> = vec![];
+    for i in items {
+        if let Some(r) = i.rebuild.as_deref().filter(|r| !ways.contains(r)) {
+            ways.push(r);
+        }
+    }
+    if !ways.is_empty() {
+        let more = if ways.len() > 3 { " and others" } else { "" };
+        q.push_str(&format!(" {} back with {}{}.", if items.len() == 1 { "It comes" } else { "They come" }, ways[..ways.len().min(3)].join(" / "), more));
+    }
+    let data = items.iter().filter(|i| i.cost == Cost::Data).count();
+    if data > 0 {
+        q.push_str(&format!(" {} your data: poo cannot bring {} back.", if data == 1 { "1 is".to_string() } else { format!("{} are", data) }, if data == 1 { "it" } else { "them" }));
+    }
+    if risky > 0 {
+        q.push_str(&format!(" {} with warnings above.", risky));
+    }
+    q
+}
+
 /// How long a clean waits for another one to finish (POO_LOCK_WAIT_SECS overrides).
 fn lock_wait() -> std::time::Duration {
     let secs = std::env::var("POO_LOCK_WAIT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(15 * 60);
@@ -1103,13 +1286,8 @@ fn real_main(cli: Cli) -> R {
             if out.json {
                 emit(&out, &ops::overview(&r));
             } else {
+                // With no roots chosen, the report's note names the folders it walked and points at `poo setup`.
                 render::overview(&r);
-                if ctx.cfg.setup.completed_at.is_none() && ctx.cfg.roots.is_empty() {
-                    println!();
-                    for l in render::wrap("Tip: run `poo setup` to choose your dev folders, or ask your coding agent to run `poo setup --agent`.", render::width(), 5) {
-                        println!("{}", l);
-                    }
-                }
             }
         }
         Cmd::Scan { root, no_providers, progress, full } => {
@@ -1129,6 +1307,10 @@ fn real_main(cli: Cli) -> R {
                     roots.push(std::fs::canonicalize(&p).unwrap_or(p));
                 }
                 opts.roots = Some(roots);
+                // Only these folders: global path rules (~/Library/Caches, ~/Downloads) and
+                // providers would reach far outside what was asked for.
+                opts.roots_only = true;
+                opts.no_providers = true;
             }
             let r = ops::report(&ctx, true, opts)?;
             clear_progress(&out);
@@ -1172,15 +1354,17 @@ fn real_main(cli: Cli) -> R {
         }
         Cmd::Plan { plan, free, f, force, danger } => {
             // Typos (size, bucket) fail before any scan.
-            let target = match free {
-                Some(s) => Some(parse_bytes(&s).ok_or_else(|| CliError::new("usage", 2, format!("bad size `{}`", s)))?),
-                None => None,
-            };
+            let target = free.as_deref().map(size).transpose()?;
             let flt = filter(&f, &ctx.cat)?;
             let r = ops::report(&ctx, false, scan_opts(&out, false))?;
             clear_progress(&out);
             let mode = if danger { RiskLevel::Danger } else if force { RiskLevel::Force } else { RiskLevel::Standard };
             let p = ops::make_plan(&ctx, &r, &plan, target, &flt, Admission::mode(mode)).map_err(|e| CliError::new("not_found", 3, e.to_string()))?;
+            // A greedy plan without a target (free space is above its goal) has nothing to aim for.
+            if target.is_none() && p.target_bytes == Some(0) {
+                return Err(CliError::new("usage", 2, format!("the {} plan needs a target: free space is already above its goal", p.plan))
+                    .hint(format!("pick how much to free: `poo free 20G` or `poo plan {} --free 20G`", p.plan)));
+            }
             if out.json {
                 emit(&out, &serde_json::to_value(&p).unwrap_or_default());
             } else {
@@ -1188,6 +1372,8 @@ fn real_main(cli: Cli) -> R {
             }
         }
         Cmd::Clean { ids, plan, free, dry_run, yes, trash, force, danger, max_tier, progress, bucket, tag } => {
+            // Typos fail before any scan.
+            let target = free.as_deref().map(size).transpose()?;
             let mut sopts = scan_opts(&out, false);
             if progress {
                 // The scan before a clean can take a while after big builds: say so, so the
@@ -1208,13 +1394,12 @@ fn real_main(cli: Cli) -> R {
             }
             let r = if ids.is_empty() { ops::report(&ctx, false, sopts)? } else { ops::report_for_ids(&ctx, &ids, sopts)? };
             clear_progress(&out);
-            let target = free.as_ref().and_then(|s| parse_bytes(s));
             // `auto` is the agent autonomy tier: what an agent may clean without asking.
             let mt = match max_tier.as_deref() {
                 None => None,
                 Some("auto") => Some(ctx.cfg.agents.auto_clean_max_tier),
-                Some(t) => Some(Tier::parse(t).or_else(|| Tier::all().into_iter().find(|x| x.label() == t)).ok_or_else(|| {
-                    CliError::new("usage", 2, format!("unknown tier `{}`", t)).hint("junk, cold, idle, warm, or auto (agents.auto_clean_max_tier)")
+                Some(t) => Some(Tier::parse_any(t).ok_or_else(|| {
+                    CliError::new("usage", 2, format!("unknown status `{}`", t)).hint("junk, unused, idle, in-use, or auto (agents.auto_clean_max_tier)")
                 })?),
             };
             let mode = if danger { RiskLevel::Danger } else if force { RiskLevel::Force } else { RiskLevel::Standard };
@@ -1238,13 +1423,17 @@ fn real_main(cli: Cli) -> R {
             run_clean_p(&ctx, &out, &mut r, items, dry_run, yes, trash, mode, mt, progress, unattended)?;
         }
         Cmd::Free { size, dry_run, yes, force } => {
-            let target = parse_bytes(&size).ok_or_else(|| CliError::new("usage", 2, format!("bad size `{}`", size)))?;
+            let target = self::size(&size)?;
             let r = ops::report(&ctx, false, scan_opts(&out, false))?;
             clear_progress(&out);
             let mode = if force { RiskLevel::Force } else { RiskLevel::Standard };
             let p = ops::make_plan(&ctx, &r, "emergency", Some(target), &Filter::default(), Admission::mode(mode)).map_err(|e| CliError::new("not_found", 3, e.to_string()))?;
             if p.bytes < target && !out.json {
-                eprintln!("Only {} can be freed without touching hot, review or protected items.", bytes(p.bytes));
+                if force {
+                    eprintln!("Only {} can be freed without touching items that are active now, check first or kept.", bytes(p.bytes));
+                } else {
+                    eprintln!("Only {} can be freed without touching items in use, active now, check first or kept. Add --include-in-use to take items in use too.", bytes(p.bytes));
+                }
             }
             run_clean(&ctx, &out, r, p.items, dry_run, yes, false, mode, None)?;
         }
@@ -1259,7 +1448,8 @@ fn real_main(cli: Cli) -> R {
                 }
             }
             ProjectsCmd::Set { path, policy, note, yes } => {
-                let pol = ProjectPolicy::parse(&policy).ok_or_else(|| CliError::new("usage", 2, "policy is active, stale, protected or auto"))?;
+                let pol = ProjectPolicy::parse(&policy).ok_or_else(|| CliError::new("usage", 2, format!("unknown policy `{}`", policy)).hint("active, stale, protected or auto"))?;
+                existing_dir(&path, "poo projects set ~/dev/app stale")?;
                 let cfg = ops::set_project_policy(&ctx.cfg, &path, pol, note)?;
                 change_config(&ctx, &out, cfg, yes, &format!("{} is now {}", path, policy))?;
             }
@@ -1294,11 +1484,15 @@ fn real_main(cli: Cli) -> R {
                 }
             }
             RootsCmd::Add { path, yes } => {
+                existing_dir(&path, "poo roots add ~/dev")?;
                 let cfg = ops::add_root(&ctx.cfg, &path)?;
                 change_config(&ctx, &out, cfg, yes, &format!("added root {}", path))?;
             }
             RootsCmd::Rm { path } => {
-                let cfg = ops::remove_root(&ctx.cfg, &path)?;
+                let cfg = ops::remove_root(&ctx.cfg, &path).map_err(|e| {
+                    let (roots, _) = ctx.cfg.effective_roots();
+                    CliError::new("usage", 2, e.to_string()).hint(format!("roots: {}", roots.iter().map(|r| tilde(r)).collect::<Vec<_>>().join(", ")))
+                })?;
                 save(&cfg, &out, &format!("removed root {}", path))?;
             }
         },
@@ -1399,7 +1593,7 @@ fn real_main(cli: Cli) -> R {
                 if out.json {
                     emit(&out, &rule);
                 } else {
-                    println!("{}", serde_json::to_string_pretty(&rule).unwrap_or_default());
+                    render::rule(&rule, &ctx.cat);
                 }
             }
             RulesCmd::Disable { sel } | RulesCmd::Enable { sel, .. } if select_rules(&ctx, &sel).is_empty() => {
@@ -1431,7 +1625,7 @@ fn real_main(cli: Cli) -> R {
                 if out.json {
                     emit(&out, &v);
                 } else {
-                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                    render::explain(&v, &ctx.cat);
                 }
             }
         },
@@ -1478,6 +1672,9 @@ fn real_main(cli: Cli) -> R {
                 }
             }
             ModsCmd::Path => println!("{}", poo::config::mods_dir().display()),
+            ModsCmd::Disable { id } | ModsCmd::Enable { id, .. } if !ctx.cat.mods.iter().any(|m| m.id == id) => {
+                return Err(unknown("mod", &id, &ctx.cat.mods.iter().map(|m| m.id.as_str()).collect::<Vec<_>>()));
+            }
             ModsCmd::Disable { id } => {
                 let mut cfg = ctx.cfg.clone();
                 if !cfg.disabled_mods.contains(&id) {
@@ -1526,10 +1723,12 @@ fn real_main(cli: Cli) -> R {
                 }
             }
             ConfigCmd::Get { key } => {
+                check_setting(&key)?;
                 let v = serde_json::to_value(&ctx.cfg).unwrap_or_default();
                 let mut cur = &v;
                 for k in key.split('.') {
-                    cur = cur.get(k).ok_or_else(|| CliError::new("not_found", 3, format!("no config key `{}`", key)))?;
+                    // A known setting left unset (no default written out).
+                    cur = cur.get(k).unwrap_or(&Value::Null);
                 }
                 if out.json {
                     emit(&out, cur);
@@ -1538,18 +1737,22 @@ fn real_main(cli: Cli) -> R {
                 }
             }
             ConfigCmd::Set { key, value, yes } => {
+                check_setting(&key)?;
                 let cfg = ops::set_config_key(&ctx.cfg, &key, &value).map_err(|e| CliError::new("usage", 2, e.to_string()))?;
                 change_config(&ctx, &out, cfg, yes, &format!("{} = {}", key, value))?;
             }
             ConfigCmd::Add { key, values, yes } => {
+                check_setting(&key)?;
                 let cfg = ops::edit_config_list(&ctx.cfg, &ctx.cat, &key, &values, true).map_err(|e| CliError::new("usage", 2, e.to_string()))?;
                 change_config(&ctx, &out, cfg, yes, &format!("added {} to {}", values.join(", "), key))?;
             }
             ConfigCmd::Rm { key, values, yes } => {
+                check_setting(&key)?;
                 let cfg = ops::edit_config_list(&ctx.cfg, &ctx.cat, &key, &values, false).map_err(|e| CliError::new("usage", 2, e.to_string()))?;
                 change_config(&ctx, &out, cfg, yes, &format!("removed {} from {}", values.join(", "), key))?;
             }
             ConfigCmd::Unset { key, yes } => {
+                check_setting(&key)?;
                 let cfg = ops::unset_config_key(&ctx.cfg, &key).map_err(|e| CliError::new("usage", 2, e.to_string()))?;
                 change_config(&ctx, &out, cfg, yes, &format!("{} reset to its default", key))?;
             }
@@ -1580,7 +1783,7 @@ fn real_main(cli: Cli) -> R {
                         "{:>9}  back after {:<10} {:<16} {} ({}, was {})",
                         bytes(b.bytes_now),
                         poo::util::span(b.back_after_secs),
-                        b.actor,
+                        who(&b.actor),
                         tilde(std::path::Path::new(&b.path)),
                         b.rule,
                         b.tier
@@ -1592,27 +1795,10 @@ fn real_main(cli: Cli) -> R {
             let h = clean::history(limit);
             if out.json {
                 emit(&out, &json!({"history": h}));
+            } else if h.is_empty() {
+                println!("No cleans yet.");
             } else {
-                for e in h {
-                    if let Some(st @ ("skipped" | "failed")) = e["status"].as_str() {
-                        println!(
-                            "{}  {:>9}  {:<6} {}  ({})",
-                            poo::util::iso8601(e["at"].as_i64().unwrap_or(0)),
-                            st,
-                            e["actor"].as_str().unwrap_or(""),
-                            tilde(std::path::Path::new(e["path"].as_str().unwrap_or(""))),
-                            e["reason"].as_str().unwrap_or("")
-                        );
-                        continue;
-                    }
-                    println!(
-                        "{}  {:>9}  {:<6} {}",
-                        poo::util::iso8601(e["at"].as_i64().unwrap_or(0)),
-                        bytes(e["bytes"].as_u64().unwrap_or(0)),
-                        e["actor"].as_str().unwrap_or(""),
-                        tilde(std::path::Path::new(e["path"].as_str().unwrap_or("")))
-                    );
-                }
+                print_history(&h);
             }
         }
         Cmd::Setup { agent, done, by, notes } => {
@@ -1657,6 +1843,9 @@ fn real_main(cli: Cli) -> R {
                 }
             }
             IntegrationCmd::Install { agent, skill_only, mcp_only, yes } => {
+                // A typo fails before anything is asked or written.
+                let targets = poo::agent::status();
+                check_id("agent", &agent, &targets.iter().map(|t| t.id).chain(["all"]).collect::<Vec<_>>())?;
                 agent_gate(yes, format!("installing the poo integration for {} edits that agent's own config files", agent))?;
                 let ids: Vec<String> = if agent == "all" {
                     poo::agent::status().into_iter().filter(|t| t.detected).map(|t| t.id.to_string()).collect()
@@ -1670,6 +1859,7 @@ fn real_main(cli: Cli) -> R {
                         Err(e) => log.push(format!("{}: failed: {}", id, e)),
                     }
                 }
+                let failed = log.iter().filter(|l| l.contains(": failed: ")).count();
                 if out.json {
                     emit(&out, &json!({"done": log}));
                 } else {
@@ -1677,8 +1867,12 @@ fn real_main(cli: Cli) -> R {
                         println!("{}", l);
                     }
                 }
+                if failed > 0 {
+                    return Err(CliError::new("partial", 6, format!("{} of the installs failed", failed)));
+                }
             }
             IntegrationCmd::Uninstall { agent } => {
+                check_id("agent", &agent, &poo::agent::status().iter().map(|t| t.id).collect::<Vec<_>>())?;
                 let done = poo::agent::uninstall(&agent)?;
                 if out.json {
                     emit(&out, &json!({"done": done}));
@@ -1715,7 +1909,7 @@ fn real_main(cli: Cli) -> R {
                 } else if v == poo::VERSION {
                     println!("poo {} is the latest.", v);
                 } else {
-                    println!("Updated to poo {}.", v);
+                    println!("Updated poo {} → {}.", poo::VERSION, v);
                 }
             }
         }
@@ -1772,6 +1966,7 @@ fn real_main(cli: Cli) -> R {
                 }
             }
             HooksCmd::Install { agent, yes } => {
+                check_id("agent", &agent, &["claude", "codex", "all"])?;
                 agent_gate(yes, format!("installing the {} hook makes poo clean a worktree's build output whenever that agent finishes there", agent))?;
                 let ids: Vec<&str> = if agent == "all" { poo::hooks::status().iter().filter(|t| t.detected).map(|t| t.id).collect() } else { vec![agent.as_str()] };
                 let mut done = vec![];
@@ -1781,6 +1976,7 @@ fn real_main(cli: Cli) -> R {
                 if out.json { emit(&out, &json!({"done": done})); } else { for d in done { println!("{}", d); } }
             }
             HooksCmd::Uninstall { agent } => {
+                check_id("agent", &agent, &["claude", "codex", "all"])?;
                 let ids: Vec<&str> = if agent == "all" { vec!["claude", "codex"] } else { vec![agent.as_str()] };
                 let mut done = vec![];
                 for id in ids {
@@ -1833,7 +2029,8 @@ fn real_main(cli: Cli) -> R {
                 "staging_leftovers": poo::delete::staging_leftovers(),
                 "tools": tools,
                 "integrations": st,
-                "managed_by": poo::update::managed_by(&std::env::current_exe().unwrap_or_default()),
+                "managed_by": poo::update::manager(),
+                "release_build": poo::update::is_release_build(),
             });
             if out.json {
                 emit(&out, &v);
@@ -1874,7 +2071,7 @@ fn print_doctor(ctx: &Ctx, roots: &[std::path::PathBuf], detected: bool, integra
     };
     let exe = std::env::current_exe().ok();
     let exe_real = exe.as_ref().and_then(|e| std::fs::canonicalize(e).ok());
-    let managed = poo::update::managed_by(exe.as_deref().unwrap_or(std::path::Path::new("")));
+    let managed = poo::update::manager();
 
     // Version and updates, from the last check on record (doctor never goes online).
     match poo::update::last_check() {
@@ -1964,7 +2161,7 @@ fn print_doctor(ctx: &Ctx, roots: &[std::path::PathBuf], detected: bool, integra
     // Last scan.
     match poo::scan::load_report() {
         Some(r) => line(Some(true), format!("last scan {}", poo::util::age(r.scanned_at)), None),
-        None => line(Some(false), "no scan yet".into(), Some("run `poo scan` (the first full scan takes 10-60s)".into())),
+        None => line(Some(false), "no scan yet".into(), Some("run `poo scan` (the first full scan takes a minute or two on a busy disk)".into())),
     }
 
     // Coding agent integrations: only the agents found on this Mac.
@@ -2219,6 +2416,10 @@ fn backups_cmd(ctx: &Ctx, out: &Out, cmd: BackupsCmd) -> R {
             Ok(())
         }
         BackupsCmd::Restore { id, yes } => {
+            // An unknown id fails before asking for --yes.
+            if !backup::list().iter().any(|b| b.id == id) {
+                return Err(CliError::new("not_found", 3, format!("no backup `{}`", id)).hint("ids come from `poo backups`"));
+            }
             if !yes && !is_tty(0) {
                 return Err(CliError::new("needs_approval", 5, "restoring writes files into the original folder").hint("pass --yes"));
             }
@@ -2257,13 +2458,16 @@ fn human_setup(ctx: &mut Ctx) -> R {
     println!("Let's find your dev folders. poo walks these for build output, dependencies and worktrees.\n");
     let detected = poo::config::detect_roots();
     let mut roots: Vec<String> = vec![];
+    let mut refused: Vec<String> = vec![];
     for d in detected {
         let q = format!("Include {}?", tilde(&d));
         eprint!("{} [Y/n] ", q);
         let _ = std::io::stderr().flush();
         let mut s = String::new();
         let _ = std::io::stdin().read_line(&mut s);
-        if !matches!(s.trim().to_lowercase().as_str(), "n" | "no") {
+        if matches!(s.trim().to_lowercase().as_str(), "n" | "no") {
+            refused.push(tilde(&d));
+        } else {
             roots.push(tilde(&d));
         }
     }
@@ -2284,6 +2488,13 @@ fn human_setup(ctx: &mut Ctx) -> R {
         }
     }
     let mut cfg = ctx.cfg.clone();
+    // No roots means "walk what you detect": a folder turned down goes in scan.exclude so
+    // it stays out even then. `poo roots add` takes it back out.
+    for r in refused {
+        if !roots.contains(&r) && !cfg.scan.exclude.contains(&r) {
+            cfg.scan.exclude.push(r);
+        }
+    }
     cfg.roots = roots;
     cfg.setup.completed_at = Some(poo::util::now());
     cfg.setup.by = Some("poo setup".into());
@@ -2335,7 +2546,7 @@ fn grouped_help(cmd: &clap::Command) -> String {
 fn cli_command() -> clap::Command {
     let cmd = Cli::command();
     let groups = grouped_help(&cmd);
-    let template = format!("{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\nRun `poo` in a terminal for the interactive view; pipe it for JSON.\n\n{}\nOptions:\n{{options}}{{after-help}}", groups);
+    let template = format!("{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\nNew here? Run `poo setup`, then `poo`.\nRun `poo` in a terminal for the interactive view; pipe it for JSON.\n\n{}\nOptions:\n{{options}}{{after-help}}", groups);
     cmd.help_template(template)
 }
 
@@ -2406,6 +2617,24 @@ mod tests {
         for sc in cmd.get_subcommands().filter(|c| !c.is_hide_set()) {
             assert!(seen.contains(sc.get_name()), "`poo {}` is missing from the grouped --help", sc.get_name());
         }
+    }
+
+    fn item(name: &str, cost: &str, rebuild: Option<&str>) -> poo::model::Item {
+        serde_json::from_value(json!({
+            "id": name, "path": format!("/x/{}", name), "name": name, "rule": "r", "bucket": "build", "group": "g",
+            "bytes": 1_000_000, "total_bytes": 1_000_000, "files": 1, "tier": "cold", "cost": cost, "reasons": [],
+            "rebuild": rebuild, "action": {"kind": "delete"},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn clean_question_says_permanent_and_how_it_comes_back() {
+        let items = vec![item("a", "rebuild", Some("cargo build")), item("b", "redownload", Some("npm install")), item("c", "rebuild", Some("cargo build"))];
+        assert_eq!(clean_question(&items, 68_200_000, false, 0), "Delete 3 items permanently, 68.2 MB? They come back with cargo build / npm install.");
+        assert_eq!(clean_question(&items[..1], 1_000_000, true, 0), "Move 1 item, 1.00 MB, to the Trash? It comes back with cargo build.");
+        let data = vec![item("backup", "data", None)];
+        assert_eq!(clean_question(&data, 1_000_000, false, 1), "Delete 1 item permanently, 1.00 MB? 1 is your data: poo cannot bring it back. 1 with warnings above.");
     }
 
     #[test]

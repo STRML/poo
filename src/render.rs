@@ -198,25 +198,40 @@ pub fn overview(r: &Report) {
     }
     println!("  {}  {}", pad("", name_w), st.bold(&rpad(&bytes(r.total_bytes), 9)));
     // Report-only areas: shown for context, never counted or cleaned by poo.
-    for (name, b, hint) in crate::tui::app::elsewhere(r) {
-        let tail = match hint {
-            Some(h) => format!("  ·  manage in their apps: {}", h),
-            None => "  ·  manage in their apps".into(),
-        };
+    for (name, b, _) in crate::tui::app::elsewhere(r) {
+        let id = r.buckets.iter().find(|x| x.name == name).map(|x| x.id.clone()).unwrap_or_default();
+        let tail = format!("  ·  managed in their own apps; see `poo ls {}`", id);
         println!("{}", st.dim(&fit(&format!("  {}  {:>9}{}", pad(&name, name_w), bytes(b), tail), w)));
     }
 
     section(&st, "Plans");
-    let desc_w = w.saturating_sub(2 + 12 + 2 + 9 + 2 + 9 + 2);
+    let lead = 2 + 12 + 2 + 9 + 2 + 9 + 2;
+    let desc_w = w.saturating_sub(lead);
     for p in &r.plans {
+        // A greedy plan with nothing to aim for: say how to give it a target.
+        if p.target_bytes == Some(0) && p.count == 0 {
+            println!("  {}  {}  {}  {} {}", pad(&p.id, 12), st.dim(&rpad("–", 9)), pad("", 9), st.dim("pick a target:"), st.accent("poo free 20G"));
+            continue;
+        }
         let size = if p.bytes > 0 { st.good(&rpad(&bytes(p.bytes), 9)) } else { st.dim(&rpad("–", 9)) };
+        // The description wraps to two lines under itself; narrow terminals give it its own lines.
+        let (first, rest_indent, room) = if desc_w >= 30 { (true, lead, desc_w) } else { (false, 4, w.saturating_sub(4)) };
+        let mut lines = wrap(&p.description, room, 0);
+        if lines.len() > 2 {
+            let tail = lines[1..].join(" ");
+            lines.truncate(1);
+            lines.push(fit(&tail, room));
+        }
         println!(
-            "  {}  {}  {}  {}",
+            "  {}  {}  {}{}",
             pad(&p.id, 12),
             size,
             st.dim(&rpad(&plural(p.count as u64, "item"), 9)),
-            st.dim(&fit(&p.description, desc_w))
+            if first { format!("  {}", st.dim(&lines[0])) } else { String::new() }
         );
+        for l in lines.iter().skip(if first { 1 } else { 0 }) {
+            println!("{}{}", " ".repeat(rest_indent), st.dim(l));
+        }
     }
     println!();
     let hint = [("poo", "interactive"), ("ls [area]", "items"), ("show <id>", "details"), ("plan stale", "preview"), ("clean --plan stale", ""), ("free 20G", "")];
@@ -239,7 +254,43 @@ pub fn overview(r: &Report) {
     }
 }
 
-/// Item table: size, bar, status, last used, name, group.
+/// Why an item is in use, checked first or kept, in a few words, when that is not its age
+/// ("used 2mo ago" next to "in use" needs the reason: a checkout is open, a build runs).
+pub fn short_reason(i: &Item) -> Option<String> {
+    if !matches!(i.tier, Tier::Warm | Tier::Hot | Tier::Review | Tier::Protected) || i.report_only {
+        return None;
+    }
+    let by_age = |r: &str| r.contains("used") || r.contains("touched") || r.contains("superseded");
+    let has = |t: &str| i.risks.iter().any(|r| r.tag == t);
+    // Most telling first.
+    let fixed = if has("build-running") {
+        Some("building now")
+    } else if has("agent-active") {
+        Some("checkout open")
+    } else if has("dirty") {
+        Some("uncommitted work")
+    } else if has("unreachable-commits") {
+        Some("detached commits")
+    } else if has("data") || i.cost == Cost::Data {
+        Some("your data")
+    } else if has("system-path") {
+        Some("system folder")
+    } else {
+        None
+    };
+    if let Some(f) = fixed {
+        return Some(f.to_string());
+    }
+    // "Google Chrome is running", "no simulator uses this runtime": short enough as they are.
+    i.reasons
+        .iter()
+        .find(|r| !by_age(r) && !r.starts_with("its "))
+        .map(|r| r.split([';', ',']).next().unwrap_or(r).trim().to_string())
+        .filter(|r| !r.is_empty())
+}
+
+/// Item table: size, bar, status, last used, name, group. Narrow terminals drop the bar,
+/// then the group, then the used column; names lose their middle, not their end.
 pub fn items(list: &[&Item], show_bucket: bool) {
     let st = Style::new();
     let w = width();
@@ -251,10 +302,12 @@ pub fn items(list: &[&Item], show_bucket: bool) {
     let fixed = id_w + 2 + 9 + 2 + if bar_w > 0 { bar_w + 2 } else { 0 } + 11 + 2 + if show_used { 9 + 2 } else { 0 };
     let rest = w.saturating_sub(fixed);
     let longest_grp = list.iter().map(|i| if show_bucket { cells(&i.bucket) + 3 + cells(&i.group) } else { cells(&i.group) }).max().unwrap_or(0);
-    // The group gets what the longest name leaves over (never less than a third).
-    let longest_name = list.iter().map(|i| cells(&i.name)).max().unwrap_or(0);
-    let grp_w = longest_grp.min(28).min((rest / 3).max(rest.saturating_sub(longest_name + 2)));
-    let name_w = rest.saturating_sub(grp_w + 2).max(10);
+    let reasons: Vec<Option<String>> = list.iter().map(|i| short_reason(i)).collect();
+    // The group gets what the longest name leaves over (never less than a third), and
+    // nothing below 80 columns: the name matters more.
+    let longest_name = list.iter().zip(&reasons).map(|(i, r)| cells(&i.name) + r.as_ref().map_or(0, |r| 3 + cells(r))).max().unwrap_or(0);
+    let grp_w = if w < 80 { 0 } else { longest_grp.min(28).min((rest / 3).max(rest.saturating_sub(longest_name + 2))) };
+    let name_w = rest.saturating_sub(if grp_w > 0 { grp_w + 2 } else { 0 }).max(10);
     println!(
         "{}",
         st.dim(&format!(
@@ -266,10 +319,19 @@ pub fn items(list: &[&Item], show_bucket: bool) {
             if show_used { format!("{:>9}  ", "used") } else { String::new() },
             pad("name", name_w),
             if grp_w > 4 { format!("  {}", fit(if show_bucket { "area / group" } else { "group" }, grp_w)) } else { String::new() }
-        ))
+        ).trim_end())
     );
-    for i in list {
+    for (i, reason) in list.iter().zip(&reasons) {
         let used = i.last_used.map(age).unwrap_or_else(|| "–".into());
+        // "poo/target · building now": the reason goes when there is no room for both.
+        let tail = reason.as_ref().map(|r| format!(" · {}", r)).filter(|t| cells(&i.name).min(16) + cells(t) <= name_w);
+        let name = match &tail {
+            Some(t) => {
+                let n = fit_mid(&i.name, name_w - cells(t));
+                format!("{}{}{}", n, st.dim(t), " ".repeat(name_w.saturating_sub(cells(&n) + cells(t))))
+            }
+            None => pad(&fit_mid(&i.name, name_w), name_w),
+        };
         let grp = if show_bucket { format!("{} / {}", i.bucket, i.group) } else { i.group.clone() };
         let size = if i.total_bytes > i.bytes { format!("{}+", bytes(i.total_bytes)) } else { bytes(i.bytes) };
         let bar = if bar_w > 0 { format!("{}  ", st.bar(i.total_bytes as f64 / max as f64, bar_w, None)) } else { String::new() };
@@ -280,7 +342,7 @@ pub fn items(list: &[&Item], show_bucket: bool) {
             bar,
             if i.report_only { st.dim(&pad("in its app", 11)) } else { st.tier(i.tier) },
             if show_used { format!("{}  ", st.dim(&rpad(&used, 9))) } else { String::new() },
-            pad(&i.name, name_w),
+            name,
             if grp_w > 4 { format!("  {}", st.dim(&fit(&grp, grp_w))) } else { String::new() }
         );
         println!("{}", line.trim_end());
@@ -326,7 +388,10 @@ pub fn item_detail(i: &Item, rule: Option<&crate::catalog::Rule>) {
         kv(&st, "check", &format!("{} {}", r.message, st.dim(&format!("({})", r.level.flag()))));
     }
     for g in &i.safeguards {
-        kv(&st, "safe", &format!("{} {}", st.good("↺"), g));
+        // Data does not come back: no "restore" mark on it.
+        let lost = i.cost == Cost::Data && g.contains("cannot bring it back");
+        let mark = if lost { st.note("!") } else { st.good("↺") };
+        kv(&st, if lost { "note" } else { "safe" }, &format!("{} {}", mark, g));
     }
     kv(&st, "area", &format!("{} / {}", i.bucket, i.group));
     kv(&st, "rule", &st.dim(&i.rule));
@@ -370,10 +435,119 @@ pub fn item_detail(i: &Item, rule: Option<&crate::catalog::Rule>) {
     }
 }
 
+/// `poo rules explain <path> --text`: one sentence, then the other rules that match.
+pub fn explain(v: &serde_json::Value, cat: &crate::catalog::Catalog) {
+    let st = Style::new();
+    let w = width();
+    let path = tilde(Path::new(v["path"].as_str().unwrap_or("")));
+    let area = |bucket: &str, group: &str| {
+        let b = cat.bucket(bucket).map(|b| b.name.clone()).unwrap_or_else(|| bucket.to_string());
+        if group.is_empty() { b } else { format!("{} / {}", b, group) }
+    };
+    let rules: Vec<&serde_json::Value> = v["matching_rules"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    let item = v["in_report_as"].as_object().map(|_| &v["in_report_as"]);
+    let item_path = item.and_then(|i| i["path"].as_str()).unwrap_or("");
+    let line = if !v["exists"].as_bool().unwrap_or(false) {
+        format!("No rule matches {} (it does not exist).", path)
+    } else if let Some(i) = item {
+        let status = i["status"].as_str().unwrap_or("");
+        let why = i["reasons"].as_array().and_then(|r| r.first()).and_then(|r| r.as_str()).map(|r| format!(": {}", r)).unwrap_or_default();
+        let inside = if item_path != v["path"].as_str().unwrap_or("") { format!(" is inside {}", tilde(Path::new(item_path))) } else { String::new() };
+        format!(
+            "{}{}: matched by {} ({}), {}, {}{}",
+            path,
+            inside,
+            i["rule"].as_str().unwrap_or(""),
+            area(i["bucket"].as_str().unwrap_or(""), i["group"].as_str().unwrap_or("")),
+            bytes(i["total_bytes"].as_u64().unwrap_or(0)),
+            status,
+            why
+        )
+    } else if let Some(r) = rules.first() {
+        let id = r["rule"].as_str().unwrap_or("");
+        let group = cat.rule(id).map(|r| r.group.clone()).unwrap_or_default();
+        let off = if r["enabled"].as_bool() == Some(false) { ", but the rule is off" } else { "" };
+        format!("{}: matched by {} ({}){}; not in the last report (too small, or changed since the last scan)", path, id, area(r["bucket"].as_str().unwrap_or(""), &group), off)
+    } else {
+        format!("No rule matches {}.", path)
+    };
+    for l in wrap(&line, w, 2) {
+        println!("{}", l);
+    }
+    let shown = item.and_then(|i| i["rule"].as_str()).or_else(|| rules.first().and_then(|r| r["rule"].as_str()));
+    let others: Vec<String> = rules
+        .iter()
+        .filter_map(|r| r["rule"].as_str().map(|id| (id, r["enabled"].as_bool() != Some(false))))
+        .filter(|(id, _)| Some(*id) != shown)
+        .map(|(id, on)| if on { id.to_string() } else { format!("{} (off)", id) })
+        .collect();
+    if !others.is_empty() {
+        for l in wrap(&format!("also matches: {} (the first match wins)", others.join(", ")), w, 2) {
+            println!("{}", st.dim(&l));
+        }
+    }
+    if v["git_ignored"].as_bool() == Some(true) {
+        println!("{}", st.dim("git ignores it"));
+    }
+}
+
+/// `poo rules show <id> --text`.
+pub fn rule(r: &serde_json::Value, cat: &crate::catalog::Catalog) {
+    let st = Style::new();
+    let w = width();
+    let s = |k: &str| r[k].as_str().unwrap_or("").to_string();
+    let list = |k: &str| r[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+    let kvw = |k: &str, v: &str| {
+        if v.is_empty() {
+            return;
+        }
+        for (i, l) in wrap(v, w.saturating_sub(13), 0).into_iter().enumerate() {
+            println!("  {}  {}", st.dim(&pad(if i == 0 { k } else { "" }, 9)), l);
+        }
+    };
+    let off = if r["enabled"].as_bool() == Some(false) { st.dim("  (off)") } else { String::new() };
+    println!("{}  {}{}", st.bold(&s("id")), s("name"), off);
+    let bucket = cat.bucket(&s("bucket")).map(|b| b.name.clone()).unwrap_or_else(|| s("bucket"));
+    kvw("area", &format!("{} / {}", bucket, s("group")));
+    let mut finds = vec![];
+    if !list("names").is_empty() {
+        finds.push(format!("folders named {}", list("names")));
+    }
+    if !list("parent_any").is_empty() {
+        finds.push(format!("next to {}", list("parent_any")));
+    }
+    if !list("children_any").is_empty() {
+        finds.push(format!("holding any of {}", list("children_any")));
+    }
+    if !list("paths").is_empty() {
+        finds.push(format!("{}{}", list("paths"), if r["each"].as_bool() == Some(true) { " (each entry inside)" } else { "" }));
+    }
+    if let Some(p) = r["provider"].as_str() {
+        finds.push(format!("found by the {} provider", p));
+    }
+    kvw("finds", &finds.join(", "));
+    let cost = s("cost");
+    kvw("costs", &match r["rebuild"].as_str() {
+        Some(rb) => format!("{} (comes back with {})", cost, rb),
+        None if cost == "data" => "data (poo cannot bring it back)".into(),
+        None => cost,
+    });
+    if let Some(d) = r["warm_days"].as_u64().filter(|d| *d > 0) {
+        kvw("unused", &format!("after {}", plural(d, "day")));
+    }
+    kvw("clean", &s("action"));
+    kvw("about", &s("description"));
+    kvw("tip", &s("recommend"));
+    kvw("tags", &list("tags"));
+    kvw("from", &s("source"));
+}
+
 pub fn plan(p: &PlanResult) {
     let st = Style::new();
     println!("{}  {}  {}", st.bold(&p.name), st.good(&st.bold(&bytes(p.bytes))), st.dim(&plural(p.count as u64, "item")));
-    println!("{}", st.dim(&p.description));
+    for l in wrap(&p.description, width(), 0) {
+        println!("{}", st.dim(&l));
+    }
     if let Some(t) = p.target_bytes {
         println!("{}", st.dim(&format!("target: free {}", bytes(t))));
     }
@@ -609,7 +783,11 @@ pub fn clean_summary(res: &crate::clean::CleanResult) {
             "{} {}  {}",
             st.dim("Would free"),
             st.good(&st.bold(&bytes(res.freed_bytes))),
-            st.dim(&format!("· {} · {} stay · nothing removed (dry run)", plural(res.cleaned as u64, "item"), res.skipped))
+            st.dim(&format!(
+                "· {}{} · nothing removed (dry run)",
+                plural(res.cleaned as u64, "item"),
+                if res.skipped > 0 { format!(" · {} stay", res.skipped) } else { String::new() }
+            ))
         );
         return;
     }
@@ -622,17 +800,13 @@ pub fn clean_summary(res: &crate::clean::CleanResult) {
     }
     // Free space only counts what the background erase has finished.
     let pending = if res.erasing_bytes > 0 { st.dim(&format!(" (+{} erasing)", bytes(res.erasing_bytes))) } else { String::new() };
-    println!(
-        "{} {}  {} {} {} {}{}   {}",
-        st.bold("Freed"),
-        st.good(&st.bold(&bytes(res.freed_bytes))),
-        st.dim("· free"),
-        bytes(res.disk_free_before),
-        st.dim("→"),
-        st.bold(&bytes(res.disk_free_after)),
-        pending,
-        st.dim(&extra.join(" · "))
-    );
+    // "free 74.2 GB → 74.2 GB" says nothing: one number when they round the same.
+    let free = if bytes(res.disk_free_before) == bytes(res.disk_free_after) {
+        format!("{} {}", st.dim("· free"), st.bold(&bytes(res.disk_free_after)))
+    } else {
+        format!("{} {} {} {}", st.dim("· free"), bytes(res.disk_free_before), st.dim("→"), st.bold(&bytes(res.disk_free_after)))
+    };
+    println!("{} {}  {}{}   {}", st.bold("Freed"), st.good(&st.bold(&bytes(res.freed_bytes))), free, pending, st.dim(&extra.join(" · ")));
 }
 
 #[cfg(test)]
@@ -647,6 +821,23 @@ mod tests {
         let b = st.bar(0.5, 10, Some("#ff0000"));
         assert_eq!(cells(&b), 10);
         assert!(!b.contains('\x1b'));
+    }
+
+    #[test]
+    fn in_use_items_say_why_unless_it_is_age() {
+        let item = |tier: &str, reasons: &[&str], risks: serde_json::Value| -> Item {
+            serde_json::from_value(serde_json::json!({
+                "id": "i", "path": "/x/target", "name": "x/target", "rule": "r", "bucket": "build", "group": "g",
+                "bytes": 1, "total_bytes": 1, "files": 1, "tier": tier, "cost": "rebuild", "reasons": reasons,
+                "action": {"kind": "delete"}, "risks": risks,
+            }))
+            .unwrap()
+        };
+        let open = serde_json::json!([{"tag": "agent-active", "level": "in-use", "message": "claude is open here"}]);
+        assert_eq!(short_reason(&item("warm", &["zsh, claude working in this checkout"], open)).as_deref(), Some("checkout open"));
+        assert_eq!(short_reason(&item("warm", &["last used 3h ago"], serde_json::json!([]))), None);
+        assert_eq!(short_reason(&item("hot", &["Google Chrome is running"], serde_json::json!([]))).as_deref(), Some("Google Chrome is running"));
+        assert_eq!(short_reason(&item("cold", &["orphaned"], serde_json::json!([]))), None);
     }
 
     #[test]

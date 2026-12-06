@@ -78,6 +78,20 @@ pub fn managed_by(exe: &Path) -> Option<String> {
     None
 }
 
+/// A binary built by the release workflow, which sets POO_RELEASE_BUILD at compile time.
+/// Anything else (cargo build, a copied dev binary, CARGO_TARGET_DIR elsewhere, the
+/// unstamped 0.1.0 in Cargo.toml) is a developer's binary: never replaced by a release.
+pub fn is_release_build() -> bool {
+    option_env!("POO_RELEASE_BUILD").is_some_and(|v| v == "1") && VERSION != "0.1.0"
+}
+
+const DEV_BUILD: &str = "a new build: this is a development build of poo, so it does not update itself";
+
+/// Who updates the running binary: its package manager, or nobody for a development build.
+pub fn manager() -> Option<String> {
+    managed_by(&current_exe()).or_else(|| (!is_release_build()).then(|| DEV_BUILD.to_string()))
+}
+
 fn current_exe() -> PathBuf {
     std::env::current_exe().map(|p| std::fs::canonicalize(&p).unwrap_or(p)).unwrap_or_default()
 }
@@ -106,7 +120,7 @@ pub fn check() -> Result<Check> {
         current: VERSION.into(),
         update_available: newer(&m.version, VERSION),
         latest: m.version,
-        managed_by: managed_by(&exe),
+        managed_by: managed_by(&exe).or_else(|| (!is_release_build()).then(|| DEV_BUILD.to_string())),
         notes: m.notes,
     })
 }
@@ -124,6 +138,9 @@ fn install(m: &Manifest, force: bool) -> Result<String> {
     let exe = std::fs::canonicalize(std::env::current_exe()?)?;
     if let Some(mgr) = managed_by(&exe) {
         bail!("poo is not updated in place here; it is managed by {}", mgr);
+    }
+    if !is_release_build() {
+        bail!("{} is a development build of poo; it does not replace itself with a release. Build it again, or install a release (see the README)", exe.display());
     }
     let key = target_key();
     let url = m.assets.get(&key).with_context(|| format!("no release asset for {}", key))?;
@@ -154,7 +171,7 @@ fn install(m: &Manifest, force: bool) -> Result<String> {
     })();
     let _ = std::fs::remove_dir_all(&staging);
     res?;
-    let _ = record_check(&m.version);
+    let _ = write_stamp(&Stamp { checked_at: now(), latest: m.version.clone(), updated_from: Some(VERSION.into()) });
     Ok(m.version.clone())
 }
 
@@ -186,6 +203,9 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 struct Stamp {
     checked_at: i64,
     latest: String,
+    /// Set when poo replaced itself: the version it replaced, said once by the next command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updated_from: Option<String>,
 }
 
 const DAY: i64 = 86400;
@@ -214,7 +234,8 @@ fn write_stamp(st: &Stamp) -> Result<()> {
 }
 
 fn record_check(latest: &str) -> Result<()> {
-    write_stamp(&Stamp { checked_at: now(), latest: latest.into() })
+    let old = read_stamp();
+    write_stamp(&Stamp { checked_at: now(), latest: latest.into(), updated_from: old.updated_from })
 }
 
 /// Whether this run may look for updates on its own: a person at a terminal, not CI,
@@ -225,7 +246,7 @@ pub fn background_allowed() -> bool {
         return false;
     }
     let exe = current_exe().to_string_lossy().to_string();
-    !exe.contains(".app/Contents/") && !is_cargo_build(&exe)
+    !exe.contains(".app/Contents/") && !is_cargo_build(&exe) && is_release_build()
 }
 
 /// A binary inside a cargo target folder (`target/debug/poo`, `target/<triple>/release/poo`).
@@ -238,6 +259,13 @@ fn is_cargo_build(path: &str) -> bool {
 /// one-line hint when a newer version is known and will not be installed on its own.
 pub fn background(auto: bool) -> Option<String> {
     let mut st = read_stamp();
+    // The background run replaced this binary since the last command: say so once.
+    if let Some(from) = st.updated_from.take() {
+        let _ = write_stamp(&st);
+        if from != VERSION && st.latest == VERSION {
+            return Some(format!("Updated poo {} → {}.", from, VERSION));
+        }
+    }
     if now() - st.checked_at > DAY {
         // Claim today's check first so parallel commands do not all spawn one.
         st.checked_at = now();
@@ -284,7 +312,7 @@ fn spawn_background() {
 pub fn background_run(auto: bool) -> Result<Option<String>> {
     let m = fetch_manifest()?;
     record_check(&m.version)?;
-    if !auto || !newer(&m.version, VERSION) || managed_by(&current_exe()).is_some() {
+    if !auto || !newer(&m.version, VERSION) || manager().is_some() {
         return Ok(None);
     }
     install(&m, false).map(Some)
@@ -300,6 +328,14 @@ mod tests {
         assert!(!newer("0.1.0", "0.1.0"));
         assert!(!newer("0.1.0", "0.2.0"));
         assert!(newer("0.1.10", "0.1.9"));
+    }
+
+    #[test]
+    fn dev_builds_never_replace_themselves() {
+        // Tests are built without POO_RELEASE_BUILD, like any developer's binary.
+        assert!(!is_release_build());
+        assert!(manager().is_some());
+        assert!(!background_allowed());
     }
 
     #[test]

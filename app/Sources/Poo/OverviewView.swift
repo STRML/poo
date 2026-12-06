@@ -250,7 +250,7 @@ struct OverviewView: View {
     @ViewBuilder
     private func footnotes(_ r: Report) -> some View {
         // Full Disk Access notes live in Elsewhere on This Mac.
-        let lines = r.warnings.filter { !$0.contains("Full Disk Access") && !$0.hasPrefix("no roots configured") } + [store.lastClean?.snapshot_note].compactMap { $0 }
+        let lines = r.warnings.filter { !$0.contains("Full Disk Access") && !$0.hasPrefix("no roots configured") && !$0.hasPrefix("poo walks the dev folders it found") && !$0.hasPrefix("No dev folders to walk") } + [store.lastClean?.snapshot_note].compactMap { $0 }
         if !lines.isEmpty || store.freedThisWeek > 0 {
             VStack(alignment: .leading, spacing: 3) {
                 if store.freedThisWeek > 0 {

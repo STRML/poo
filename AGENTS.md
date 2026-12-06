@@ -10,6 +10,8 @@
 - The JSON shapes in `src/model.rs` are a contract with the app (`app/Sources/Poo/Model.swift`)
   and agents. Additive changes only; bump `SCHEMA` for breaking ones.
 - Test against real disks read-only: `POO_HOME=$(mktemp -d) cargo run --release -- scan`.
-  For deletion tests, build a sandbox in `$TMPDIR` and pass `--root`.
+  For deletion tests, build a sandbox in `$TMPDIR`, use a fresh `POO_HOME`, and run
+  `poo scan --root <sandbox>`: it walks only that folder (no global caches, no providers).
+  Clean sandbox items by id; never `clean --plan`, which works from the whole report.
 - `cargo test`, `cargo run -- mods validate --text`, `swift build --package-path app`.
 - Commit messages are lowercase and scoped: `rules: ...`, `cli: ...`, `app: ...`.

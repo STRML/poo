@@ -301,6 +301,9 @@ pub fn explain(ctx: &Ctx, r: Option<&Report>, raw: &str) -> Value {
     let ignored = p.parent().map(|parent| {
         std::process::Command::new("git")
             .args(["-C", &parent.to_string_lossy(), "check-ignore", "-q", &p.to_string_lossy()])
+            // Outside a repo git says "fatal: not a git repository": that just means no.
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
@@ -567,19 +570,21 @@ pub fn add_root(cfg: &Config, path: &str) -> Result<Config> {
     let mut c = cfg.clone();
     if c.roots.is_empty() {
         // First explicit root: keep the detected ones the user was already using.
-        c.roots = crate::config::detect_roots().iter().map(|r| tilde(r)).collect();
+        c.roots = cfg.effective_roots().0.iter().map(|r| tilde(r)).collect();
     }
     let t = tilde(&p);
     if !c.roots.contains(&t) {
-        c.roots.push(t);
+        c.roots.push(t.clone());
     }
+    // A folder turned down in setup and now added on purpose: walk it after all.
+    c.scan.exclude.retain(|x| x != &t && std::fs::canonicalize(expand(x)).ok().as_ref() != Some(&p));
     Ok(c)
 }
 
 pub fn remove_root(cfg: &Config, path: &str) -> Result<Config> {
     let mut c = cfg.clone();
     if c.roots.is_empty() {
-        c.roots = crate::config::detect_roots().iter().map(|r| tilde(r)).collect();
+        c.roots = cfg.effective_roots().0.iter().map(|r| tilde(r)).collect();
     }
     let target = expand(path);
     let target = std::fs::canonicalize(&target).unwrap_or(target);

@@ -3,7 +3,7 @@
 use super::{emit, CliError, Out};
 use poo::contrib::{self, Level, SubmitOptions};
 use poo::ops::Ctx;
-use poo::util::{bytes, is_tty, parse_bytes};
+use poo::util::{bytes, is_tty};
 use serde_json::json;
 use std::io::Write;
 
@@ -160,7 +160,7 @@ pub fn submit(
 
 pub fn suggest(ctx: &Ctx, out: &Out, min: Option<String>, write: Option<String>, prefix: Option<String>) -> Result<(), CliError> {
     let min = match min {
-        Some(m) => parse_bytes(&m).ok_or_else(|| CliError::new("usage", 2, format!("bad size `{}`", m)))?,
+        Some(m) => poo::util::parse_size(&m).map_err(|e| CliError::new("usage", 2, e).hint(poo::util::SIZE_HINT))?,
         None => 200_000_000,
     };
     let report = poo::scan::load_report().ok_or_else(|| CliError::new("no_report", 3, "no scan yet: run `poo scan` first"))?;

@@ -145,6 +145,19 @@ pub fn parse_bytes(s: &str) -> Option<u64> {
     Some((n * mult) as u64)
 }
 
+/// What to type instead of a bad size.
+pub const SIZE_HINT: &str = "try 20G or 500M";
+
+/// A size a person or agent typed (`poo free 20G`, `--min 500M`). A bare number is refused:
+/// `20` would be read as 20 bytes, which nobody means.
+pub fn parse_size(s: &str) -> std::result::Result<u64, String> {
+    let t = s.trim();
+    if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return Err(format!("`{}` needs a unit", t));
+    }
+    parse_bytes(t).ok_or_else(|| format!("`{}` is not a size", t))
+}
+
 pub fn age(secs: i64) -> String {
     let d = (now() - secs).max(0);
     if d < 60 {

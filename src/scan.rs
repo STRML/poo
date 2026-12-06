@@ -479,7 +479,7 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
     let mut roots: Vec<PathBuf> = opts.roots.clone().unwrap_or(cfg_roots);
     if opts.roots.is_none() {
         if detected {
-            warnings.push("no roots configured; using detected folders (run `poo roots add <path>`)".into());
+            warnings.push(cfg.detected_roots_note());
         }
         roots.extend(cat.roots.iter().map(|r| expand(r)).filter(|p| p.is_dir()));
     }
@@ -1523,6 +1523,8 @@ fn safeguards_for(cfg: &Config, rule: &Rule, action: ActionKind, command: Option
             let what = if contents { "Empties the folder (the folder itself stays)" } else { "Deleted permanently" };
             match (&rule.rebuild, raw.cost.unwrap_or(rule.cost)) {
                 (_, Cost::None) => v.push(format!("{}; nothing to rebuild", what)),
+                // Data never regenerates: say so, whatever the rule's rebuild line says.
+                (_, Cost::Data) => v.push(format!("{}. Your data: poo cannot bring it back", what)),
                 (Some(r), _) => v.push(format!("{}; comes back with: {}", what, r)),
                 (None, Cost::Redownload) => v.push(format!("{}; downloaded again when needed", what)),
                 (None, _) => v.push(format!("{}; regenerated when needed", what)),
@@ -2119,7 +2121,7 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     trace(&started, "worktrees");
     warnings.extend(access_warnings(cat));
     if detected {
-        warnings.push("no roots configured; using detected folders (run `poo roots add <path>`)".into());
+        warnings.push(cfg.detected_roots_note());
     }
     let remeasured: HashSet<PathBuf> = dirty.iter().cloned().collect();
     let live: HashSet<PathBuf> = raws.iter().filter(|r| !r.is_virtual).map(|r| r.path.clone()).collect();

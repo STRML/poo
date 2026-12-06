@@ -5,7 +5,6 @@ use crate::model::{ProjectPolicy, RiskLevel, Tier};
 use crate::ops::{self, BucketEdit, Ctx};
 use crate::plan::{Admission, Filter};
 use crate::scan::ScanOptions;
-use crate::util::parse_bytes;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -35,7 +34,7 @@ fn tools() -> Value {
     plan_props["mode"] = json!({"type": "string", "enum": ["safe", "in-use", "dangerous"], "default": "safe", "description": "Preview what clean would take in this mode; items it would refuse are left out."});
     let tools = json!([
         {"name": "overview", "description": "Disk usage, buckets with tier breakdown, plan sizes and the biggest items. Uses the cached scan when fresh.",
-         "inputSchema": {"type": "object", "properties": {"rescan": {"type": "boolean", "description": "Update the report now (from the file-change journal, usually under a second; a full walk when the journal cannot help)"}, "full": {"type": "boolean", "description": "Walk everything (10-60s)"}}}},
+         "inputSchema": {"type": "object", "properties": {"rescan": {"type": "boolean", "description": "Update the report now (from the file-change journal, usually under a second; a full walk when the journal cannot help)"}, "full": {"type": "boolean", "description": "Walk everything (a minute or two on a busy disk)"}}}},
         {"name": "list_items", "description": "Items (folders, simulators, images...) with size, tier, reasons. Filter by bucket, tier, project, size or text.",
          "inputSchema": {"type": "object", "properties": list_props}},
         {"name": "inspect", "description": "Full detail for one item by id or path: reasons, rebuild cost, rule, what is inside.",
@@ -149,8 +148,8 @@ fn filter_from(ctx: &Ctx, a: &Value) -> Result<Filter> {
         }
     }
     let tier = match s(a, "tier") {
-        Some(t) => Some(Tier::parse(&t).ok_or_else(|| {
-            anyhow!("unknown tier `{}`; tiers: {}", t, Tier::all().iter().map(|t| t.as_str()).collect::<Vec<_>>().join(", "))
+        Some(t) => Some(Tier::parse_any(&t).ok_or_else(|| {
+            anyhow!("unknown tier `{}`; tiers: {}", t, Tier::all().iter().map(|t| t.label().replace(' ', "-")).collect::<Vec<_>>().join(", "))
         })?),
         None => None,
     };
@@ -168,12 +167,9 @@ fn filter_from(ctx: &Ctx, a: &Value) -> Result<Filter> {
     })
 }
 
-/// A size argument like 500M or 20G (decimal: 20G is 20,000,000,000 bytes).
+/// A size an agent passed: `20G`; a bare number is refused like on the command line.
 fn size_arg(a: &Value, k: &str) -> Result<Option<u64>> {
-    match s(a, k) {
-        Some(v) => parse_bytes(&v).map(Some).ok_or_else(|| anyhow!("bad size `{}` for {}: use a number with K, M, G or T, like 500M or 20G", v, k)),
-        None => Ok(None),
-    }
+    s(a, k).map(|v| crate::util::parse_size(&v).map_err(|e| anyhow!("{} {}; {}", k, e, crate::util::SIZE_HINT))).transpose()
 }
 
 /// Items for agents: the `ops::compact` fields minus nulls, `false` and empty lists, and a
@@ -637,7 +633,7 @@ fn error_json(msg: &str) -> Value {
         ("invalid_config", "show the user the error, then fix the TOML in config.toml or move it aside; poo retries loading it on every call")
     } else if msg.starts_with("unknown tool") {
         ("usage", "call tools/list for the current tools and their inputs")
-    } else if msg.contains("is required") || msg.starts_with("unknown") || msg.starts_with("pass ") || msg.starts_with("bad size") {
+    } else if msg.contains("is required") || msg.starts_with("unknown") || msg.starts_with("pass ") || msg.contains("needs a unit") || msg.contains("is not a size") {
         ("usage", "check this tool's inputSchema")
     } else {
         ("error", "")

@@ -35,6 +35,11 @@ impl Tier {
     pub fn parse(s: &str) -> Option<Tier> {
         Tier::all().into_iter().find(|t| t.as_str() == s)
     }
+    /// The id (`cold`) or the word poo prints (`unused`, `in use`, `in-use`), any case.
+    pub fn parse_any(s: &str) -> Option<Tier> {
+        let s = s.trim().to_lowercase().replace(['-', '_'], " ");
+        Tier::parse(&s).or_else(|| Tier::all().into_iter().find(|t| t.label() == s))
+    }
     /// How willing poo is to clean this tier; lower is safer.
     pub fn rank(&self) -> u8 {
         match self {
