@@ -1113,7 +1113,9 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
     }
     let after = crate::fsutil::disk_info(&home()).free;
     let cleaned_bytes: u64 = results.iter().filter(|r| r.status == "cleaned").map(|r| r.bytes).sum();
-    let snapshot_note = (!opts.dry_run && cleaned_bytes > 2_000_000_000 && after < before + cleaned_bytes / 4)
+    // Bytes the reaper is still erasing cannot show up as free space yet.
+    let erased_bytes = cleaned_bytes.saturating_sub(erasing_bytes);
+    let snapshot_note = (!opts.dry_run && erased_bytes > 2_000_000_000 && after < before + erased_bytes / 4)
         .then(snapshot_hint)
         .flatten();
     CleanResult {
@@ -1137,13 +1139,28 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
 /// Local Time Machine snapshots keep deleted files on disk until macOS thins them.
 pub fn snapshot_hint() -> Option<String> {
     let out = run_capture(&["tmutil", "listlocalsnapshots", "/"], 10)?;
-    let n = out.lines().filter(|l| l.contains("com.apple")).count();
+    snapshot_hint_for(&out)
+}
+
+/// Only Time Machine snapshots count: macOS update snapshots (com.apple.os.update-*) are
+/// not thinned by tmutil, so naming them would point at a command that frees nothing.
+fn snapshot_hint_for(listing: &str) -> Option<String> {
+    let n = crate::providers::snapshots::parse_tmutil(listing).len();
     (n > 0).then(|| {
         format!(
-            "{} still reference deleted files, so free space grows only after macOS thins them. To reclaim it now: tmutil thinlocalsnapshots / 999999999999 4",
+            "Free space grew less than expected. {} may still hold deleted files until macOS thins them. To reclaim it now: tmutil thinlocalsnapshots / 999999999999 4",
             crate::util::plural(n as u64, "local Time Machine snapshot")
         )
     })
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_hint_counts_only_time_machine_snapshots() {
+    let updates = "Snapshots for disk /:\ncom.apple.os.update-5D8B1E2C\ncom.apple.os.update-9A0F3B7D\n";
+    assert_eq!(snapshot_hint_for(updates), None);
+    let mixed = format!("{}com.apple.TimeMachine.2026-12-05-101500.local\n", updates);
+    assert!(snapshot_hint_for(&mixed).unwrap().contains("1 local Time Machine snapshot may"));
 }
 
 /// Items skipped because a probe or guard could not answer are kept in the history with
