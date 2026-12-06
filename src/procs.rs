@@ -133,7 +133,7 @@ pub fn check_stack_tool(tool: &str) -> Result<(), String> {
 /// Agents, editors, shells and dev servers: a project where one runs is in use (warm), but
 /// nothing is being built, so a forced clean only costs a rebuild.
 pub const PRESENCE: &[&str] = &[
-    "claude", "codex", "opencode", "cursor-agent", "gemini", "aider", "amp", "goose", "copilot",
+    "claude", "codex", "agy", "opencode", "cursor-agent", "gemini", "aider", "amp", "goose", "copilot",
     "node", "bun", "deno", "python", "python3", "ruby", "java", "zsh", "bash", "fish", "sh", "nu",
     "nvim", "vim", "emacs", "hx", "tmux", "rust-analyzer", "sourcekit-lsp", "gopls",
 ];
