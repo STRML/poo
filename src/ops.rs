@@ -426,6 +426,8 @@ pub fn set_rule(ctx: &Ctx, id: &str, assignments: &[String]) -> Result<Config> {
     }
     let mut cfg = ctx.cfg.clone();
     let entry = cfg.rule_overrides.entry(id.to_string()).or_default();
+    // The table key names the rule; an empty id would be written out as `id = ""`.
+    entry.id = id.to_string();
     for a in assignments {
         let (k, v) = a.split_once('=').ok_or_else(|| anyhow!("expected key=value, got `{}`", a))?;
         let doc = format!("{} = {}", k.trim(), parse_toml_value(v.trim()));

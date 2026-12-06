@@ -327,6 +327,9 @@ enum ProjectsCmd {
         policy: String,
         #[arg(long)]
         note: Option<String>,
+        /// The user approved this change (needed when an agent loosens what poo cleans).
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -338,6 +341,9 @@ enum RootsCmd {
     Add {
         /// Folder with your projects, e.g. ~/dev.
         path: String,
+        /// The user approved this change (needed when an agent loosens what poo cleans).
+        #[arg(long)]
+        yes: bool,
     },
     /// Stop walking this folder.
     Rm {
@@ -380,6 +386,9 @@ enum BucketsCmd {
         id: String,
         #[arg(long)]
         move_to: Option<String>,
+        /// The user approved this change (needed when an agent loosens what poo cleans).
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -419,11 +428,25 @@ enum RulesCmd {
     Enable {
         #[command(flatten)]
         sel: RuleSelect,
+        /// The user approved this change (needed when an agent loosens what poo cleans).
+        #[arg(long)]
+        yes: bool,
     },
     /// Override fields: poo rules set rust.target warm_days=7 bucket=work
-    Set { id: String, values: Vec<String> },
+    Set {
+        id: String,
+        values: Vec<String>,
+        /// The user approved this change (needed when an agent loosens what poo cleans).
+        #[arg(long)]
+        yes: bool,
+    },
     /// Drop your overrides for a rule.
-    Reset { id: String },
+    Reset {
+        id: String,
+        /// The user approved this change (needed when an agent loosens what poo cleans).
+        #[arg(long)]
+        yes: bool,
+    },
     /// Which rules match a path, and why.
     Explain { path: String },
 }
@@ -435,7 +458,12 @@ enum ModsCmd {
     Validate,
     Path,
     Disable { id: String },
-    Enable { id: String },
+    Enable {
+        id: String,
+        /// The user approved this change (needed when an agent loosens what poo cleans).
+        #[arg(long)]
+        yes: bool,
+    },
     /// Print the mod format reference.
     Docs,
     /// Safety lint for your mods, or for core with --core (CI uses this).
@@ -718,7 +746,7 @@ fn agent_gate(yes: bool, what: String) -> R {
 /// sooner) need the user's word when an agent asks for them.
 fn change_config(ctx: &Ctx, out: &Out, cfg: poo::config::Config, yes: bool, what: &str) -> R {
     ops::check_config(&ctx.cfg, &cfg, &ctx.cat).map_err(|e| CliError::new("usage", 2, e.to_string()))?;
-    let loosened = poo::safety::loosens(&ctx.cfg, &cfg);
+    let loosened = poo::safety::loosens_with(&ctx.cfg, &cfg, &ctx.cat);
     if !loosened.is_empty() {
         agent_gate(yes, format!("this {} and lets poo clean more without asking", loosened.join(", ")))?;
     }
@@ -1229,10 +1257,10 @@ fn real_main(cli: Cli) -> R {
                     render::projects(&r.projects);
                 }
             }
-            ProjectsCmd::Set { path, policy, note } => {
+            ProjectsCmd::Set { path, policy, note, yes } => {
                 let pol = ProjectPolicy::parse(&policy).ok_or_else(|| CliError::new("usage", 2, "policy is active, stale, protected or auto"))?;
                 let cfg = ops::set_project_policy(&ctx.cfg, &path, pol, note)?;
-                save(&cfg, &out, &format!("{} is now {}", path, policy))?;
+                change_config(&ctx, &out, cfg, yes, &format!("{} is now {}", path, policy))?;
             }
         },
         Cmd::Worktrees => {
@@ -1264,9 +1292,9 @@ fn real_main(cli: Cli) -> R {
                     }
                 }
             }
-            RootsCmd::Add { path } => {
+            RootsCmd::Add { path, yes } => {
                 let cfg = ops::add_root(&ctx.cfg, &path)?;
-                save(&cfg, &out, &format!("added root {}", path))?;
+                change_config(&ctx, &out, cfg, yes, &format!("added root {}", path))?;
             }
             RootsCmd::Rm { path } => {
                 let cfg = ops::remove_root(&ctx.cfg, &path)?;
@@ -1293,9 +1321,9 @@ fn real_main(cli: Cli) -> R {
                 let cfg = ops::set_bucket(&ctx, &id, BucketEdit { name: f.name, order: f.order, color: f.color, symbol: f.symbol, description: f.description, hidden: f.hidden }, false)?;
                 save(&cfg, &out, &format!("updated bucket {}", id))?;
             }
-            BucketsCmd::Rm { id, move_to } => {
+            BucketsCmd::Rm { id, move_to, yes } => {
                 let cfg = ops::remove_bucket(&ctx, &id, move_to.as_deref())?;
-                save(&cfg, &out, &format!("removed bucket {}", id))?;
+                change_config(&ctx, &out, cfg, yes, &format!("removed bucket {}", id))?;
             }
         },
         Cmd::Rules { cmd } => match cmd.unwrap_or(RulesCmd::Ls { bucket: None, tag: None, stack: None, hits: false }) {
@@ -1373,7 +1401,7 @@ fn real_main(cli: Cli) -> R {
                     println!("{}", serde_json::to_string_pretty(&rule).unwrap_or_default());
                 }
             }
-            RulesCmd::Disable { sel } | RulesCmd::Enable { sel } if select_rules(&ctx, &sel).is_empty() => {
+            RulesCmd::Disable { sel } | RulesCmd::Enable { sel, .. } if select_rules(&ctx, &sel).is_empty() => {
                 return Err(CliError::new("not_found", 3, "no rule matches that selection").hint("poo rules ls --tag <tag> shows what a tag selects"));
             }
             RulesCmd::Disable { sel } => {
@@ -1381,20 +1409,20 @@ fn real_main(cli: Cli) -> R {
                 let cfg = ops::toggle_rules(&ctx.cfg, &ids, false);
                 save(&cfg, &out, &format!("disabled {} rule(s): {}", ids.len(), ids.join(", ")))?;
             }
-            RulesCmd::Enable { sel } => {
+            RulesCmd::Enable { sel, yes } => {
                 let ids = select_rules(&ctx, &sel);
                 let cfg = ops::toggle_rules(&ctx.cfg, &ids, true);
-                save(&cfg, &out, &format!("enabled {} rule(s): {}", ids.len(), ids.join(", ")))?;
+                change_config(&ctx, &out, cfg, yes, &format!("enabled {} rule(s): {}", ids.len(), ids.join(", ")))?;
             }
-            RulesCmd::Set { id, values } => {
+            RulesCmd::Set { id, values, yes } => {
                 let cfg = ops::set_rule(&ctx, &id, &values)?;
-                save(&cfg, &out, &format!("updated {}", id))?;
+                change_config(&ctx, &out, cfg, yes, &format!("updated {}", id))?;
             }
-            RulesCmd::Reset { id } => {
+            RulesCmd::Reset { id, yes } => {
                 let mut cfg = ctx.cfg.clone();
                 cfg.rule_overrides.remove(&id);
                 cfg.disabled_rules.retain(|r| r != &id);
-                save(&cfg, &out, &format!("reset {}", id))?;
+                change_config(&ctx, &out, cfg, yes, &format!("reset {}", id))?;
             }
             RulesCmd::Explain { path } => {
                 let r = poo::scan::load_report();
@@ -1456,10 +1484,10 @@ fn real_main(cli: Cli) -> R {
                 }
                 save(&cfg, &out, &format!("disabled mod {}", id))?;
             }
-            ModsCmd::Enable { id } => {
+            ModsCmd::Enable { id, yes } => {
                 let mut cfg = ctx.cfg.clone();
                 cfg.disabled_mods.retain(|m| m != &id);
-                save(&cfg, &out, &format!("enabled mod {}", id))?;
+                change_config(&ctx, &out, cfg, yes, &format!("enabled mod {}", id))?;
             }
             ModsCmd::Docs => print!("{}", poo::agent::MODS_DOCS),
             ModsCmd::Lint { core, base, repo } => contrib_cmd::lint(&ctx, &out, core, base, repo)?,

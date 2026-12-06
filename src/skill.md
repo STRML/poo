@@ -86,11 +86,15 @@ want to read. JSON item lists are large: filter them (`--project`, `--query`, `-
 a bucket) rather than dumping everything. Errors are `{"error":{"kind","message","hint"}}`
 on stderr; follow the hint. Exit codes: 2 usage, 3 not found, 5 needs approval (show the
 user what the message lists, ask, and rerun with `--yes` only after they agree), 8 invalid
-config or mods, 9 busy. Run from a coding agent, `schedule add|enable`, `hooks install`,
-`integration install` and any config change that lets poo clean more or sooner on its own
-(raising a tier, removing from `safety.keep` or `safety.check_first`, adding to
-`safety.disposable`, shortening a window) stop with exit 5 until you pass `--yes`.
-Tightening (keeping more, longer windows) never needs it.
+config or mods, 9 busy. `clean` without `--yes` exits 5 whenever nobody can answer its
+prompt. From a coding agent, these also stop with exit 5 until you pass `--yes`:
+`schedule add|enable`, `hooks install`, `integration install`, and any change that lets
+poo clean more or sooner: lowering a rule's tier or window, widening what it matches,
+turning a rule, mod or guard back on or off, making a project stale, removing from
+`safety.keep`, `safety.check_first` or `scan.exclude`, adding to `safety.disposable`,
+adding a root outside your projects, or turning off a backup (`backup.stash_dirty`,
+`backup.rescue_branches`, `backup.config_files`). Tightening (keeping more, longer
+windows, protecting a project) never needs it.
 
 ```
 poo                         overview: free space, buckets, plan sizes
@@ -126,11 +130,16 @@ MCP: `poo mcp` serves the same as tools (`overview`, `list_items`, `inspect`,
 `plan`, `clean`, `projects`, `catalog`, `configure`, `explain_path`,
 `setup_brief`, `schedules`, `backups`, `growth`, `history`). `catalog` without
 arguments is a summary; pass `bucket`, `tag`, `stack`, `id` or `query` for full rules.
-`plan` and `clean` take a `mode` (safe, in-use, dangerous) and a plan only lists what
-`clean` in that mode would take. `clean` defaults to a dry run and
-answers `needs_approval` for items above the autonomy tier; `schedules` add/enable
-answer with a preview until `approved_by_user`. Pass `approved_by_user: true` only
-after the user saw those exact items and said yes.
+`plan` and `clean` take a `mode` (safe, in-use, dangerous) and the same filters
+(`bucket`, `tier`, `project`, `min_size`); `clean {plan}` with the same filters takes
+what that `plan` listed, though an item that changed since (a new commit, a running
+build) is skipped and says why. A `plan` with `free` that falls short says
+`reached: false` and how much more another mode would free. `clean` defaults to a dry
+run; a dry run lists in `needs_approval` the items that need the user's yes, and a real
+run refuses them until `approved_by_user`. `schedules` add/enable/run, `backups prune`
+and `configure` changes that loosen safety answer `needs_approval` with a preview the
+same way. Pass `approved_by_user: true` only after the user saw that exact preview and
+said yes.
 A clean returns as soon as folders are moved aside; `erasing_bytes` in its result is
 what a background erase is still freeing, so `disk_free_after` catches up seconds later.
 

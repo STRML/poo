@@ -227,6 +227,129 @@ pub fn loosens(old: &Config, new: &Config) -> Vec<String> {
     out
 }
 
+/// `loosens` plus the changes that need the catalog to judge: rule and plan overrides,
+/// re-enabled rules and mods, disabled guards, project policies, scan exclusions and very
+/// broad roots. `cat` is the catalog loaded with `old`, so its rules hold the values in
+/// effect now. Anything not provably a tightening counts as loosening: the agent asks once.
+pub fn loosens_with(old: &Config, new: &Config, cat: &Catalog) -> Vec<String> {
+    use crate::model::{Cost, ProjectPolicy, Tier};
+    let mut out = loosens(old, new);
+    let cost_rank = |c: Cost| match c {
+        Cost::None => 0,
+        Cost::Rebuild => 1,
+        Cost::Redownload => 2,
+        Cost::Data => 3,
+    };
+    // Fields that only label a rule; every other change can widen what it matches or does.
+    const COSMETIC: [&str; 7] = ["id", "name", "description", "recommend", "tags", "stacks", "rebuild"];
+    let ids: std::collections::BTreeSet<&String> = old.rule_overrides.keys().chain(new.rule_overrides.keys()).collect();
+    for id in ids {
+        let (o, n) = (old.rule_overrides.get(id), new.rule_overrides.get(id));
+        let ov = o.map(|x| serde_json::to_value(x).unwrap_or_default()).unwrap_or_default();
+        let nv = n.map(|x| serde_json::to_value(x).unwrap_or_default()).unwrap_or_default();
+        if ov == nv {
+            continue;
+        }
+        let cur = cat.rule(id);
+        let field = |v: &serde_json::Value, k: &str| v.get(k).filter(|x| !x.is_null()).cloned();
+        let keys: std::collections::BTreeSet<String> = [&ov, &nv]
+            .iter()
+            .filter_map(|v| v.as_object())
+            .flat_map(|m| m.keys().cloned())
+            .filter(|k| field(&ov, k) != field(&nv, k) && !COSMETIC.contains(&k.as_str()))
+            .collect();
+        for k in keys {
+            let (Some(nval), Some(r)) = (field(&nv, &k), cur) else {
+                out.push(format!("resets {} on rule {}", k, id));
+                continue;
+            };
+            let num = |x: &serde_json::Value| x.as_u64().unwrap_or(0);
+            let tightens = match k.as_str() {
+                "tier" => match (r.tier, serde_json::from_value::<Tier>(nval.clone()).ok()) {
+                    (_, Some(t)) if matches!(t, Tier::Review | Tier::Protected) => true,
+                    (Some(a), Some(b)) => b.rank() >= a.rank(),
+                    _ => false,
+                },
+                "cost" => serde_json::from_value::<Cost>(nval.clone()).is_ok_and(|c| cost_rank(c) >= cost_rank(r.cost)),
+                "warm_days" => num(&nval) >= r.warm_days as u64,
+                "idle_days" => num(&nval) >= r.idle_days as u64,
+                "min_age_days" => num(&nval) >= r.min_age_days as u64,
+                "min_bytes" => num(&nval) >= r.min_bytes,
+                "report_only" => nval.as_bool() == Some(true),
+                "enabled" => nval.as_bool() == Some(false),
+                _ => false,
+            };
+            if !tightens {
+                out.push(format!("changes {} on rule {} to {}", k, id, nval));
+            }
+        }
+    }
+    for r in old.disabled_rules.iter().filter(|r| !new.disabled_rules.contains(r)) {
+        out.push(format!("turns rule {} back on", r));
+    }
+    for m in old.disabled_mods.iter().filter(|m| !new.disabled_mods.contains(m)) {
+        out.push(format!("turns mod {} back on", m));
+    }
+    for g in new.disabled_guards.iter().filter(|g| !old.disabled_guards.contains(g)) {
+        out.push(format!("turns off guard {}", g));
+    }
+    let pids: std::collections::BTreeSet<&String> = old.plan_overrides.keys().chain(new.plan_overrides.keys()).collect();
+    for id in pids {
+        let strip = |p: Option<&crate::model::PlanSpec>| {
+            let mut v = p.map(|x| serde_json::to_value(x).unwrap_or_default()).unwrap_or_default();
+            if let Some(m) = v.as_object_mut() {
+                for k in ["id", "name", "description", "order"] {
+                    m.remove(k);
+                }
+                m.retain(|_, x| !x.is_null());
+            }
+            v
+        };
+        if strip(old.plan_overrides.get(id)) != strip(new.plan_overrides.get(id)) {
+            out.push(format!("changes what plan {} cleans", id));
+        }
+    }
+    let policy = |c: &Config, p: &str| c.projects.get(p).and_then(|x| x.policy).unwrap_or(ProjectPolicy::Auto);
+    let guarded = |p: ProjectPolicy| match p {
+        ProjectPolicy::Protected => 3,
+        ProjectPolicy::Active => 2,
+        ProjectPolicy::Auto => 1,
+        ProjectPolicy::Stale => 0,
+    };
+    let paths: std::collections::BTreeSet<&String> = old.projects.keys().chain(new.projects.keys()).collect();
+    for p in paths {
+        let (a, b) = (policy(old, p), policy(new, p));
+        if guarded(b) < guarded(a) {
+            out.push(format!("makes {} {}", crate::util::tilde(std::path::Path::new(p)), serde_json::to_value(b).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()));
+        }
+    }
+    for e in old.scan.exclude.iter().filter(|e| !new.scan.exclude.contains(e)) {
+        out.push(format!("stops excluding {}", e));
+    }
+    let home = crate::util::home();
+    for r in new.roots.iter().filter(|r| !old.roots.contains(r)) {
+        let p = crate::util::expand(r);
+        let broad = p.parent().is_none() || p == home || home.starts_with(&p) || !p.starts_with(&home);
+        if broad {
+            out.push(format!("adds {} as a root, which takes in far more than projects", r));
+        }
+    }
+    let (ob, nb) = (&old.backup, &new.backup);
+    for (on, off, what) in [
+        (ob.config_files, nb.config_files, "turns off backups of ignored config files"),
+        (ob.stash_dirty, nb.stash_dirty, "turns off stashing uncommitted work"),
+        (ob.rescue_branches, nb.rescue_branches, "turns off rescue branches"),
+    ] {
+        if on && !off {
+            out.push(what.into());
+        }
+    }
+    if !old.hooks.remove_landed_worktrees && new.hooks.remove_landed_worktrees {
+        out.push("lets the agent hook remove landed worktrees".into());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +403,43 @@ mod tests {
         d.safety.disposable.push("~/scratch".into());
         d.scan.hot_minutes = 10;
         assert_eq!(loosens(&old, &d).len(), 2);
+    }
+
+    #[test]
+    fn agent_changes_that_widen_cleaning_are_detected() {
+        let old = Config::default();
+        let cat = crate::catalog::load(&old);
+        let with = |f: &dyn Fn(&mut Config)| {
+            let mut c = old.clone();
+            f(&mut c);
+            loosens_with(&old, &c, &cat)
+        };
+        let rule = |k: &str, v: &str| {
+            let k = k.to_string();
+            let v = v.to_string();
+            move |c: &mut Config| {
+                let spec: crate::model::RuleSpec = toml::from_str(&format!("{} = {}", k, v)).unwrap();
+                let e = c.rule_overrides.entry("rust.target".into()).or_default();
+                e.id = "rust.target".into();
+                crate::catalog::merge_rule(e, &spec);
+            }
+        };
+        // Tightening or relabelling a rule is fine.
+        assert!(with(&rule("tier", "\"protected\"")).is_empty());
+        assert!(with(&rule("enabled", "false")).is_empty());
+        assert!(with(&rule("name", "\"Mine\"")).is_empty());
+        // Loosening is not.
+        assert!(!with(&rule("tier", "\"junk\"")).is_empty());
+        assert!(!with(&rule("warm_days", "0")).is_empty());
+        assert!(!with(&rule("names", "[\"src\"]")).is_empty());
+        assert!(!with(&|c| c.disabled_guards.push("git".into())).is_empty());
+        assert!(!with(&|c| c.roots.push("/".into())).is_empty());
+        assert!(!with(&|c| c.backup.rescue_branches = false).is_empty());
+        assert!(!with(&|c| c.backup.stash_dirty = false).is_empty());
+        assert!(!with(&|c| c.hooks.remove_landed_worktrees = true).is_empty());
+        let mut d = old.clone();
+        d.disabled_rules.push("rust.target".into());
+        assert!(loosens_with(&old, &d, &cat).is_empty());
+        assert!(!loosens_with(&d, &old, &cat).is_empty());
     }
 }

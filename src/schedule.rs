@@ -233,6 +233,44 @@ pub fn agent_loaded() -> bool {
     crate::util::run_capture(&["launchctl", "print", &format!("gui/{}/{}", uid(), LABEL)], 5).is_some()
 }
 
+const HOME_VARS: [&str; 5] = ["POO_HOME", "POO_CONFIG_DIR", "POO_STATE_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME"];
+
+/// The variables that pick which config and state a poo run uses.
+fn home_vars() -> Vec<(&'static str, String)> {
+    HOME_VARS.iter().filter_map(|v| std::env::var(v).ok().map(|x| (*v, x))).collect()
+}
+
+/// The same variables as written into an installed agent's plist.
+fn plist_home_vars(text: &str) -> Vec<(&'static str, String)> {
+    HOME_VARS
+        .iter()
+        .filter_map(|v| {
+            let key = format!("<key>{}</key><string>", v);
+            let rest = &text[text.find(&key)? + key.len()..];
+            let val = &rest[..rest.find("</string>")?];
+            Some((*v, val.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")))
+        })
+        .collect()
+}
+
+/// There is one scheduler agent per user. A run with another config (a test sandbox under
+/// POO_HOME, say) must not replace or remove the agent the real config installed, nor
+/// install one that would clean the real disk on a throwaway config.
+fn agent_conflict() -> Option<String> {
+    let ours = home_vars();
+    if let Ok(text) = std::fs::read_to_string(plist_path()) {
+        if plist_home_vars(&text) != ours {
+            return Some("the scheduler agent belongs to another poo config; not touched (run `poo schedule install` to take it over)".into());
+        }
+    }
+    let tmp = std::env::temp_dir();
+    let throwaway = ours.iter().any(|(_, v)| {
+        let p = std::path::Path::new(v);
+        p.starts_with(&tmp) || p.starts_with("/tmp") || p.starts_with("/private/tmp") || p.starts_with("/private/var/folders")
+    });
+    throwaway.then(|| "config lives in a temporary folder; launchd agent not touched".into())
+}
+
 /// Installs (or refreshes) the launchd agent that runs `poo schedule tick`.
 pub fn install_agent() -> Result<PathBuf> {
     if crate::clean::read_only() {
@@ -245,10 +283,8 @@ pub fn install_agent() -> Result<PathBuf> {
     let path = format!("{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", path);
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let mut env = format!("<key>PATH</key><string>{}</string><key>HOME</key><string>{}</string>", esc(&path), esc(&crate::util::home().to_string_lossy()));
-    for var in ["POO_HOME", "POO_CONFIG_DIR", "POO_STATE_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME"] {
-        if let Ok(v) = std::env::var(var) {
-            env.push_str(&format!("<key>{}</key><string>{}</string>", var, esc(&v)));
-        }
+    for (var, v) in home_vars() {
+        env.push_str(&format!("<key>{}</key><string>{}</string>", var, esc(&v)));
     }
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -304,6 +340,9 @@ pub fn sync_agent(cfg: &Config) -> Result<Option<String>> {
     }
     if std::env::var_os("POO_NO_LAUNCHD").is_some() {
         return Ok(Some("POO_NO_LAUNCHD set; launchd agent not touched".into()));
+    }
+    if let Some(why) = agent_conflict() {
+        return Ok(Some(why));
     }
     let any = cfg.schedule.iter().any(|s| s.enabled);
     if any {

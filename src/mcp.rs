@@ -31,7 +31,7 @@ fn tools() -> Value {
     list_props["limit"] = json!({"type": "integer", "default": 25, "description": "Most items to return, biggest first unless sort says otherwise"});
     let mut plan_props = filter_props.clone();
     plan_props["plan"] = json!({"type": "string", "description": "quick, stale, deep or emergency (plans are configurable)"});
-    plan_props["free"] = json!({"type": "string", "description": "Target to free, e.g. 30G. Makes the plan pick least-regret items until reached."});
+    plan_props["free"] = json!({"type": "string", "description": "Target to free, decimal, e.g. 30G. Picks least-regret items until reached. For \"free N GB\", use plan emergency."});
     plan_props["mode"] = json!({"type": "string", "enum": ["safe", "in-use", "dangerous"], "default": "safe", "description": "Preview what clean would take in this mode; items it would refuse are left out."});
     let tools = json!([
         {"name": "overview", "description": "Disk usage, buckets with tier breakdown, plan sizes and the biggest items. Uses the cached scan when fresh.",
@@ -44,9 +44,11 @@ fn tools() -> Value {
          "inputSchema": {"type": "object", "properties": plan_props, "required": ["plan"]}},
         {"name": "clean", "description": "Clean items by id, or a plan. Dry run unless dry_run is false. Items above the user's autonomy tier need approved_by_user after the user approved them.",
          "inputSchema": {"type": "object", "properties": {
-            "ids": {"type": "array", "items": {"type": "string"}},
-            "plan": {"type": "string"},
-            "free": {"type": "string", "description": "With plan: target size"},
+            "ids": {"type": "array", "items": {"type": "string"}, "description": "Item ids, or exact item paths"},
+            "plan": {"type": "string", "description": "Instead of ids: a plan; takes the same filters as the plan tool"},
+            "free": {"type": "string", "description": "With plan: target size, decimal (20G = 20,000,000,000 bytes)"},
+            "bucket": filter_props["bucket"], "group": filter_props["group"], "tier": filter_props["tier"],
+            "project": filter_props["project"], "min_size": filter_props["min_size"], "query": filter_props["query"],
             "dry_run": {"type": "boolean", "default": true},
             "approved_by_user": {"type": "boolean", "default": false, "description": "Only after the user explicitly approved these items"},
             "mode": {"type": "string", "enum": ["safe", "in-use", "dangerous"], "default": "safe", "description": "in-use: also things in use (recent, agent open, uncommitted work which poo stashes first, check-first items). dangerous: also protected things (running builds, data, system paths, detached commits). Both need approved_by_user and the user's explicit OK for that mode."}
@@ -76,7 +78,7 @@ fn tools() -> Value {
          }, "required": ["action"]}},
         {"name": "setup_brief", "description": "A brief for configuring poo to this user's workflows: machine, space, projects, duplication, everything poo knows, questions to ask and commands to apply.",
          "inputSchema": {"type": "object", "properties": {}}},
-        {"name": "schedules", "description": "Routine cleanups run by a launchd agent (standard mode only, rescan first). Actions: list, presets, add (preset, or id with plan+every; optional at HH:MM, when_free_below, target_free, max_bytes, buckets, exclude_buckets, tags, exclude_tags), remove, enable, disable, run (id, dry_run). add and enable return a preview of what the schedule would clean until you pass approved_by_user: true, which you may only do after showing that preview to the user and getting a yes, even when they asked for the schedule.",
+        {"name": "schedules", "description": "Routine cleanups run by a launchd agent (standard mode only, rescan first). Actions: list, presets, add (preset, or id with plan+every; optional at HH:MM, when_free_below, target_free, max_bytes, buckets, exclude_buckets, tags, exclude_tags), remove, enable, disable, run (id, dry_run). add, enable and a real run return a preview of what the schedule would clean until you pass approved_by_user: true, which you may only do after showing that preview to the user and getting a yes, even when they asked for the schedule.",
          "inputSchema": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["list", "presets", "add", "remove", "enable", "disable", "run"]},
             "id": {"type": "string"}, "preset": {"type": "string"}, "plan": {"type": "string"},
@@ -85,13 +87,14 @@ fn tools() -> Value {
             "buckets": {"type": "array", "items": {"type": "string"}}, "exclude_buckets": {"type": "array", "items": {"type": "string"}},
             "tags": {"type": "array", "items": {"type": "string"}}, "exclude_tags": {"type": "array", "items": {"type": "string"}},
             "dry_run": {"type": "boolean", "default": true},
-            "approved_by_user": {"type": "boolean", "default": false, "description": "For add and enable: only after the user saw the preview and said yes"}
+            "approved_by_user": {"type": "boolean", "default": false, "description": "For add, enable, and run with dry_run false: only after the user saw the preview and said yes"}
          }, "required": ["action"]}},
-        {"name": "backups", "description": "What poo saved before cleaning (copies of small ignored files, stashes of uncommitted work, rescue branches). Actions: list, prune (ids or older_than_days; permanent, ask the user first), restore (id; copies files back without overwriting).",
+        {"name": "backups", "description": "What poo saved before cleaning (copies of small ignored files, stashes of uncommitted work, rescue branches). Actions: list, prune (ids or older_than_days; permanent: dry_run false returns the list and needs_approval until you pass approved_by_user: true after the user agreed), restore (id; copies files back without overwriting).",
          "inputSchema": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["list", "prune", "restore"]},
             "ids": {"type": "array", "items": {"type": "string"}}, "older_than_days": {"type": "integer"},
-            "id": {"type": "string"}, "dry_run": {"type": "boolean", "default": true}
+            "id": {"type": "string"}, "dry_run": {"type": "boolean", "default": true},
+            "approved_by_user": {"type": "boolean", "default": false, "description": "For prune with dry_run false: only after the user saw what will be pruned and said yes"}
          }, "required": ["action"]}},
         {"name": "growth", "description": "What grew since a point in time (per bucket and group), unusual growth such as a cache that grew many GB today, and a free-space forecast (days until full). Read-only.",
          "inputSchema": {"type": "object", "properties": {"since": {"type": "string", "description": "24h, 7d (default), 2w"}}}},
@@ -135,15 +138,41 @@ fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(|x| x.as_str()).map(String::from)
 }
 
-fn filter_from(a: &Value) -> Filter {
-    Filter {
-        bucket: s(a, "bucket"),
+/// Filters from tool arguments. A bucket, tier or size that does not parse is a usage error
+/// naming the valid values, never a silent "match everything".
+fn filter_from(ctx: &Ctx, a: &Value) -> Result<Filter> {
+    let bucket = s(a, "bucket");
+    if let Some(b) = &bucket {
+        if ctx.cat.bucket(b).is_none() {
+            let ids: Vec<&str> = ctx.cat.buckets.iter().map(|b| b.id.as_str()).collect();
+            return Err(anyhow!("unknown bucket `{}`; buckets: {}", b, ids.join(", ")));
+        }
+    }
+    let tier = match s(a, "tier") {
+        Some(t) => Some(Tier::parse(&t).ok_or_else(|| {
+            anyhow!("unknown tier `{}`; tiers: {}", t, Tier::all().iter().map(|t| t.as_str()).collect::<Vec<_>>().join(", "))
+        })?),
+        None => None,
+    };
+    Ok(Filter {
+        bucket,
         group: s(a, "group"),
-        project: s(a, "project").map(|p| crate::util::expand(&p).to_string_lossy().to_string()),
-        tier: s(a, "tier").and_then(|t| Tier::parse(&t)),
-        min_bytes: s(a, "min_size").and_then(|m| parse_bytes(&m)).unwrap_or(0),
+        project: s(a, "project").map(|p| {
+            let e = crate::util::expand(&p);
+            std::fs::canonicalize(&e).unwrap_or(e).to_string_lossy().to_string()
+        }),
+        tier,
+        min_bytes: size_arg(a, "min_size")?.unwrap_or(0),
         query: s(a, "query"),
         ..Default::default()
+    })
+}
+
+/// A size argument like 500M or 20G (decimal: 20G is 20,000,000,000 bytes).
+fn size_arg(a: &Value, k: &str) -> Result<Option<u64>> {
+    match s(a, k) {
+        Some(v) => parse_bytes(&v).map(Some).ok_or_else(|| anyhow!("bad size `{}` for {}: use a number with K, M, G or T, like 500M or 20G", v, k)),
+        None => Ok(None),
     }
 }
 
@@ -192,6 +221,22 @@ fn mcp_wording(mut v: Value) -> Value {
     v
 }
 
+/// `needs_approval: {count, bytes, ids}` for items above the agent's autonomy tier: the run
+/// takes them only with approved_by_user, after the user agreed to those exact items.
+fn approval_summary(ctx: &Ctx, v: &mut Value, items: &[crate::model::Item]) {
+    let limit = ctx.cfg.agents.auto_clean_max_tier;
+    let needs: Vec<&crate::model::Item> = items.iter().filter(|i| i.tier.rank() > limit.rank()).collect();
+    if needs.is_empty() {
+        return;
+    }
+    v["needs_approval"] = json!({
+        "count": needs.len(),
+        "bytes": needs.iter().map(|i| i.bytes).sum::<u64>(),
+        "ids": needs.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        "why": format!("above the autonomy tier `{}`; show them to the user and pass approved_by_user: true only after they agree", limit.as_str()),
+    });
+}
+
 fn mode_from(a: &Value) -> RiskLevel {
     match s(a, "mode").as_deref() {
         Some("in-use") | Some("force") => RiskLevel::Force,
@@ -231,7 +276,7 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
             let r = ops::report(ctx, false, ScanOptions::default())?;
             let limit = a.get("limit").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
             let sort = s(a, "sort").unwrap_or_else(|| "size".into());
-            let f = filter_from(a);
+            let f = filter_from(ctx, a)?;
             let all = ops::list(&r, &f, &sort, 0);
             let total: u64 = all.iter().map(|i| i.bytes).sum();
             let shown = lean(all.iter().take(limit).copied());
@@ -251,10 +296,29 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
         "plan" => {
             let r = ops::report(ctx, false, ScanOptions::default())?;
             let id = s(a, "plan").ok_or_else(|| anyhow!("plan is required"))?;
-            let target = s(a, "free").and_then(|f| parse_bytes(&f));
-            let p = ops::make_plan(ctx, &r, &id, target, &filter_from(a), Admission::mode(mode_from(a)))?;
-            Ok(json!({"plan": p.plan, "name": p.name, "bytes": p.bytes, "count": p.count, "target_bytes": p.target_bytes,
-                      "items": lean(&p.items)}))
+            let target = size_arg(a, "free")?;
+            let filter = filter_from(ctx, a)?;
+            let mode = mode_from(a);
+            let p = ops::make_plan(ctx, &r, &id, target, &filter, Admission::mode(mode))?;
+            let mut v = json!({"plan": p.plan, "name": p.name, "bytes": p.bytes, "count": p.count, "target_bytes": p.target_bytes,
+                      "items": lean(&p.items)});
+            approval_summary(ctx, &mut v, &p.items);
+            if let Some(t) = target.filter(|t| p.bytes < *t) {
+                v["reached"] = json!(false);
+                v["short_by_bytes"] = json!(t - p.bytes);
+                let mut next = format!("Only {} of {} can be freed in this mode.", crate::util::bytes(p.bytes), crate::util::bytes(t));
+                if mode == RiskLevel::Standard {
+                    if let Ok(more) = ops::make_plan(ctx, &r, &id, target, &filter, Admission::mode(RiskLevel::Force)) {
+                        if more.bytes > p.bytes {
+                            next.push_str(&format!(" mode \"in-use\" would free {}; ask the user before using it.", crate::util::bytes(more.bytes)));
+                        }
+                    }
+                }
+                v["next"] = json!(next);
+            } else if target.is_some() {
+                v["reached"] = json!(true);
+            }
+            Ok(v)
         }
         "clean" => {
             let id_keys: Option<Vec<String>> =
@@ -272,9 +336,10 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
             let items = if let Some(keys) = &id_keys {
                 ops::resolve_ids(&r, keys)?
             } else if let Some(p) = s(a, "plan") {
-                let target = s(a, "free").and_then(|f| parse_bytes(&f));
+                let target = size_arg(a, "free")?;
+                // The same filters `plan` takes, so a clean never takes more than its preview.
                 // Items above the autonomy tier stay in, so they can be shown for approval.
-                ops::make_plan(ctx, &r, &p, target, &Filter::default(), Admission::mode(mode))?.items
+                ops::make_plan(ctx, &r, &p, target, &filter_from(ctx, a)?, Admission::mode(mode))?.items
             } else {
                 return Err(anyhow!("pass ids or plan"));
             };
@@ -287,9 +352,12 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
                     "items": lean(needs.iter().copied()),
                 }));
             }
+            // A dry run previews what the approved run would do, so its reasons never point at a
+            // mode the items don't need; which items need approval is listed separately.
+            let as_approved = approved || dry;
             let mut opts = CleanOptions::from_config(&ctx.cfg, mode, dry, "mcp");
-            opts.max_tier = Some(if approved { Tier::Warm } else { limit });
-            opts.unattended = !approved;
+            opts.max_tier = Some(if as_approved { Tier::Warm } else { limit });
+            opts.unattended = !as_approved;
             // Waits a minute for another clean (the low-disk guard, the app) before giving up.
             let _lock = if dry {
                 None
@@ -306,7 +374,11 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
             if !dry {
                 ops::forget_cleaned(ctx, &mut r, &res);
             }
-            Ok(mcp_wording(serde_json::to_value(res)?))
+            let mut v = mcp_wording(serde_json::to_value(res)?);
+            if dry && !approved {
+                approval_summary(ctx, &mut v, &items);
+            }
+            Ok(v)
         }
         "projects" => {
             let r = ops::report(ctx, false, ScanOptions::default())?;
@@ -370,13 +442,13 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
                 _ => return Err(anyhow!("unknown action `{}`", action)),
             };
             ops::check_config(&ctx.cfg, &cfg, &ctx.cat)?;
-            let loosened = crate::safety::loosens(&ctx.cfg, &cfg);
+            let loosened = crate::safety::loosens_with(&ctx.cfg, &cfg, &ctx.cat);
             if !loosened.is_empty() && !a.get("approved_by_user").and_then(|x| x.as_bool()).unwrap_or(false) {
                 return Ok(json!({"status": "needs_approval", "message": format!("Not changed. This {} and lets poo clean more without asking; call again with approved_by_user: true after the user agrees.", loosened.join(", "))}));
             }
             cfg.save()?;
             ctx.reload()?;
-            Ok(json!({"ok": true, "note": ops::retier_hint(), "errors": ctx.cat.errors}))
+            Ok(json!({"ok": true, "note": "Saved. Items are re-tiered at the next scan; call overview with rescan: true to see the effect now.", "errors": ctx.cat.errors}))
         }
         "setup_brief" => {
             let r = ops::report(ctx, false, ScanOptions::default())?;
@@ -394,6 +466,11 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
                     let ids: Vec<String> = a.get("ids").and_then(|v| v.as_array()).map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
                     let days = a.get("older_than_days").and_then(|v| v.as_u64()).map(|d| d as u32);
                     let dry = a.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let approved = a.get("approved_by_user").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if !dry && !approved {
+                        let preview = serde_json::to_value(crate::backup::prune(&ids, days, false, true))?;
+                        return Ok(json!({"status": "needs_approval", "message": "Not pruned. Backups are the only copy of what poo saved before cleaning, and pruning is permanent. Show the user this list and call again with approved_by_user: true once they agree.", "would_prune": preview}));
+                    }
                     Ok(serde_json::to_value(crate::backup::prune(&ids, days, false, dry))?)
                 }
                 "restore" => {
@@ -521,6 +598,10 @@ fn schedules_tool(ctx: &mut Ctx, a: &Value) -> Result<Value> {
             let id = s(a, "id").ok_or_else(|| anyhow!("id is required"))?;
             let x = ctx.cfg.schedule.iter().find(|y| y.id == id).cloned().ok_or_else(|| anyhow!("no schedule `{}`", id))?;
             let dry = a.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+            if !dry && !approved {
+                let preview = serde_json::to_value(sch::run(ctx, &x, true)?)?;
+                return Ok(json!({"status": "needs_approval", "message": format!("Not run. Running schedule {} now deletes what it lists below; call again with approved_by_user: true after the user agrees.", x.id), "would_clean": preview}));
+            }
             Ok(serde_json::to_value(sch::run(ctx, &x, dry)?)?)
         }
         _ => Err(anyhow!("unknown action `{}`", action)),
@@ -556,12 +637,16 @@ fn error_json(msg: &str) -> Value {
         ("invalid_config", "show the user the error, then fix the TOML in config.toml or move it aside; poo retries loading it on every call")
     } else if msg.starts_with("unknown tool") {
         ("usage", "call tools/list for the current tools and their inputs")
-    } else if msg.contains("is required") || msg.starts_with("unknown") || msg.starts_with("pass ") {
+    } else if msg.contains("is required") || msg.starts_with("unknown") || msg.starts_with("pass ") || msg.starts_with("bad size") {
         ("usage", "check this tool's inputSchema")
     } else {
         ("error", "")
     };
-    json!({"error": {"kind": kind, "message": msg, "hint": if hint.is_empty() { Value::Null } else { json!(hint) }}})
+    let mut e = json!({"kind": kind, "message": msg});
+    if !hint.is_empty() {
+        e["hint"] = json!(hint);
+    }
+    json!({"error": e})
 }
 
 pub fn serve() -> Result<()> {
