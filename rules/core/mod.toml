@@ -193,7 +193,10 @@ agent = "container-use"
 [[guard]]
 id = "core.build-processes"
 kind = "process"
-description = "Skip items whose project has a running build tool or coding agent (xcodebuild, cargo, node, claude, codex...)."
+# Running builds (xcodebuild, cargo, gradle...) are always checked, whatever guards say. Coding
+# agents, editors and shells (claude, codex...) keep worktrees and in-use items unless
+# --include-in-use. This guard adds nothing until a mod lists process names here.
+description = "Skip items whose project runs one of these processes (none by default; running builds are always checked, and agents open in a worktree keep it unless --include-in-use)."
 names = []
 
 # ---------------------------------------------------------------------------

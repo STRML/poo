@@ -35,6 +35,8 @@ pub struct CleanOptions {
     /// Nobody picked these items (an agent without the user's approval): check-first
     /// items are refused, as they are for schedules and hooks.
     pub unattended: bool,
+    /// `scan.hot_minutes`: a worktree with git activity this recent is in use.
+    pub hot_minutes: u64,
 }
 
 impl Default for CleanOptions {
@@ -49,6 +51,7 @@ impl Default for CleanOptions {
             background_delete: false,
             safety: Default::default(),
             unattended: false,
+            hot_minutes: 60,
         }
     }
 }
@@ -66,6 +69,7 @@ impl CleanOptions {
             background_delete: true,
             safety: std::sync::Arc::new(crate::safety::Safety::new(&cfg.safety)),
             unattended: false,
+            hot_minutes: cfg.scan.hot_minutes as u64,
         }
     }
 }
@@ -666,9 +670,28 @@ fn unreachable_head(item: &Item) -> Result<Option<String>, String> {
 /// What a worktree holds now that removing it would lose for good, whatever the report said:
 /// checkouts inside it (a clone in vendor/, an agent's worktree, a submodule) go with it, and
 /// poo cannot stash or rescue their work. Refused below danger mode; warnings in it.
-fn worktree_admit(item: &Item, opts: &CleanOptions) -> Result<Vec<String>, String> {
+fn worktree_admit(item: &Item, opts: &CleanOptions, procs_list: &[Proc]) -> Result<Vec<String>, String> {
     let mode = opts.mode;
     let mut warnings = vec![];
+    // In use since the scan: an agent, editor or shell opened in it, or a commit, checkout
+    // or rebase in the last scan.hot_minutes. Same level as the scan's risks.
+    let wt = Path::new(&item.path);
+    let present = procs::presence_inside(procs_list, wt);
+    if !present.is_empty() {
+        let e = format!("{} is open here; cleaning costs it a rebuild", present.join(", "));
+        if mode < RiskLevel::Force {
+            return Err(format!("{} (needs --include-in-use)", e));
+        }
+        warnings.push(format!("agent-active: {}", e));
+    }
+    let hot_secs = opts.hot_minutes as i64 * 60;
+    if let Some(t) = git::last_activity(wt).filter(|t| now() - t < hot_secs) {
+        let e = format!("git activity here {}", crate::util::age(t));
+        if mode < RiskLevel::Force {
+            return Err(format!("{} (needs --include-in-use)", e));
+        }
+        warnings.push(format!("recent: {}", e));
+    }
     if unreachable_head(item)?.is_some() && !opts.backup.rescue_branches {
         if mode < RiskLevel::Danger {
             return Err("detached commits on no branch, and backup.rescue_branches is off (needs --dangerously-include-protected, which loses them)".into());
@@ -1057,8 +1080,17 @@ pub fn admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &[Proc
         }
         warnings.push(e);
     }
+    // An app the rule names, started since the scan: same level as the scan's risk.
+    let running_app = cat.rule(&item.rule).and_then(|r| r.running_apps.iter().find(|a| procs_list.iter().any(|p| &p.name == *a)));
+    if let Some(app) = running_app {
+        let e = format!("{} is open and may rewrite or crash on a missing cache", app);
+        if opts.mode < RiskLevel::Danger {
+            return Err(format!("{} (needs --dangerously-include-protected)", e));
+        }
+        warnings.push(format!("app-running: {}", e));
+    }
     if item.action.kind == ActionKind::WorktreeRemove {
-        warnings.extend(worktree_admit(item, opts)?);
+        warnings.extend(worktree_admit(item, opts, procs_list)?);
     }
     Ok(warnings)
 }
