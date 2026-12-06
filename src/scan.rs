@@ -1441,7 +1441,7 @@ fn build_report(
     for (tool, stack) in [
         ("xcrun", "xcode"), ("docker", "docker"), ("brew", "homebrew"), ("cargo", "rust"), ("node", "node"),
         ("bun", "bun"), ("python3", "python"), ("ruby", "ruby"), ("go", "go"), ("java", "jvm"),
-        ("flutter", "flutter"), ("dotnet", "dotnet"), ("claude", "claude"), ("codex", "codex"), ("ollama", "ollama"),
+        ("flutter", "flutter"), ("dotnet", "dotnet"), ("claude", "claude"), ("codex", "codex"), ("agy", "antigravity"), ("ollama", "ollama"),
     ] {
         // macOS ships stubs in /usr/bin (ruby, java, python3) that say nothing about the user.
         if crate::util::which(tool).map_or(false, |p| !p.starts_with("/usr/bin") && !p.starts_with("/bin")) {

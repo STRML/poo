@@ -147,6 +147,10 @@ path = "~/.claude/worktrees"
 agent = "claude"
 
 [[worktree_home]]
+path = "~/.gemini/antigravity-cli/worktrees"
+agent = "agy"
+
+[[worktree_home]]
 path = "~/conductor/workspaces"
 agent = "conductor"
 
@@ -413,6 +417,14 @@ kind = "url"
 url = "cursor://anysphere.cursor-deeplink/prompt?text={prompt}"
 detect_app = ["Cursor.app"]
 order = 30
+
+[[launcher]]
+id = "agy"
+name = "Antigravity CLI"
+kind = "terminal"
+command = ["agy", "-i", "{prompt}"]
+detect = ["agy"]
+order = 35
 
 [[launcher]]
 id = "gemini"

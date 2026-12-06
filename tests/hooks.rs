@@ -67,6 +67,28 @@ fn hook_waits_for_a_running_clean() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(log.contains("new work arrived while waiting; left alone"), "{}", log);
     assert!(wt2.join("node_modules").exists(), "the hook cleaned a worktree whose work has not landed: {}", log);
+
+    // Antigravity CLI Stop hook must emit valid `{}` JSON on stdout and skip when `fullyIdle: false`.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_poo"))
+        .args(["hook", "agent-done", "--agent", "agy"])
+        .env("HOME", &home)
+        .env("POO_HOME", home.join(".poo"))
+        .env("POO_NO_UPDATE_CHECK", "1")
+        .env("POO_NO_TELEMETRY", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let payload = format!("{{\"cwd\":\"{}\",\"fullyIdle\":false}}", wt2.display());
+        child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
+
     let _ = std::fs::remove_dir_all(&home);
 }
 

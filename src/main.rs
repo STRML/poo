@@ -597,7 +597,7 @@ enum BackupsCmd {
 #[derive(Subcommand)]
 enum HooksCmd {
     Status,
-    /// claude, codex or all
+    /// claude, codex, agy or all
     Install {
         agent: String,
         /// Confirm a change asked for by a coding agent (agents must ask the user first).
@@ -700,7 +700,7 @@ enum IntegrationCmd {
     Status,
     /// Install the skill and MCP server into a coding agent.
     Install {
-        /// claude, codex, cursor, opencode, gemini, windsurf, claude-desktop, agents (shared
+        /// claude, codex, agy, cursor, opencode, gemini, windsurf, claude-desktop, agents (shared
         /// ~/.agents skills folder), or all (every agent found).
         agent: String,
         /// Only the skill (how agents should use poo), no MCP server.
@@ -1962,11 +1962,11 @@ fn real_main(cli: Cli) -> R {
                         println!("{:<8} {:<9} {:<13} {}", t.id, if t.detected { "found" } else { "-" }, if t.installed { "installed" } else { "not installed" }, t.file);
                     }
                     println!("\nWhen an agent finishes in a worktree: {} (hooks.on_agent_done: landed | always | off)", ctx.cfg.hooks.on_agent_done);
-                    println!("Hooks are off until you run `poo hooks install claude|codex|all`.");
+                    println!("Hooks are off until you run `poo hooks install claude|codex|agy|all`.");
                 }
             }
             HooksCmd::Install { agent, yes } => {
-                check_id("agent", &agent, &["claude", "codex", "all"])?;
+                check_id("agent", &agent, &["claude", "codex", "agy", "all"])?;
                 agent_gate(yes, format!("installing the {} hook makes poo clean a worktree's build output whenever that agent finishes there", agent))?;
                 let ids: Vec<&str> = if agent == "all" { poo::hooks::status().iter().filter(|t| t.detected).map(|t| t.id).collect() } else { vec![agent.as_str()] };
                 let mut done = vec![];
@@ -1976,8 +1976,8 @@ fn real_main(cli: Cli) -> R {
                 if out.json { emit(&out, &json!({"done": done})); } else { for d in done { println!("{}", d); } }
             }
             HooksCmd::Uninstall { agent } => {
-                check_id("agent", &agent, &["claude", "codex", "all"])?;
-                let ids: Vec<&str> = if agent == "all" { vec!["claude", "codex"] } else { vec![agent.as_str()] };
+                check_id("agent", &agent, &["claude", "codex", "agy", "all"])?;
+                let ids: Vec<&str> = if agent == "all" { vec!["claude", "codex", "agy"] } else { vec![agent.as_str()] };
                 let mut done = vec![];
                 for id in ids {
                     done.push(poo::hooks::uninstall(id).map_err(|e| CliError::new("hooks", 1, format!("{:#}", e)))?);
@@ -2013,7 +2013,7 @@ fn real_main(cli: Cli) -> R {
         Cmd::Doctor => {
             let (roots, detected) = ctx.cfg.effective_roots();
             let st = poo::agent::status();
-            let tools: std::collections::BTreeMap<String, bool> = ["git", "xcrun", "docker", "brew", "claude", "codex"]
+            let tools: std::collections::BTreeMap<String, bool> = ["git", "xcrun", "docker", "brew", "claude", "codex", "agy"]
                 .iter()
                 .map(|t| (t.to_string(), poo::util::which(t).is_some()))
                 .collect();

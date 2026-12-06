@@ -22,6 +22,8 @@ pub fn agent_context() -> Option<String> {
         Some("claude".into())
     } else if set("CODEX_THREAD_ID") || set("CODEX_SANDBOX") {
         Some("codex".into())
+    } else if set("ANTIGRAVITY_AGENT") || set("ANTIGRAVITY_CONVERSATION_ID") {
+        Some("agy".into())
     } else if let Ok(v) = std::env::var("AI_AGENT") {
         (!v.is_empty()).then_some(v)
     } else {
@@ -83,10 +85,12 @@ enum McpKind {
 fn specs() -> Vec<Spec> {
     let claude = env_dir("CLAUDE_CONFIG_DIR", ".claude");
     let codex = env_dir("CODEX_HOME", ".codex");
+    let agy = env_dir("ANTIGRAVITY_APP_DATA_DIR", ".gemini/antigravity-cli");
     let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config"));
     vec![
         Spec { id: "claude", name: "Claude Code", bin: "claude", dir: claude.clone(), skill_dir: Some(claude.join("skills/poo")), mcp: McpKind::ClaudeCli },
         Spec { id: "codex", name: "Codex", bin: "codex", dir: codex.clone(), skill_dir: Some(codex.join("skills/poo")), mcp: McpKind::CodexToml(codex.join("config.toml")) },
+        Spec { id: "agy", name: "Antigravity CLI", bin: "agy", dir: agy, skill_dir: Some(home().join(".gemini/config/skills/poo")), mcp: McpKind::JsonServers(home().join(".gemini/config/mcp_config.json")) },
         Spec { id: "cursor", name: "Cursor", bin: "cursor-agent", dir: home().join(".cursor"), skill_dir: Some(home().join(".cursor/skills/poo")), mcp: McpKind::JsonServers(home().join(".cursor/mcp.json")) },
         Spec { id: "opencode", name: "OpenCode", bin: "opencode", dir: xdg.join("opencode"), skill_dir: Some(xdg.join("opencode/skills/poo")), mcp: McpKind::OpenCode(xdg.join("opencode/opencode.json")) },
         Spec { id: "gemini", name: "Gemini CLI", bin: "gemini", dir: home().join(".gemini"), skill_dir: None, mcp: McpKind::JsonServers(home().join(".gemini/settings.json")) },
@@ -444,7 +448,7 @@ pub fn setup_brief(cfg: &Config, cat: &Catalog, r: &Report) -> String {
         "Autonomy: may you clean junk and cold items without asking each time (`agents.auto_clean_max_tier = cold`), also idle, only junk, or nothing?",
         "Concurrency: how many checkouts of the same repo do they actively build at once? Set `scan.keep_recent_checkouts` (default 2) and `scan.idle_hours` (default 6).",
         "Routine cleanups: offer `poo schedule add nightly` (clean what nothing uses at 03:30) and `poo schedule add guard` (free space automatically when below 10%). Only add one after the user says yes to that schedule.",
-        "Agent hooks: offer `poo hooks install claude|codex` (clean a worktree's build output when an agent finishes there). They edit the agent's own settings, so install only after the user says yes.",
+        "Agent hooks: offer `poo hooks install claude|codex|agy` (clean a worktree's build output when an agent finishes there). They edit the agent's own settings, so install only after the user says yes.",
         "Packs: are there stacks or apps they never want touched, or extra ones to turn on? `poo rules ls --hits` shows what matched; `poo rules disable --tag <t>` turns a pack off.",
         "Buckets: does the default grouping match how they think? Rename, merge, reorder or hide buckets.",
         "Unexplained and unmatched space: the folders above, `poo ls other` and `poo suggest` are space poo cannot act on yet. Also look at their own setup for what no rule names: custom build folders from their build scripts (Makefile, package.json scripts, CI config, .gitignore entries), per-project caches, tool homes in ~/, in-repo datasets and generated code. Write a mod for these in ~/.config/poo/mods/<user>/ so poo matches them, with the right cost, stacks and `running_apps`; with their OK, share the generic ones with `poo mods submit`.",
