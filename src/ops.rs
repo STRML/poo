@@ -39,6 +39,11 @@ pub fn report(ctx: &Ctx, rescan: bool, opts: ScanOptions) -> Result<Report> {
             return Ok(cached.unwrap());
         }
     }
+    // One scan at a time; one that finished while this waited serves.
+    let _lock = match scan::scan_turn(scan::reusable(&opts)) {
+        scan::ScanTurn::Done(r) => return Ok(r),
+        scan::ScanTurn::Go(lock) => lock,
+    };
     let r = if opts.full {
         scan::scan(&ctx.cfg, &ctx.cat, &opts)
     } else if let Some(r) = scan::scan_incremental(&ctx.cfg, &ctx.cat, &opts) {

@@ -105,13 +105,21 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
 /// Updates and saves the report; returns the item paths outside dev folders worth watching.
 fn update(ctx: &Ctx, o: &WatchOptions, _changed: usize) -> HashSet<PathBuf> {
     let t = Instant::now();
-    let (r, incremental) = match scan::scan_incremental(&ctx.cfg, &ctx.cat, &ScanOptions::default()) {
-        Some(r) => (r, true),
-        None => (scan::scan(&ctx.cfg, &ctx.cat, &ScanOptions::default()), false),
+    // One scan at a time: a scan the app or a schedule ran meanwhile serves.
+    let (r, incremental, lock) = match scan::scan_turn(true) {
+        scan::ScanTurn::Done(r) => (r, true, None),
+        scan::ScanTurn::Go(lock) => {
+            let (r, incremental) = match scan::scan_incremental(&ctx.cfg, &ctx.cat, &ScanOptions::default()) {
+                Some(r) => (r, true),
+                None => (scan::scan(&ctx.cfg, &ctx.cat, &ScanOptions::default()), false),
+            };
+            if let Err(e) = scan::save_report(&r) {
+                emit(o.json, json!({"event": "error", "message": e.to_string()}), &format!("could not save the report: {}", e));
+            }
+            (r, incremental, Some(lock))
+        }
     };
-    if let Err(e) = scan::save_report(&r) {
-        emit(o.json, json!({"event": "error", "message": e.to_string()}), &format!("could not save the report: {}", e));
-    }
+    drop(lock);
     let took = t.elapsed().as_millis() as u64;
     emit(
         o.json,

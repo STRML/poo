@@ -503,8 +503,7 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
         return Ok(RunRecord { at: now(), status: "busy".into(), free_after: disk.free, message: busy_message(), ..Default::default() });
     };
     // Always rescan (from the journal when possible): never act on an old picture of the disk.
-    let report = crate::scan::scan_auto(&ctx.cfg, &ctx.cat, &ScanOptions::default());
-    crate::scan::save_report(&report)?;
+    let report = crate::scan::scan_auto_saved(&ctx.cfg, &ctx.cat, &ScanOptions::default())?;
     let target = match &s.target_free {
         Some(t) => Some(parse_amount(t, disk.total)?.saturating_sub(report.disk.free)),
         None => None,

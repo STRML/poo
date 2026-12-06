@@ -43,8 +43,48 @@ pub fn read_entries_bulk_with(_dir: &Path, _want: Want) -> Option<Vec<(Entry, u6
     None
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn read_entries_bulk_exact(_dir: &Path) -> Option<Vec<Entry>> {
+    None
+}
+
+/// Entries with exact private sizes. The bulk read asks only for extended flags, which are
+/// nearly free; asking it for `ATTR_CMNEXT_PRIVATESIZE` made APFS look up every file's
+/// extents and cost 5-13x the rest of the read (a 78k-file Chrome cache: 5.2s vs 0.6s).
+/// Only files flagged `EF_MAY_SHARE_BLOCKS` can have a private size below their allocated
+/// size, so only those are asked: one by one, or by re-reading the folder with private
+/// sizes when most of it is flagged (a pnpm store, a cloned checkout).
 #[cfg(target_os = "macos")]
 pub fn read_entries_bulk(dir: &Path) -> Option<Vec<Entry>> {
+    let mut v = imp::read(dir, Want { private: false, flags: true })?;
+    let flagged: Vec<usize> = v
+        .iter()
+        .enumerate()
+        .filter(|(_, (e, f))| !e.is_dir && e.alloc > 0 && f & EF_MAY_SHARE_BLOCKS != 0)
+        .map(|(i, _)| i)
+        .collect();
+    if flagged.len() >= REREAD_MIN && flagged.len() * 2 >= v.len() {
+        if let Some(exact) = read_entries_bulk_exact(dir) {
+            return Some(exact);
+        }
+    }
+    for i in flagged {
+        let e = &mut v[i].0;
+        if let Some(p) = imp::private_size(&e.path) {
+            e.private = p.min(e.alloc);
+        }
+    }
+    Some(v.into_iter().map(|(e, _)| e).collect())
+}
+
+/// From this many flagged files, when they are at least half the folder, a second bulk
+/// read with private sizes beats a `getattrlist` per file.
+pub const REREAD_MIN: usize = 8;
+
+/// Entries with private sizes from the bulk call itself, for every file. Slow on big
+/// folders; the reference `read_entries_bulk` must agree with.
+#[cfg(target_os = "macos")]
+pub fn read_entries_bulk_exact(dir: &Path) -> Option<Vec<Entry>> {
     Some(imp::read(dir, Want { private: true, flags: false })?.into_iter().map(|(e, _)| e).collect())
 }
 
@@ -248,6 +288,41 @@ mod imp {
             nlink,
             private,
         }, flags)))
+    }
+
+    /// `ATTR_CMNEXT_PRIVATESIZE` of one path (not followed if a symlink).
+    pub fn private_size(path: &Path) -> Option<u64> {
+        let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut al = attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: libc::ATTR_CMN_RETURNED_ATTRS,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: ATTR_CMNEXT_PRIVATESIZE,
+        };
+        let mut buf = [0u64; 8];
+        let r = unsafe {
+            libc::getattrlist(
+                c.as_ptr(),
+                &mut al as *mut attrlist as *mut c_void,
+                buf.as_mut_ptr() as *mut c_void,
+                std::mem::size_of_val(&buf),
+                (libc::FSOPT_NOFOLLOW as u64 | FSOPT_ATTR_CMN_EXTENDED) as u32,
+            )
+        };
+        if r != 0 {
+            return None;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, std::mem::size_of_val(&buf)) };
+        let mut c = Cur { b: bytes, off: 4 };
+        let ret: attribute_set_t = c.take()?;
+        if ret.forkattr & ATTR_CMNEXT_PRIVATESIZE == 0 {
+            return None;
+        }
+        let p: i64 = c.take()?;
+        Some(p.max(0) as u64)
     }
 
     fn lstat_entry(name: String, path: std::path::PathBuf) -> Option<Entry> {

@@ -586,17 +586,8 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
         };
 
         *phase.lock().unwrap() = "scanning".into();
-        let dj = devices_json.clone();
-        let no_providers = opts.no_providers;
-        let slow_providers = scope.spawn(move || {
-            let devices_json = dj;
-            if no_providers {
-                return (vec![], vec![]);
-            }
-            let out = slow_providers(cat, devices_json.as_ref());
-            trace(&started, "slow providers done");
-            out
-        });
+        let brew_sig = if opts.no_providers { String::new() } else { brew_signature() };
+        let slow_run = start_slow(cat, Devices::Known(devices_json.clone()), !opts.no_providers, false, false);
 
         // Size global candidates and provider dirs while roots are walked.
         let (_, sized_globals) = rayon::join(
@@ -655,12 +646,19 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
         }
 
         trace(&started, "extra worktrees");
-        let (slow, warn) = slow_providers.join().unwrap_or_default();
+        let slow = slow_run.collect(&started, || load_index().map(|i| i.raws).unwrap_or_default());
         trace(&started, "slow providers joined");
-        warnings.extend(warn);
+        warnings.extend(slow.warnings);
+        let brew_sig = if slow.brew_answered { brew_sig } else { String::new() };
         raws = walker.items.into_inner().unwrap();
         raws.extend(sized_globals);
-        raws.extend(slow);
+        // Exec items may come without a size: measure them, as incremental refreshes do.
+        raws.extend(slow.raws.into_par_iter().map(|mut r| {
+            if r.sized.is_none() && !r.is_virtual {
+                r.sized = ctx.size_path(&r.path, &HashSet::new());
+            }
+            r
+        }).collect::<Vec<_>>());
         found_projects = walker.projects.into_inner().unwrap();
 
         // Whole worktrees.
@@ -672,9 +670,14 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
         trace(&started, "worktree items");
         // Save what this scan saw, so the next one only re-measures what changed.
         if opts.roots.is_none() && !opts.no_providers && !opts.roots_only {
+            let parts = fingerprint_parts(cfg, cat, &roots);
             save_index(&Index {
                 version: INDEX_VERSION,
-                fingerprint: fingerprint(cfg, cat, &roots),
+                fingerprint: fingerprint_of(&parts),
+                parts,
+                gated_on: gated_on(cat),
+                full_reason: FULL_REASON.lock().unwrap().take().unwrap_or_else(|| "full scan asked for".into()),
+                brew_sig,
                 event_id,
                 full_at: now(),
                 updated_at: now(),
@@ -1633,32 +1636,197 @@ fn app_leftover_items(cat: &Catalog) -> Vec<Raw> {
     out
 }
 
-/// Docker, Homebrew, simulator runtimes and exec rules: shell out, so they are reused for a while.
-fn slow_providers(cat: &Catalog, devices_json: Option<&Value>) -> (Vec<Raw>, Vec<String>) {
-    let mut out: Vec<Raw> = vec![];
-    let mut warn = vec![];
-    for r in rule_with_provider(cat, "simulator-runtimes") {
-        out.extend(providers::simulator_runtimes(r, devices_json));
+/// How long a scan waits for the slow providers, which run at once while it does other
+/// work. One that misses keeps its last results; its command still ends on its own timeout.
+const SLOW_CAP: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Where the slow runner gets simulator devices from.
+enum Devices {
+    /// Already asked.
+    Known(Option<Value>),
+    /// Ask simctl (and hand the answer back for the device items).
+    Ask,
+    /// Not needed.
+    Skip,
+}
+
+enum SlowMsg {
+    Devices(Option<Value>),
+    Done(usize, Result<Vec<Raw>, String>),
+}
+
+/// Docker, Homebrew, simulator runtimes, snapshots, app leftovers and exec rules: they
+/// shell out, so each runs on its own thread and results are reused for a while.
+struct SlowRun {
+    rx: std::sync::mpsc::Receiver<SlowMsg>,
+    /// Per job: a label and the rules whose items it lists.
+    jobs: Vec<(String, Vec<String>)>,
+    deadline: Instant,
+    wants_devices: bool,
+    brew: Option<usize>,
+    /// Jobs not started (Homebrew unchanged): they keep their last results.
+    skipped: Vec<usize>,
+}
+
+struct SlowOut {
+    /// Fresh items, plus the last ones of jobs that missed the cap (origin "slow").
+    raws: Vec<Raw>,
+    warnings: Vec<String>,
+    /// `None` when simctl did not answer in time (or was not asked).
+    devices: Option<Option<Value>>,
+    /// Homebrew was asked and answered.
+    brew_answered: bool,
+}
+
+/// Starts the slow providers. `providers` runs the slow provider rules, `leftovers` the app
+/// leftover rules; `skip_brew` keeps Homebrew's last answer.
+fn start_slow(cat: &Catalog, devices: Devices, providers: bool, leftovers: bool, skip_brew: bool) -> SlowRun {
+    use std::sync::mpsc::channel;
+    let (tx, rx) = channel();
+    let mut jobs: Vec<(String, Vec<String>)> = vec![];
+    let mut brew = None;
+    let mut skipped: Vec<usize> = vec![];
+    let wants_devices = matches!(devices, Devices::Ask);
+    // Runtimes need the device list, so they follow simctl on its thread.
+    let runtimes: Vec<Rule> = if providers { rule_with_provider(cat, "simulator-runtimes").into_iter().cloned().collect() } else { vec![] };
+    let runtime_jobs: Vec<usize> = runtimes
+        .iter()
+        .map(|r| {
+            jobs.push((r.id.clone(), vec![r.id.clone()]));
+            jobs.len() - 1
+        })
+        .collect();
+    if wants_devices || !runtimes.is_empty() {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let v = match devices {
+                Devices::Known(v) => v,
+                Devices::Ask => {
+                    let v = providers::simctl_devices();
+                    let _ = tx.send(SlowMsg::Devices(v.clone()));
+                    v
+                }
+                Devices::Skip => None,
+            };
+            for (r, i) in runtimes.iter().zip(runtime_jobs) {
+                let _ = tx.send(SlowMsg::Done(i, Ok(providers::simulator_runtimes(r, v.as_ref()))));
+            }
+        });
     }
-    for r in rule_with_provider(cat, "docker") {
-        out.extend(providers::docker(r));
-    }
-    for r in rule_with_provider(cat, "homebrew") {
-        out.extend(providers::homebrew(r));
-    }
-    for r in rule_with_provider(cat, "snapshots") {
-        out.extend(providers::snapshots::snapshots(r));
-    }
-    for r in rule_with_provider(cat, "exec") {
-        match providers::exec(r) {
-            Ok(items) => out.extend(items),
-            Err(e) => warn.push(format!("rule `{}`: {}", r.id, e)),
+    type Job = Box<dyn FnOnce() -> Result<Vec<Raw>, String> + Send>;
+    let spawn = |jobs: &mut Vec<(String, Vec<String>)>, label: String, rules: Vec<String>, f: Job| {
+        jobs.push((label, rules));
+        let (i, tx) = (jobs.len() - 1, tx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(SlowMsg::Done(i, f()));
+        });
+        i
+    };
+    if providers {
+        for r in rule_with_provider(cat, "docker").into_iter().cloned() {
+            spawn(&mut jobs, r.id.clone(), vec![r.id.clone()], Box::new(move || Ok(providers::docker(&r))));
+        }
+        for r in rule_with_provider(cat, "homebrew").into_iter().cloned() {
+            if !skip_brew {
+                brew = Some(spawn(&mut jobs, r.id.clone(), vec![r.id.clone()], Box::new(move || Ok(providers::homebrew(&r)))));
+            } else {
+                // Nothing to ask: the last answer stands, as for a job that missed the cap.
+                jobs.push((r.id.clone(), vec![r.id.clone()]));
+                skipped.push(jobs.len() - 1);
+            }
+        }
+        for r in rule_with_provider(cat, "snapshots").into_iter().cloned() {
+            spawn(&mut jobs, r.id.clone(), vec![r.id.clone()], Box::new(move || Ok(providers::snapshots::snapshots(&r))));
+        }
+        for r in rule_with_provider(cat, "exec").into_iter().cloned() {
+            let id = r.id.clone();
+            spawn(&mut jobs, r.id.clone(), vec![r.id.clone()], Box::new(move || providers::exec(&r).map_err(|e| format!("rule `{}`: {}", id, e))));
         }
     }
-    for r in out.iter_mut() {
-        r.origin = "slow".into();
+    if leftovers {
+        let rules: Vec<Rule> = rule_with_provider(cat, "app-leftovers").into_iter().cloned().collect();
+        if !rules.is_empty() {
+            let ids = rules.iter().map(|r| r.id.clone()).collect();
+            spawn(
+                &mut jobs,
+                "app leftovers".into(),
+                ids,
+                Box::new(move || {
+                    let installed = providers::installed_bundle_ids();
+                    Ok(rules.iter().flat_map(|r| providers::app_leftovers(r, &installed)).collect())
+                }),
+            );
+        }
     }
-    (out, warn)
+    SlowRun { rx, jobs, deadline: Instant::now() + SLOW_CAP, wants_devices, brew, skipped }
+}
+
+impl SlowRun {
+    /// Waits for the jobs until the cap. `previous` gives the last items, asked only when
+    /// some job has to keep them.
+    fn collect(self, started: &Instant, previous: impl FnOnce() -> Vec<Raw>) -> SlowOut {
+        let mut done: Vec<Option<Result<Vec<Raw>, String>>> = self.jobs.iter().map(|_| None).collect();
+        let mut pending = self.jobs.len() - self.skipped.len();
+        let mut devices = None;
+        while pending > 0 || (self.wants_devices && devices.is_none()) {
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(left) {
+                Ok(SlowMsg::Devices(v)) => devices = Some(v),
+                Ok(SlowMsg::Done(i, r)) => {
+                    trace(started, &format!("slow: {} answered", self.jobs[i].0));
+                    done[i] = Some(r);
+                    pending -= 1;
+                }
+                // Past the cap, or every job ended (one that panicked sends nothing).
+                Err(_) => break,
+            }
+        }
+        let mut out = SlowOut { raws: vec![], warnings: vec![], devices, brew_answered: false };
+        let mut keep: HashSet<&str> = HashSet::new();
+        for (i, d) in done.into_iter().enumerate() {
+            match d {
+                Some(Ok(raws)) => {
+                    out.raws.extend(raws);
+                    out.brew_answered |= Some(i) == self.brew;
+                }
+                Some(Err(e)) => out.warnings.push(e),
+                None => {
+                    if !self.skipped.contains(&i) {
+                        trace(started, &format!("slow: {} missed the cap, kept its last results", self.jobs[i].0));
+                    }
+                    keep.extend(self.jobs[i].1.iter().map(|s| s.as_str()));
+                }
+            }
+        }
+        if !keep.is_empty() {
+            out.raws.extend(previous().into_iter().filter(|r| r.origin == "slow" && keep.contains(r.rule.as_str())));
+        }
+        for r in out.raws.iter_mut() {
+            r.origin = "slow".into();
+        }
+        out
+    }
+}
+
+/// What `brew cleanup -n` reports depends on: the versions of formulae and casks installed.
+/// Empty when Homebrew is not found.
+fn brew_signature() -> String {
+    let Some(brew) = crate::util::which("brew") else { return String::new() };
+    let Some(prefix) = brew.parent().and_then(|b| b.parent()) else { return String::new() };
+    let mut sig: Vec<(String, i64)> = vec![];
+    for d in ["Cellar", "Caskroom"] {
+        let dir = prefix.join(d);
+        let Ok(md) = std::fs::symlink_metadata(&dir) else { continue };
+        use std::os::unix::fs::MetadataExt;
+        sig.push((d.to_string(), md.mtime()));
+        let mut es: Vec<(String, i64)> = read_entries_lite(&dir).into_iter().map(|e| (format!("{}/{}", d, e.name), e.mtime)).collect();
+        es.sort();
+        sig.extend(es);
+    }
+    if sig.is_empty() {
+        return String::new();
+    }
+    crate::util::short_hash(&serde_json::json!(sig).to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1685,6 +1853,20 @@ pub struct Index {
     /// Sizes of big folders, so rescans re-measure only changed branches.
     #[serde(default)]
     pub dirs: Vec<(PathBuf, Sized)>,
+    /// `fingerprint` part by part, so a full walk can say which part changed.
+    #[serde(default)]
+    pub parts: std::collections::BTreeMap<String, String>,
+    /// Rules that need Full Disk Access and had it. Not in the fingerprint: scans run from
+    /// the app, a terminal and launchd see different access, and each would otherwise
+    /// throw away the others' index.
+    #[serde(default)]
+    pub gated_on: Vec<String>,
+    /// Why the last full walk happened instead of an incremental scan.
+    #[serde(default)]
+    pub full_reason: String,
+    /// `brew_signature()` when Homebrew last answered: unchanged, it is not asked again.
+    #[serde(default)]
+    pub brew_sig: String,
 }
 
 fn index_path() -> PathBuf {
@@ -1711,6 +1893,11 @@ pub fn forget_in_index(paths: &[String]) {
     if paths.is_empty() {
         return;
     }
+    // After a scan that is saving its index, not before it (which would bring them back).
+    let _lock = match scan_turn(false) {
+        ScanTurn::Go(lock) => lock,
+        ScanTurn::Done(_) => unreachable!("never reuses"),
+    };
     if let Some(mut idx) = load_index() {
         let gone = |r: &Raw| {
             let p = r.path.to_string_lossy();
@@ -1718,25 +1905,59 @@ pub fn forget_in_index(paths: &[String]) {
         };
         if idx.raws.iter().any(|r| r.origin == "slow" && gone(r)) {
             idx.slow_at = 0;
+            idx.brew_sig.clear();
         }
         idx.raws.retain(|r| !gone(r));
         save_index(&idx);
     }
 }
 
-/// Changes to rules, roots or scan settings invalidate the index.
-fn fingerprint(cfg: &Config, cat: &Catalog, roots: &[PathBuf]) -> String {
-    let rules: Vec<(&str, bool, &RuleSpec)> = cat.rules.iter().map(|r| (r.id.as_str(), r.enabled, &r.spec)).collect();
-    let data = serde_json::json!({
-        "v": crate::VERSION,
-        "rules": rules,
-        "roots": roots,
-        "homes": cat.worktree_homes,
-        "depth": cfg.scan.max_depth,
-        "exclude": cfg.scan.exclude,
-        "backup": cfg.backup.config_files,
-    });
-    crate::util::short_hash(&data.to_string())
+/// Changes to rules, roots or scan settings invalidate the index. Hashed part by part.
+///
+/// A rule that needs Full Disk Access counts as the config leaves it, not as this process's
+/// access makes it: the app, a terminal and launchd jobs differ in access, and the rules
+/// it gates are path rules and leftovers, which incremental scans list afresh anyway.
+fn fingerprint_parts(cfg: &Config, cat: &Catalog, roots: &[PathBuf]) -> std::collections::BTreeMap<String, String> {
+    let rules: Vec<(&str, &RuleSpec)> = cat.rules.iter().map(|r| (r.id.as_str(), &r.spec)).collect();
+    let enabled: Vec<(&str, bool)> = cat.rules.iter().map(|r| (r.id.as_str(), configured_enabled(cfg, r))).collect();
+    let parts = [
+        ("v", serde_json::json!(crate::VERSION)),
+        ("rules", serde_json::json!(rules)),
+        ("enabled", serde_json::json!(enabled)),
+        ("roots", serde_json::json!(roots)),
+        ("homes", serde_json::json!(cat.worktree_homes)),
+        ("depth", serde_json::json!(cfg.scan.max_depth)),
+        ("exclude", serde_json::json!(cfg.scan.exclude)),
+        ("backup", serde_json::json!(cfg.backup.config_files)),
+    ];
+    parts.into_iter().map(|(k, v)| (k.to_string(), crate::util::short_hash(&v.to_string()))).collect()
+}
+
+fn fingerprint_of(parts: &std::collections::BTreeMap<String, String>) -> String {
+    crate::util::short_hash(&serde_json::json!(parts).to_string())
+}
+
+/// Whether a rule is on, with Full Disk Access assumed for the rules gated on it.
+fn configured_enabled(cfg: &Config, r: &Rule) -> bool {
+    if !r.needs_permission {
+        return r.enabled;
+    }
+    !cfg.disabled_rules.contains(&r.id) && cfg.rule_overrides.get(&r.id).and_then(|o| o.enabled).unwrap_or(true)
+}
+
+/// Rules gated on Full Disk Access that this process runs.
+fn gated_on(cat: &Catalog) -> Vec<String> {
+    cat.rules.iter().filter(|r| r.needs_permission && r.enabled).map(|r| r.id.clone()).collect()
+}
+
+/// Why the last incremental scan in this process gave up, for the full walk's index.
+static FULL_REASON: Mutex<Option<String>> = Mutex::new(None);
+
+/// Records why an incremental scan falls back to a full walk (`POO_TRACE=1` prints it).
+fn full_walk_because(started: &Instant, reason: String) -> Option<Report> {
+    trace(started, &format!("full walk: {}", reason));
+    *FULL_REASON.lock().unwrap() = Some(reason);
+    None
 }
 
 fn access_warnings(cat: &Catalog) -> Vec<String> {
@@ -1807,18 +2028,24 @@ pub fn nearest_known(p: &Path, known: &HashSet<PathBuf>) -> Option<PathBuf> {
 
 /// Rescans using the index and the FSEvents journal. None when a full scan is needed.
 pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Option<Report> {
-    if opts.roots.is_some() || opts.no_providers || opts.roots_only {
-        return None;
-    }
     let started = Instant::now();
-    let idx = load_index()?;
-    if idx.version != INDEX_VERSION || now() - idx.full_at > FULL_EVERY {
-        return None;
+    if opts.roots.is_some() || opts.no_providers || opts.roots_only {
+        return full_walk_because(&started, "partial scan (roots or providers chosen)".into());
+    }
+    let Some(idx) = load_index() else { return full_walk_because(&started, "no index".into()) };
+    if idx.version != INDEX_VERSION {
+        return full_walk_because(&started, format!("index version {} (now {})", idx.version, INDEX_VERSION));
+    }
+    if now() - idx.full_at > FULL_EVERY {
+        return full_walk_because(&started, format!("last full walk {}h ago", (now() - idx.full_at) / 3600));
     }
     // Same roots and rules as when the index was built.
     let (roots, homes, detected) = scan_roots(cfg, cat);
-    if fingerprint(cfg, cat, &roots) != idx.fingerprint {
-        return None;
+    let parts = fingerprint_parts(cfg, cat, &roots);
+    if fingerprint_of(&parts) != idx.fingerprint {
+        let changed: Vec<&str> = parts.iter().filter(|(k, v)| idx.parts.get(*k) != Some(v)).map(|(k, _)| k.as_str()).collect();
+        let what = if idx.parts.is_empty() { "index from an older poo".to_string() } else { changed.join(", ") };
+        return full_walk_because(&started, format!("settings changed: {}", what));
     }
     trace(&started, "load");
     let new_id = crate::fsevents::current_id();
@@ -1833,15 +2060,17 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
         let procs_list = procs::list();
         (replay.join().ok().flatten(), candidates, cheap, procs_list)
     });
-    let changes = changes?;
+    let Some(changes) = changes else {
+        return full_walk_because(&started, "file-change journal did not answer in time".into());
+    };
     if changes.lost {
-        return None;
+        return full_walk_because(&started, "file-change journal lost events".into());
     }
     trace(&started, "replay");
     let state = state_dir();
     let changed: Vec<PathBuf> = changes.paths.into_iter().filter(|p| !p.starts_with(&state)).collect();
-    if changes.rescan_dirs.iter().any(|d| roots.iter().any(|r| d.starts_with(r) || r.starts_with(d))) {
-        return None;
+    if let Some(d) = changes.rescan_dirs.iter().find(|d| roots.iter().any(|r| d.starts_with(r) || r.starts_with(d))) {
+        return full_walk_because(&started, format!("file-change journal asks to rescan {}", d.display()));
     }
     if let Some(cb) = &opts.on_progress {
         cb(&Progress { phase: "updating".into(), detail: format!("{} changed folders", changed.len()), files: 0, bytes: 0, items: idx.raws.len(), elapsed_ms: started.elapsed().as_millis() as u64 });
@@ -1850,6 +2079,25 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     let ctx = SizeCtx::recording(idx.dirs.iter().cloned().collect());
     let old_dirs = idx.dirs;
     let mut raws = idx.raws;
+    // A process without Full Disk Access drops what a process with it found, and one that
+    // gained rules asks the slow providers (app leftovers) again.
+    let gated = gated_on(cat);
+    let off: HashSet<&str> = cat.rules.iter().filter(|r| !r.enabled).map(|r| r.id.as_str()).collect();
+    raws.retain(|r| !off.contains(r.rule.as_str()));
+    let gained_access = gated.iter().any(|g| !idx.gated_on.contains(g));
+    // Slow providers: reuse until their TTL runs out. They run on their own threads while
+    // changed items are re-measured.
+    // simctl is slow to ask: only when simulators changed on disk, or with the slow providers.
+    let refresh_slow = now() - idx.slow_at > SLOW_TTL || gained_access;
+    let sim_root = home().join("Library/Developer/CoreSimulator");
+    let sim_rules: HashSet<String> = rule_with_provider(cat, "simulator-devices").iter().map(|r| r.id.clone()).collect();
+    let refresh_sims = !sim_rules.is_empty() && (refresh_slow || changed.iter().any(|c| c.starts_with(&sim_root)));
+    let needs_simctl = refresh_sims || (refresh_slow && !rule_with_provider(cat, "simulator-runtimes").is_empty());
+    // Homebrew's answer only changes with what is installed.
+    let brew_sig = if refresh_slow { brew_signature() } else { String::new() };
+    let skip_brew = !brew_sig.is_empty() && brew_sig == idx.brew_sig;
+    let slow_run = (refresh_slow || needs_simctl)
+        .then(|| start_slow(cat, if needs_simctl { Devices::Ask } else { Devices::Skip }, refresh_slow, refresh_slow, skip_brew));
     let mut projects = idx.projects;
     // Gone items drop out. A removed folder shows up as a change in one of its ancestors,
     // so only items below a changed folder need a look.
@@ -2004,21 +2252,20 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     }
 
     trace(&started, "structural");
-    // Slow providers: reuse until their TTL runs out.
-    // simctl is slow to ask: only when simulators changed on disk, or with the slow providers.
-    let refresh_slow = now() - idx.slow_at > SLOW_TTL;
-    let sim_root = home().join("Library/Developer/CoreSimulator");
-    let sim_rules: HashSet<String> = rule_with_provider(cat, "simulator-devices").iter().map(|r| r.id.clone()).collect();
-    let refresh_sims = !sim_rules.is_empty() && (refresh_slow || changed.iter().any(|c| c.starts_with(&sim_root)));
-    let needs_simctl = refresh_sims || (refresh_slow && !rule_with_provider(cat, "simulator-runtimes").is_empty());
-    let devices_json = if needs_simctl { providers::simctl_devices() } else { None };
     let mut slow_at = idx.slow_at;
+    let mut brew_sig_now = idx.brew_sig;
     let mut warnings: Vec<String> = cat.errors.iter().map(|e| format!("mod error: {}", e)).collect();
-    if refresh_slow {
+    let slow = slow_run.map(|run| run.collect(&started, || raws.clone()));
+    // Without an answer from simctl, the device items from last time stand.
+    let devices_json: Option<Option<Value>> = slow.as_ref().and_then(|o| o.devices.clone());
+    if let Some(slow) = slow.filter(|_| refresh_slow) {
         let old_slow: HashMap<(String, PathBuf), Raw> = raws.iter().filter(|r| r.origin == "slow").map(|r| ((r.rule.clone(), r.path.clone()), r.clone())).collect();
-        let (mut slow, warn) = slow_providers(cat, devices_json.as_ref());
-        slow.extend(app_leftover_items(cat));
+        if slow.brew_answered {
+            brew_sig_now = brew_sig;
+        }
+        let warn = slow.warnings;
         let slow: Vec<Raw> = slow
+            .raws
             .into_par_iter()
             .map(|mut r| {
                 if r.sized.is_none() && !r.is_virtual {
@@ -2039,8 +2286,8 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     trace(&started, "slow");
     // Global locations: cheap to list again; reuse sizes of unchanged ones.
     let mut cheap = cheap_base;
-    if refresh_sims {
-        cheap.extend(simulator_device_items(cat, devices_json.as_ref()));
+    if let (true, Some(devices)) = (refresh_sims, &devices_json) {
+        cheap.extend(simulator_device_items(cat, devices.as_ref()));
     } else {
         cheap.extend(raws.iter().filter(|r| r.origin == "provider" && sim_rules.contains(&r.rule)).cloned());
     }
@@ -2144,6 +2391,10 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     save_index(&Index {
         version: INDEX_VERSION,
         fingerprint: idx.fingerprint,
+        parts: idx.parts,
+        gated_on: gated,
+        full_reason: idx.full_reason,
+        brew_sig: brew_sig_now,
         event_id: new_id,
         full_at: idx.full_at,
         updated_at: now(),
@@ -2169,6 +2420,88 @@ pub fn scan_auto(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
         }
     }
     scan(cfg, cat, opts)
+}
+
+/// `scan_auto`, saved, one scan at a time: a scan that finished while this one waited
+/// serves instead.
+pub fn scan_auto_saved(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> anyhow::Result<Report> {
+    let _lock = match scan_turn(reusable(opts)) {
+        ScanTurn::Done(r) => return Ok(r),
+        ScanTurn::Go(lock) => lock,
+    };
+    let r = scan_auto(cfg, cat, opts);
+    save_report(&r)?;
+    Ok(r)
+}
+
+/// Whether another scan's report answers a scan with these options: not for a full walk
+/// someone asked for, nor for a partial scan.
+pub fn reusable(opts: &ScanOptions) -> bool {
+    !opts.full && opts.roots.is_none() && !opts.no_providers && !opts.roots_only
+}
+
+/// Held while a scan runs and saves its report; released when dropped.
+pub struct ScanLock(Option<std::fs::File>);
+
+thread_local! {
+    /// This thread holds the scan lock: a nested scan goes ahead instead of waiting on itself.
+    static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl Drop for ScanLock {
+    fn drop(&mut self) {
+        if self.0.take().is_some() {
+            HOLDING.with(|h| h.set(false));
+        }
+    }
+}
+
+pub enum ScanTurn {
+    /// Another scan saved a report while this one waited.
+    Done(Report),
+    /// Scan, and save the report before dropping the lock.
+    Go(ScanLock),
+}
+
+/// A scan stuck this long (it should not be: every step has a timeout) is not waited for.
+const SCAN_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Scans from the app, `poo watch`, schedule ticks and agents share index.json and
+/// report.json, so they take turns (`state/scan.lock`). With `reuse`, a report that another
+/// scan saved after this one asked serves instead of scanning again.
+pub fn scan_turn(reuse: bool) -> ScanTurn {
+    use std::os::unix::io::AsRawFd;
+    if HOLDING.with(|h| h.get()) {
+        return ScanTurn::Go(ScanLock(None));
+    }
+    let asked = now();
+    let started = Instant::now();
+    let p = state_dir().join("scan.lock");
+    let _ = std::fs::create_dir_all(state_dir());
+    let Ok(f) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&p) else {
+        return ScanTurn::Go(ScanLock(None));
+    };
+    let mut waited = false;
+    while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if started.elapsed() > SCAN_WAIT {
+            trace(&started, "another scan holds the lock too long; scanning anyway");
+            return ScanTurn::Go(ScanLock(None));
+        }
+        waited = true;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    HOLDING.with(|h| h.set(true));
+    let lock = ScanLock(Some(f));
+    if waited {
+        trace(&started, "waited for another scan");
+        if reuse {
+            if let Some(r) = load_report().filter(|r| r.scanned_at >= asked && r.version == crate::VERSION) {
+                trace(&started, "reused the report it saved");
+                return ScanTurn::Done(r);
+            }
+        }
+    }
+    ScanTurn::Go(lock)
 }
 
 /// `POO_TRACE=1` prints how long each step of an incremental scan took.

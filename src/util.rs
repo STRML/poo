@@ -261,19 +261,22 @@ pub fn run_capture(cmd: &[&str], timeout_secs: u64) -> Option<String> {
 
 pub(crate) fn run_capture_bytes(cmd: &[&str], timeout_secs: u64) -> Option<Vec<u8>> {
     use std::io::Read;
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
+    // Its own process group, so a timeout also stops what it started.
     let mut child = Command::new(cmd.first()?)
         .args(&cmd[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .ok()?;
     let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
-        stdout.read_to_end(&mut buf).ok()?;
-        Some(buf)
+        let _ = tx.send(stdout.read_to_end(&mut buf).ok().map(|_| buf));
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     // Most commands (git, simctl) answer in a few ms: poll often at first, then back off.
@@ -281,20 +284,45 @@ pub(crate) fn run_capture_bytes(cmd: &[&str], timeout_secs: u64) -> Option<Vec<u
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                return if status.success() { reader.join().ok().flatten() } else { None };
+                let out = finish_reading(&child, &rx, deadline);
+                return if status.success() { out } else { None };
             }
             Ok(None) => {
                 if std::time::Instant::now() > deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    stop_group(&mut child);
                     return None;
                 }
                 std::thread::sleep(nap);
                 nap = (nap * 2).min(std::time::Duration::from_millis(20));
             }
-            Err(_) => return None,
+            Err(_) => {
+                stop_group(&mut child);
+                return None;
+            }
         }
     }
+}
+
+/// Kills a child spawned with `process_group(0)` and everything left in its group.
+fn stop_group(child: &mut std::process::Child) {
+    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Waits for a reader thread after the child exited. Something it started may still hold
+/// the pipe open: past the deadline, that is killed (the group outlives its exited leader
+/// while members remain) and whatever was read so far is kept.
+fn finish_reading<T>(child: &std::process::Child, rx: &std::sync::mpsc::Receiver<T>, deadline: std::time::Instant) -> T
+where
+    T: Default,
+{
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    if let Ok(v) = rx.recv_timeout(left) {
+        return v;
+    }
+    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+    rx.recv_timeout(std::time::Duration::from_millis(500)).unwrap_or_default()
 }
 
 /// The answer of a probe or guard command. Anything but a clean yes means skip.
@@ -311,6 +339,7 @@ pub enum Probe {
 /// Runs a probe with a timeout, optionally feeding stdin. Never through a shell.
 pub fn run_probe(argv: &[String], stdin: Option<&[u8]>, timeout_secs: u64) -> Probe {
     use std::io::{Read, Write};
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     let Some(bin) = argv.first() else { return Probe::Unknown("empty command".into()) };
     let spawned = Command::new(bin)
@@ -318,6 +347,7 @@ pub fn run_probe(argv: &[String], stdin: Option<&[u8]>, timeout_secs: u64) -> Pr
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn();
     let mut child = match spawned {
         Ok(c) => c,
@@ -341,25 +371,28 @@ pub fn run_probe(argv: &[String], stdin: Option<&[u8]>, timeout_secs: u64) -> Pr
     }
     let out = drain(child.stdout.take());
     let err = drain(child.stderr.take());
-    let reader = std::thread::spawn(move || {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let (a, b) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
-        if a.trim().is_empty() { b } else { a }
+        let _ = tx.send(if a.trim().is_empty() { b } else { a });
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let text = reader.join().unwrap_or_default();
+                let text = finish_reading(&child, &rx, deadline);
                 let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(300).collect::<String>();
                 return if status.success() { Probe::Yes } else { Probe::No(line) };
             }
             Ok(None) if std::time::Instant::now() > deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop_group(&mut child);
                 return Probe::Unknown(format!("`{}` did not answer within {}s", argv.join(" "), timeout_secs.max(1)));
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
-            Err(e) => return Probe::Unknown(e.to_string()),
+            Err(e) => {
+                stop_group(&mut child);
+                return Probe::Unknown(e.to_string());
+            }
         }
     }
 }
@@ -399,6 +432,42 @@ mod tests {
         assert_eq!(bytes(999), "999 B");
         assert_eq!(bytes(1_500_000), "1.50 MB");
         assert_eq!(bytes(25_300_000_000), "25.3 GB");
+    }
+
+    /// A grandchild that keeps stdout open must not hang the caller past its timeout,
+    /// and what the command printed before exiting is kept.
+    #[test]
+    fn capture_does_not_wait_for_a_grandchild_holding_stdout() {
+        let t0 = std::time::Instant::now();
+        let out = run_capture(&["/bin/sh", "-c", "echo hi; sleep 30 &"], 1);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "took {:?}", t0.elapsed());
+        assert_eq!(out.as_deref(), Some("hi\n"));
+        let t0 = std::time::Instant::now();
+        let p = run_probe(&["/bin/sh".into(), "-c".into(), "echo yes; sleep 30 &".into()], None, 1);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "took {:?}", t0.elapsed());
+        assert_eq!(p, Probe::Yes);
+    }
+
+    /// A timeout kills the whole group, not only the direct child.
+    #[test]
+    fn timeout_kills_grandchildren() {
+        let dir = std::env::temp_dir().join(format!("poo-util-pg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidf = dir.join("pid");
+        let script = format!("sleep 60 & echo $! > '{}'; wait", pidf.display());
+        let t0 = std::time::Instant::now();
+        assert_eq!(run_capture(&["/bin/sh", "-c", &script], 1), None);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+        let pid: i32 = std::fs::read_to_string(&pidf).unwrap().trim().parse().unwrap();
+        let gone = (0..50).any(|_| {
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if alive {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            !alive
+        });
+        assert!(gone, "grandchild {pid} still running");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
