@@ -1,9 +1,12 @@
 import AppKit
 import Foundation
 
-/// Help › Report a Problem… shows diagnostics for review and copying into a GitHub issue.
+/// Help › Report a Problem…: what's useful to debug (versions, `poo doctor`), home paths
+/// shortened to ~, shown for review and editing. Poo copies the edited text and opens a
+/// blank GitHub issue; nothing leaves the Mac until the person pastes and submits it.
 enum ProblemReport {
     static let repo = "morajabi/poo"
+    /// No prefilled body: text in the query reaches GitHub as soon as the page loads.
     static let issueURL = URL(string: "https://github.com/\(repo)/issues/new")!
 
     @MainActor
@@ -58,7 +61,7 @@ enum ProblemReport {
     private static func present(_ body: String) {
         let alert = NSAlert()
         alert.messageText = "Report a Problem"
-        alert.informativeText = "Review and edit the report, then use Copy to save it to your clipboard. On GitHub, paste the text you want to share into a blank issue."
+        alert.informativeText = "Edit anything you'd rather not share. Poo copies the text and opens a blank issue on GitHub: paste it there. Nothing is sent until you submit it."
         let scroll = NSTextView.scrollableTextView()
         scroll.frame = NSRect(x: 0, y: 0, width: 520, height: 260)
         if let tv = scroll.documentView as? NSTextView {
@@ -68,18 +71,17 @@ enum ProblemReport {
             tv.textContainerInset = NSSize(width: 4, height: 6)
         }
         alert.accessoryView = scroll
-        alert.addButton(withTitle: "Open GitHub Issue")
+        alert.addButton(withTitle: "Copy and Open GitHub")
         alert.addButton(withTitle: "Copy")
         alert.addButton(withTitle: "Cancel")
         NSApp.activate()
         let response = alert.runModal()
+        let text = (scroll.documentView as? NSTextView)?.string ?? body
         switch response {
-        case .alertFirstButtonReturn:
-            NSWorkspace.shared.open(issueURL)
-        case .alertSecondButtonReturn:
-            let text = (scroll.documentView as? NSTextView)?.string ?? body
+        case .alertFirstButtonReturn, .alertSecondButtonReturn:
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
+            if response == .alertFirstButtonReturn { NSWorkspace.shared.open(issueURL) }
         default:
             break
         }
