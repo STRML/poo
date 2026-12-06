@@ -558,7 +558,7 @@ pub fn tick() -> Result<Vec<(String, RunRecord)>> {
             }
             Ok(rec) => {
                 log_line(&format!("{}: {} freed {} ({} cleaned, {} skipped, {} failed)", s.id, rec.status, bytes(rec.freed_bytes), rec.cleaned, rec.skipped, rec.failed));
-                if s.notify && rec.status == "ran" && rec.freed_bytes > 0 {
+                if s.notify && ctx.cfg.app.notify_cleans && rec.status == "ran" && rec.freed_bytes > 0 {
                     notify("poo", &format!("{} freed {}. {} free now.", s.id, bytes(rec.freed_bytes), bytes(rec.free_after)));
                 }
                 if records(prev.as_ref(), &rec) {
