@@ -42,13 +42,26 @@ pub fn dir() -> PathBuf {
     state_dir().join("backups")
 }
 
-/// A new dated folder for one backup: backups/2026-11-15/194407-label.
-pub fn new_folder(label: &str) -> PathBuf {
+/// Creates a new, empty dated folder for one backup: backups/2026-11-15/194407-label.
+/// Two worktrees with the same name cleaned in the same second get -2, -3... so one
+/// backup never lands in (or fails on) another's folder.
+pub fn new_folder(label: &str) -> std::io::Result<PathBuf> {
     let stamp = crate::util::iso8601(now());
     let (date, time) = stamp.split_once('T').unwrap_or((&stamp, ""));
     let time: String = time.chars().filter(|c| c.is_ascii_digit()).collect();
     let safe: String = label.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).collect();
-    dir().join(date).join(format!("{}-{}", time, safe))
+    let parent = dir().join(date);
+    std::fs::create_dir_all(&parent)?;
+    let base = format!("{}-{}", time, safe);
+    for n in 1u32.. {
+        let path = if n == 1 { parent.join(&base) } else { parent.join(format!("{}-{}", base, n)) };
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
 }
 
 /// Applies the age limit and the size budget from config. Stashes and branches are only

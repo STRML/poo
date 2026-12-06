@@ -91,7 +91,7 @@ pub fn last_activity(checkout: &Path) -> Option<i64> {
 /// Uncommitted work in a checkout: modified tracked files, and untracked paths that are
 /// not build output poo already knows about (agents often leave .dd or build/ unignored).
 pub struct DirtyState {
-    pub modified: Vec<String>,
+    pub modified: Vec<OsString>,
     pub untracked: Vec<OsString>,
 }
 
@@ -118,17 +118,23 @@ fn nul_paths(output: &[u8]) -> impl Iterator<Item = &OsStr> {
 }
 
 pub fn dirty_state(checkout: &Path, artifacts: &[PathBuf]) -> Option<DirtyState> {
-    let out = git(checkout, &["status", "--porcelain", "--ignore-submodules=dirty", "-uno"], 20)?;
-    let modified: Vec<String> = out
-        .lines()
-        .filter(|l| l.len() > 3)
-        .map(|l| {
-            let p = &l[3..];
-            // Renames print "old -> new"; the new path is what exists.
-            p.rsplit(" -> ").next().unwrap_or(p).trim_matches('"').to_string()
-        })
-        .collect();
     let dir = checkout.to_str()?;
+    // -z prints paths raw (no C quoting) and a rename as "XY new\0old\0": both sides go
+    // in, so stashing takes the deletion of the old path along with the new one.
+    let status = run_capture_bytes(&["git", "--no-optional-locks", "-C", dir, "status", "--porcelain", "-z", "--ignore-submodules=dirty", "-uno"], 20)?;
+    let mut modified: Vec<OsString> = Vec::new();
+    let mut entries = status.split(|&b| b == 0).filter(|e| !e.is_empty());
+    while let Some(entry) = entries.next() {
+        if entry.len() <= 3 {
+            continue;
+        }
+        modified.push(OsStr::from_bytes(&entry[3..]).to_os_string());
+        if matches!(entry[0], b'R' | b'C') || matches!(entry[1], b'R' | b'C') {
+            if let Some(from) = entries.next() {
+                modified.push(OsStr::from_bytes(from).to_os_string());
+            }
+        }
+    }
     let ls_files = ["git", "--no-optional-locks", "-C", dir, "ls-files", "--others", "--exclude-standard", "-z"];
     let mut grouped_args = ls_files.to_vec();
     grouped_args.extend(["--directory", "--no-empty-directory"]);

@@ -248,6 +248,22 @@ cost = "none"
     assert!(delete::pending().is_empty());
     assert_outside_intact(&outside);
 
+    // A new, untracked module holds both source and build output poo knows: the source
+    // is uncommitted work, so it is stashed before the worktree goes, not deleted (#10).
+    let wt3 = dev.join("repo-wt3");
+    git(&repo, &["worktree", "add", "-q", &wt3.to_string_lossy()]);
+    std::fs::create_dir_all(wt3.join("newmod/out")).unwrap();
+    std::fs::write(wt3.join("newmod/lib.rs"), "pub fn f() {}").unwrap();
+    std::fs::write(wt3.join("newmod/out/lib.o"), vec![0u8; 4000]).unwrap();
+    let mut it = worktree(&wt3);
+    it.meta.insert("artifacts".into(), serde_json::json!([wt3.join("newmod/out").to_string_lossy()]));
+    let res = clean::clean(&[it], &cat, &bg);
+    assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
+    assert!(res.results[0].notes.iter().any(|n| n.contains("stashed uncommitted work")), "{:?}", res.results[0]);
+    let stashed = Command::new("git").args(["show", "--name-only", "--format=", "stash@{0}^3"]).current_dir(&repo).output().unwrap();
+    let stashed = String::from_utf8_lossy(&stashed.stdout);
+    assert!(stashed.contains("newmod/lib.rs") && !stashed.contains("newmod/out"), "source stashed, build output not: {}", stashed);
+
     git(&repo, &["worktree", "lock", "--reason", "test", &wt2.to_string_lossy()]);
     let res = clean::clean(&[worktree(&wt2)], &cat, &bg);
     assert_eq!(res.results[0].status, "failed", "{:?}", res.results[0]);

@@ -22,3 +22,25 @@ fn dirty_check_keeps_untracked_source_beside_build_output() {
     assert!(dirty.is_dirty());
     assert_eq!(dirty.untracked, vec![OsString::from("all-source/"), OsString::from(source)]);
 }
+
+#[test]
+fn dirty_check_reads_raw_names_and_both_sides_of_a_rename() {
+    let root = std::env::temp_dir().join(format!("poo-worktree-modified-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let run = |args: &[&str]| assert!(git(&root, args, 10).is_some(), "git {:?}", args);
+    run(&["init", "--quiet"]);
+    fs::write(root.join("café.rs"), "a").unwrap();
+    fs::write(root.join("old.rs"), "b").unwrap();
+    run(&["add", "."]);
+    run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "-m", "init"]);
+    fs::write(root.join("café.rs"), "changed").unwrap();
+    run(&["mv", "old.rs", "new.rs"]);
+
+    let dirty = dirty_state(&root, &[]);
+    fs::remove_dir_all(&root).unwrap();
+
+    let mut modified = dirty.unwrap().modified;
+    modified.sort();
+    assert_eq!(modified, vec![OsString::from("café.rs"), OsString::from("new.rs"), OsString::from("old.rs")]);
+}

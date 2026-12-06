@@ -652,10 +652,7 @@ fn remove_worktree(item: &Item, opts: &CleanOptions, notes: &mut Vec<String>) ->
     if cfgb.config_files {
         let small = git::small_ignored_files(wt, cfgb.max_file_bytes)?;
         if !small.is_empty() {
-            let dest = crate::backup::new_folder(&label);
-            std::fs::create_dir_all(dest.parent().unwrap())
-                .and_then(|_| std::fs::create_dir(&dest))
-                .map_err(|e| format!("could not create worktree backup: {}", e))?;
+            let dest = crate::backup::new_folder(&label).map_err(|e| format!("could not create worktree backup: {}", e))?;
             let total = copy_ignored_files(wt, &dest, &small, cfgb.max_total_bytes).map_err(|e| {
                 let _ = std::fs::remove_dir_all(&dest);
                 format!("could not back up ignored files: {}", e)
@@ -700,7 +697,7 @@ fn remove_worktree(item: &Item, opts: &CleanOptions, notes: &mut Vec<String>) ->
                 "--literal-pathspecs".into(), "stash".into(), "push".into(), "--include-untracked".into(),
                 "-m".into(), msg.clone().into(), "--".into(),
             ];
-            args.extend(dirty.modified.iter().map(OsString::from));
+            args.extend(dirty.modified.iter().cloned());
             args.extend(dirty.untracked.iter().cloned());
             git_out(&item.path, &args)?;
             let again = git::dirty_state(wt, &artifacts).ok_or("could not read git status after stashing")?;
