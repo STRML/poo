@@ -80,7 +80,8 @@ enum Cmd {
     },
     /// Scan the disk now and cache the report.
     Scan {
-        /// Walk only these roots.
+        /// Walk only these folders: no global caches, no providers. The saved report then
+        /// covers just them until the next full scan.
         #[arg(long)]
         root: Vec<String>,
         /// Skip simulators, Docker, Homebrew and other providers.
@@ -897,14 +898,47 @@ fn size(s: &str) -> Result<u64, CliError> {
     poo::util::parse_size(s).map_err(|e| CliError::new("usage", 2, e).hint(poo::util::SIZE_HINT))
 }
 
+/// Who cleaned, in words: `cli` is you, `schedule:nightly` the nightly schedule.
+fn who(actor: &str) -> String {
+    match actor.split_once(':') {
+        _ if actor == "cli" => "you".into(),
+        _ if actor == "app" => "you, in the app".into(),
+        _ if actor == "mcp" => "an agent (MCP)".into(),
+        Some(("schedule", "guard")) => "low-disk guard".into(),
+        Some(("schedule", s)) => format!("schedule {}", s),
+        Some(("hook", a)) => format!("{} hook", a),
+        _ => actor.to_string(),
+    }
+}
+
+/// `poo history` for people: newest first, when, how much, who, where.
+fn print_history(h: &[Value]) {
+    let st = render::Style::new();
+    let w = render::width();
+    let who_w = h.iter().map(|e| who(e["actor"].as_str().unwrap_or("")).chars().count()).max().unwrap_or(3).min(16);
+    for e in h {
+        let when = poo::util::age(e["at"].as_i64().unwrap_or(0));
+        let path = tilde(std::path::Path::new(e["path"].as_str().unwrap_or("")));
+        let (what, tail) = match e["status"].as_str() {
+            Some(s @ ("skipped" | "failed")) => (st.dim(&format!("{:>9}", s)), e["reason"].as_str().map(|r| format!("  {}", r)).unwrap_or_default()),
+            _ => (st.bold(&format!("{:>9}", bytes(e["bytes"].as_u64().unwrap_or(0)))), String::new()),
+        };
+        let room = w.saturating_sub(9 + 2 + 9 + 2 + who_w + 2).max(16);
+        let path = poo::tui::fmt::fit_mid(&path, room);
+        let tail = poo::tui::fmt::fit(&tail, room.saturating_sub(path.chars().count()));
+        println!("{}  {}  {}  {}{}", st.dim(&format!("{:>9}", when)), what, poo::tui::fmt::pad(&who(e["actor"].as_str().unwrap_or("")), who_w), path, st.dim(&tail));
+    }
+}
+
 /// `poo growth` for people: calm, a few lines.
 fn print_growth(g: &Value) {
     let signed = |v: &Value| -> Option<String> {
         let d = v.as_i64()?;
         Some(format!("{}{}", if d < 0 { "-" } else { "+" }, bytes(d.unsigned_abs())))
     };
-    if g["from"].is_null() {
-        println!("Not enough history for that range yet; poo keeps a sample each time it scans.");
+    let no_history = g["from"].is_null();
+    if no_history {
+        println!("Not enough history yet: poo keeps a sample each time it scans and needs a few days to estimate.");
     } else {
         let days = (g["to"].as_i64().unwrap_or(0) - g["from"].as_i64().unwrap_or(0)) as f64 / 86400.0;
         println!("Since {} ({:.0} days ago)", poo::util::iso8601(g["from"].as_i64().unwrap_or(0)).get(..10).unwrap_or(""), days);
@@ -927,7 +961,8 @@ fn print_growth(g: &Value) {
     for a in g["anomalies"].as_array().into_iter().flatten() {
         println!("Note: {}", a["message"].as_str().unwrap_or(""));
     }
-    if let Some(m) = g["forecast"]["message"].as_str() {
+    // Without history the forecast only repeats the line above.
+    if let Some(m) = g["forecast"]["message"].as_str().filter(|_| !no_history || !g["forecast"]["days_until_full"].is_null()) {
         println!("{}", m);
     }
 }
@@ -941,13 +976,7 @@ fn scan_opts(out: &Out, progress_json: bool) -> ScanOptions {
             }))
         } else if human {
             Some(Box::new(|p: &Progress| {
-                eprint!(
-                    "\r\x1b[2K{} {} in {} files  {}",
-                    p.phase,
-                    bytes(p.bytes),
-                    p.files,
-                    p.detail.chars().take(60).collect::<String>()
-                );
+                eprint!("\r\x1b[2K{}", progress_words(p));
                 let _ = std::io::stderr().flush();
             }))
         } else {
@@ -955,6 +984,23 @@ fn scan_opts(out: &Out, progress_json: bool) -> ScanOptions {
         },
         ..Default::default()
     }
+}
+
+/// The scan's progress line for people: what it is doing, in words, and counts once
+/// there are any ("discovering 0 B in 0 files" said nothing).
+fn progress_words(p: &Progress) -> String {
+    let counts = if p.files > 0 { format!(": {} in {} files", bytes(p.bytes), poo::tui::view::thousands(p.files)) } else { String::new() };
+    let detail: String = p.detail.chars().take(60).collect();
+    match p.phase.as_str() {
+        "starting" | "discovering" => "Finding your projects…".into(),
+        "scanning" => format!("Measuring{}  {}", counts, detail),
+        "scanning worktrees" | "checking worktrees" => format!("Checking worktrees{}", counts),
+        "classifying" => "Sorting what it found…".into(),
+        "updating" => format!("Updating {}", detail),
+        other => format!("{}{}  {}", other, counts, detail),
+    }
+    .trim_end()
+    .to_string()
 }
 
 fn clear_progress(out: &Out) {
@@ -1231,6 +1277,10 @@ fn real_main(cli: Cli) -> R {
                     roots.push(std::fs::canonicalize(&p).unwrap_or(p));
                 }
                 opts.roots = Some(roots);
+                // Only these folders: global path rules (~/Library/Caches, ~/Downloads) and
+                // providers would reach far outside what was asked for.
+                opts.roots_only = true;
+                opts.no_providers = true;
             }
             let r = ops::report(&ctx, true, opts)?;
             clear_progress(&out);
@@ -1280,6 +1330,11 @@ fn real_main(cli: Cli) -> R {
             clear_progress(&out);
             let mode = if danger { RiskLevel::Danger } else if force { RiskLevel::Force } else { RiskLevel::Standard };
             let p = ops::make_plan(&ctx, &r, &plan, target, &flt, Admission::mode(mode)).map_err(|e| CliError::new("not_found", 3, e.to_string()))?;
+            // A greedy plan without a target (free space is above its goal) has nothing to aim for.
+            if target.is_none() && p.target_bytes == Some(0) {
+                return Err(CliError::new("usage", 2, format!("the {} plan needs a target: free space is already above its goal", p.plan))
+                    .hint(format!("pick how much to free: `poo free 20G` or `poo plan {} --free 20G`", p.plan)));
+            }
             if out.json {
                 emit(&out, &serde_json::to_value(&p).unwrap_or_default());
             } else {
@@ -1698,7 +1753,7 @@ fn real_main(cli: Cli) -> R {
                         "{:>9}  back after {:<10} {:<16} {} ({}, was {})",
                         bytes(b.bytes_now),
                         poo::util::span(b.back_after_secs),
-                        b.actor,
+                        who(&b.actor),
                         tilde(std::path::Path::new(&b.path)),
                         b.rule,
                         b.tier
@@ -1710,27 +1765,10 @@ fn real_main(cli: Cli) -> R {
             let h = clean::history(limit);
             if out.json {
                 emit(&out, &json!({"history": h}));
+            } else if h.is_empty() {
+                println!("No cleans yet.");
             } else {
-                for e in h {
-                    if let Some(st @ ("skipped" | "failed")) = e["status"].as_str() {
-                        println!(
-                            "{}  {:>9}  {:<6} {}  ({})",
-                            poo::util::iso8601(e["at"].as_i64().unwrap_or(0)),
-                            st,
-                            e["actor"].as_str().unwrap_or(""),
-                            tilde(std::path::Path::new(e["path"].as_str().unwrap_or(""))),
-                            e["reason"].as_str().unwrap_or("")
-                        );
-                        continue;
-                    }
-                    println!(
-                        "{}  {:>9}  {:<6} {}",
-                        poo::util::iso8601(e["at"].as_i64().unwrap_or(0)),
-                        bytes(e["bytes"].as_u64().unwrap_or(0)),
-                        e["actor"].as_str().unwrap_or(""),
-                        tilde(std::path::Path::new(e["path"].as_str().unwrap_or("")))
-                    );
-                }
+                print_history(&h);
             }
         }
         Cmd::Setup { agent, done, by, notes } => {

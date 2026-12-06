@@ -198,25 +198,40 @@ pub fn overview(r: &Report) {
     }
     println!("  {}  {}", pad("", name_w), st.bold(&rpad(&bytes(r.total_bytes), 9)));
     // Report-only areas: shown for context, never counted or cleaned by poo.
-    for (name, b, hint) in crate::tui::app::elsewhere(r) {
-        let tail = match hint {
-            Some(h) => format!("  ·  manage in their apps: {}", h),
-            None => "  ·  manage in their apps".into(),
-        };
+    for (name, b, _) in crate::tui::app::elsewhere(r) {
+        let id = r.buckets.iter().find(|x| x.name == name).map(|x| x.id.clone()).unwrap_or_default();
+        let tail = format!("  ·  managed in their own apps; see `poo ls {}`", id);
         println!("{}", st.dim(&fit(&format!("  {}  {:>9}{}", pad(&name, name_w), bytes(b), tail), w)));
     }
 
     section(&st, "Plans");
-    let desc_w = w.saturating_sub(2 + 12 + 2 + 9 + 2 + 9 + 2);
+    let lead = 2 + 12 + 2 + 9 + 2 + 9 + 2;
+    let desc_w = w.saturating_sub(lead);
     for p in &r.plans {
+        // A greedy plan with nothing to aim for: say how to give it a target.
+        if p.target_bytes == Some(0) && p.count == 0 {
+            println!("  {}  {}  {}  {} {}", pad(&p.id, 12), st.dim(&rpad("–", 9)), pad("", 9), st.dim("pick a target:"), st.accent("poo free 20G"));
+            continue;
+        }
         let size = if p.bytes > 0 { st.good(&rpad(&bytes(p.bytes), 9)) } else { st.dim(&rpad("–", 9)) };
+        // The description wraps to two lines under itself; narrow terminals give it its own lines.
+        let (first, rest_indent, room) = if desc_w >= 30 { (true, lead, desc_w) } else { (false, 4, w.saturating_sub(4)) };
+        let mut lines = wrap(&p.description, room, 0);
+        if lines.len() > 2 {
+            let tail = lines[1..].join(" ");
+            lines.truncate(1);
+            lines.push(fit(&tail, room));
+        }
         println!(
-            "  {}  {}  {}  {}",
+            "  {}  {}  {}{}",
             pad(&p.id, 12),
             size,
             st.dim(&rpad(&plural(p.count as u64, "item"), 9)),
-            st.dim(&fit(&p.description, desc_w))
+            if first { format!("  {}", st.dim(&lines[0])) } else { String::new() }
         );
+        for l in lines.iter().skip(if first { 1 } else { 0 }) {
+            println!("{}{}", " ".repeat(rest_indent), st.dim(l));
+        }
     }
     println!();
     let hint = [("poo", "interactive"), ("ls [area]", "items"), ("show <id>", "details"), ("plan stale", "preview"), ("clean --plan stale", ""), ("free 20G", "")];
@@ -529,7 +544,9 @@ pub fn rule(r: &serde_json::Value, cat: &crate::catalog::Catalog) {
 pub fn plan(p: &PlanResult) {
     let st = Style::new();
     println!("{}  {}  {}", st.bold(&p.name), st.good(&st.bold(&bytes(p.bytes))), st.dim(&plural(p.count as u64, "item")));
-    println!("{}", st.dim(&p.description));
+    for l in wrap(&p.description, width(), 0) {
+        println!("{}", st.dim(&l));
+    }
     if let Some(t) = p.target_bytes {
         println!("{}", st.dim(&format!("target: free {}", bytes(t))));
     }
@@ -765,7 +782,11 @@ pub fn clean_summary(res: &crate::clean::CleanResult) {
             "{} {}  {}",
             st.dim("Would free"),
             st.good(&st.bold(&bytes(res.freed_bytes))),
-            st.dim(&format!("· {} · {} stay · nothing removed (dry run)", plural(res.cleaned as u64, "item"), res.skipped))
+            st.dim(&format!(
+                "· {}{} · nothing removed (dry run)",
+                plural(res.cleaned as u64, "item"),
+                if res.skipped > 0 { format!(" · {} stay", res.skipped) } else { String::new() }
+            ))
         );
         return;
     }
@@ -778,17 +799,13 @@ pub fn clean_summary(res: &crate::clean::CleanResult) {
     }
     // Free space only counts what the background erase has finished.
     let pending = if res.erasing_bytes > 0 { st.dim(&format!(" (+{} erasing)", bytes(res.erasing_bytes))) } else { String::new() };
-    println!(
-        "{} {}  {} {} {} {}{}   {}",
-        st.bold("Freed"),
-        st.good(&st.bold(&bytes(res.freed_bytes))),
-        st.dim("· free"),
-        bytes(res.disk_free_before),
-        st.dim("→"),
-        st.bold(&bytes(res.disk_free_after)),
-        pending,
-        st.dim(&extra.join(" · "))
-    );
+    // "free 74.2 GB → 74.2 GB" says nothing: one number when they round the same.
+    let free = if bytes(res.disk_free_before) == bytes(res.disk_free_after) {
+        format!("{} {}", st.dim("· free"), st.bold(&bytes(res.disk_free_after)))
+    } else {
+        format!("{} {} {} {}", st.dim("· free"), bytes(res.disk_free_before), st.dim("→"), st.bold(&bytes(res.disk_free_after)))
+    };
+    println!("{} {}  {}{}   {}", st.bold("Freed"), st.good(&st.bold(&bytes(res.freed_bytes))), free, pending, st.dim(&extra.join(" · ")));
 }
 
 #[cfg(test)]

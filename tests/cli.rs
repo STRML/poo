@@ -116,6 +116,28 @@ fn folders_turned_down_in_setup_stay_out() {
 }
 
 #[test]
+fn scan_root_walks_only_that_folder() {
+    let home = std::env::temp_dir().join(format!("poo-cli-root-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    let sandbox = home.join("sandbox/app");
+    std::fs::create_dir_all(sandbox.join("target/debug")).unwrap();
+    std::fs::write(sandbox.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+    std::fs::write(sandbox.join("target/debug/big"), vec![1u8; 3_000_000]).unwrap();
+    // A global cache that a default scan would list.
+    std::fs::create_dir_all(home.join("Library/Caches/com.example.app")).unwrap();
+    std::fs::write(home.join("Library/Caches/com.example.app/blob"), vec![1u8; 3_000_000]).unwrap();
+    let o = poo_in(&home, &["scan", "--root", sandbox.parent().unwrap().to_str().unwrap(), "--json"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = poo_in(&home, &["ls", "-n", "0", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let paths: Vec<&str> = v["items"].as_array().unwrap().iter().map(|i| i["path"].as_str().unwrap()).collect();
+    let root = std::fs::canonicalize(home.join("sandbox")).unwrap();
+    assert!(paths.iter().any(|p| p.ends_with("app/target")), "{:?}", paths);
+    assert!(paths.iter().all(|p| p.starts_with(root.to_str().unwrap())), "outside the root: {:?}", paths);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
 fn status_words_from_ls_work_as_tier_filters() {
     for t in ["unused", "in use", "in-use", "check-first", "cold"] {
         let o = poo(&["ls", "--tier", t, "--text"], "80");
