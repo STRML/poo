@@ -929,7 +929,8 @@ fn tier_risks(tier: Tier, risks: &mut Vec<Risk>) {
     }
 }
 
-fn classify(raw: &Raw, rule: &Rule, cat: &Catalog, cfg: &Config, info: Option<&CheckoutInfo>, procs_list: &[Proc], extra_tools: &[String]) -> Verdict {
+#[allow(clippy::too_many_arguments)]
+fn classify(raw: &Raw, rule: &Rule, cat: &Catalog, cfg: &Config, safety: &crate::safety::Safety, info: Option<&CheckoutInfo>, procs_list: &[Proc], extra_tools: &[String]) -> Verdict {
     let mut v = Verdict { tier: Tier::Warm, reasons: raw.reasons.clone(), risks: raw.risks.clone() };
     let cost = raw.cost.unwrap_or(rule.cost);
     let finish = |mut v: Verdict, t: Tier| {
@@ -959,7 +960,24 @@ fn classify(raw: &Raw, rule: &Rule, cat: &Catalog, cfg: &Config, info: Option<&C
         v.risks.push(Risk::new("build-running", RiskLevel::Danger, format!("{} is running in this checkout; cleaning now can break that build", b)));
         return finish(v, Tier::Hot);
     }
+    // The user's own lists ([safety] in config.toml).
+    let path = raw.path.to_string_lossy();
+    let subject = crate::safety::Subject { path: &path, rule: &rule.id, bucket: &rule.bucket, tags: &rule.tags };
+    if let Some(why) = safety.kept(&subject) {
+        v.reasons.insert(0, why.clone());
+        v.risks.push(Risk::new("kept-by-you", RiskLevel::Danger, format!("{} (safety.keep)", why)));
+        return finish(v, Tier::Protected);
+    }
+    let check_first = safety.check_first(&subject);
+    let ask = |mut v: Verdict, why: String| {
+        v.reasons.insert(0, why.clone());
+        v.risks.push(Risk::new("check-first-by-you", RiskLevel::Force, format!("{} (safety.check_first)", why)));
+        finish(v, Tier::Review)
+    };
     if let Some(t) = raw.tier.or(rule.tier) {
+        if let (Some(why), true) = (&check_first, t.rank() < Tier::Review.rank()) {
+            return ask(v, why.clone());
+        }
         return finish(v, t);
     }
     if cost == Cost::Data {
@@ -972,6 +990,9 @@ fn classify(raw: &Raw, rule: &Rule, cat: &Catalog, cfg: &Config, info: Option<&C
         v.reasons.push("project is protected".into());
         v.risks.push(Risk::new("protected-project", RiskLevel::Danger, "you marked this project protected"));
         return finish(v, Tier::Protected);
+    }
+    if let Some(why) = check_first {
+        return ask(v, why);
     }
     if cost == Cost::None {
         v.reasons.insert(0, "nothing to rebuild".into());
@@ -988,14 +1009,19 @@ fn classify(raw: &Raw, rule: &Rule, cat: &Catalog, cfg: &Config, info: Option<&C
     let item_t = raw.last_used.or(raw.sized.as_ref().map(|s| s.0.newest).filter(|t| *t > 0));
     let item_age = item_t.map(|i| (t - i).max(0));
     let presence: Vec<String> = info.map(|i| i.presence.clone()).unwrap_or_default();
-    if item_age.map_or(false, |a| a < 3600) {
-        v.reasons.push("used in the last hour".into());
-        v.risks.push(Risk::new("recent", RiskLevel::Force, "used in the last hour"));
+    let hot_secs = cfg.scan.hot_minutes as i64 * 60;
+    if item_age.is_some_and(|a| a < hot_secs) {
+        let when = if hot_secs == 3600 { "in the last hour".to_string() } else { format!("in the last {} minutes", cfg.scan.hot_minutes) };
+        v.reasons.push(format!("used {}", when));
+        v.risks.push(Risk::new("recent", RiskLevel::Force, format!("used {}", when)));
         return finish(v, Tier::Hot);
     }
     if !presence.is_empty() {
         v.reasons.push(format!("{} working in this checkout", presence.join(", ")));
         v.risks.push(Risk::new("agent-active", RiskLevel::Force, format!("{} is open here; cleaning costs it a rebuild", presence.join(", "))));
+    } else if let Some(why) = safety.disposable(&subject) {
+        v.reasons.insert(0, why);
+        return finish(v, Tier::Cold);
     }
     if policy == ProjectPolicy::Active {
         v.reasons.push("project marked active".into());
@@ -1190,6 +1216,7 @@ fn build_report(
         }
     }
 
+    let safety = crate::safety::Safety::new(&cfg.safety);
     let mut items: Vec<Item> = vec![];
     for mut raw in kept {
         let Some(rule) = cat.rule(&raw.rule) else { continue };
@@ -1241,7 +1268,7 @@ fn build_report(
                 }
             }
         }
-        let verdict = classify(&raw, rule, cat, cfg, info.as_ref(), procs_list, &extra_tools);
+        let verdict = classify(&raw, rule, cat, cfg, &safety, info.as_ref(), procs_list, &extra_tools);
         let (mut tier, mut reasons, mut risks) = (verdict.tier, verdict.reasons, verdict.risks);
         if let Some(k) = tool_kept.get(raw.path.to_string_lossy().as_ref()) {
             tool_keeps(k, sized.bytes, now(), &mut tier, &mut reasons, &mut risks);

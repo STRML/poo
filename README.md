@@ -161,9 +161,26 @@ Every item gets a tier. Plans (`quick`, `stale` shown as "not in use", `deep`,
 | review | needs a human look: big downloads (simulator runtimes, SDKs, toolchains, models), unknown ignored folders, worktrees with uncommitted work | never |
 | protected | data, Docker volumes, projects you protected | never |
 
-Schedules, the low-disk guard and agent hooks never remove `review` or `protected` items, in
-any mode, even when the disk is full. The app lists big downloads under Big Downloads (and
+Schedules and the low-disk guard clean up to `idle` (`safety.auto_max_tier`): what nothing is
+using. Only when that cannot lift the disk back above the guard's threshold does the guard
+also clean items in use, least regret first. Schedules, the guard and agent hooks never remove
+`review` or `protected` items, in any mode, even when the disk is full. The app lists big downloads under Big Downloads (and
 offers them from the menu bar when space is low) so you pick which ones go.
+
+You decide what is safe to delete. Settings > Cleaning in the app (or `poo config`)
+sets when things count as active, idle or unused, how far schedules and the guard go
+(`safety.auto_max_tier`), and three lists of folders, globs, buckets, rules or tags:
+
+```sh
+poo config add safety.keep ~/dev/data-app/fixtures      # never cleaned
+poo config add safety.check_first bucket:models         # only when you pick it
+poo config add safety.disposable '~/scratch/**'         # unused as soon as nothing uses it
+poo config set safety.auto_max_tier cold                # schedules stop at unused (default idle)
+poo history --rebuilt                                   # what came back after a clean
+```
+
+Right-click any item for the same choices. Agents may tighten these on their own; anything
+that lets poo clean more or sooner needs your yes.
 
 Mark projects `active`, `stale` or `protected` with `poo projects set`. Tune
 `scan.keep_recent_checkouts` and `scan.idle_hours` to how many checkouts you build at once.
@@ -247,7 +264,9 @@ and the questions worth asking you, so an agent can tailor poo to your workflow.
 
 ## Configuration and mods
 
-Settings live in `~/.config/poo/config.toml` (`poo config keys` lists them). Everything poo
+Every setting, Poo.app's included, lives in `~/.config/poo/config.toml`: edit it by hand,
+with `poo config set|add|rm|unset|edit`, from the app, or through your agent; the app
+follows changes live. `poo config keys` lists them all. Everything poo
 knows is a built-in mod in the same TOML format you can write: about 650 rules and 96
 project stacks, covering
 

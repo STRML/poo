@@ -370,6 +370,41 @@ pub fn setup_brief(cfg: &Config, cat: &Catalog, r: &Report) -> String {
     }
     push(&mut s, String::new());
 
+    // Where poo has been too eager: cleaned, then rebuilt within days.
+    let back = crate::ops::rebuilt_after_clean(r, 14);
+    if !back.is_empty() {
+        push(&mut s, "## Cleaned, then rebuilt (poo cleaned these too soon for this user)".into());
+        let mut by_rule: std::collections::BTreeMap<&str, (usize, u64, i64, Vec<&str>)> = Default::default();
+        for b in &back {
+            let e = by_rule.entry(b.rule.as_str()).or_insert((0, 0, i64::MAX, vec![]));
+            e.0 += 1;
+            e.1 += b.bytes_now;
+            e.2 = e.2.min(b.back_after_secs);
+            if !e.3.contains(&b.actor.as_str()) {
+                e.3.push(b.actor.as_str());
+            }
+        }
+        for (rule, (n, bytes_now, soonest, actors)) in &by_rule {
+            push(&mut s, format!("- `{}`: {} back ({} now), the soonest {} after the clean, cleaned by {}", rule, crate::util::plural(*n as u64, "item"), bytes(*bytes_now), crate::util::span(*soonest), actors.join(", ")));
+        }
+        push(&mut s, "Each one cost the user a rebuild or redownload. Lengthen that rule's window (`poo rules set <rule> warm_days=N`), mark the project active, add the folder to `safety.check_first`, or narrow the schedule that cleaned it. `poo history --rebuilt` lists the paths.".into());
+        push(&mut s, String::new());
+    }
+
+    push(&mut s, "## Current safety settings".into());
+    let sc = &cfg.scan;
+    let pace = serde_json::to_value(sc.pace).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+    push(&mut s, format!("- Active now: used in the last {} min. Unused after {}d; idle after {}d with nobody there. Other checkouts idle after {}h; the {} newest checkouts per repo stay in use. Landed worktrees unused after {}h quiet; agent worktrees nobody has open idle after {}h. Pace {}.", sc.hot_minutes, sc.warm_days, sc.idle_days, sc.idle_hours, sc.keep_recent_checkouts, sc.landed_idle_hours, sc.worktree_idle_hours, pace));
+    push(&mut s, format!("- Schedules and the low-disk guard clean up to `{}`; agents without asking up to `{}`.", cfg.safety.auto_tier().as_str(), cfg.agents.auto_clean_max_tier.as_str()));
+    let list = |l: &[String]| if l.is_empty() { "none".to_string() } else { l.join(", ") };
+    push(&mut s, format!("- safety.keep: {}. safety.check_first: {}. safety.disposable: {}.", list(&cfg.safety.keep), list(&cfg.safety.check_first), list(&cfg.safety.disposable)));
+    let sched: Vec<String> = cfg.schedule.iter().filter(|x| x.enabled).map(|x| format!("{} ({} every {})", x.id, x.plan, x.every)).collect();
+    push(&mut s, format!("- Schedules: {}. Mods of the user's own: {}.", if sched.is_empty() { "none".into() } else { sched.join(", ") }, {
+        let own: Vec<&str> = cat.mods.iter().filter(|m| !m.builtin).map(|m| m.id.as_str()).collect();
+        if own.is_empty() { "none".to_string() } else { own.join(", ") }
+    }));
+    push(&mut s, String::new());
+
     let unknown: Vec<_> = r.items.iter().filter(|i| i.bucket == "other").take(15).collect();
     if !unknown.is_empty() {
         push(&mut s, "## Folders poo cannot explain yet (candidates for new rules)".into());
@@ -388,12 +423,19 @@ pub fn setup_brief(cfg: &Config, cat: &Catalog, r: &Report) -> String {
     push(&mut s, format!("Mods loaded: {}", cat.mods.iter().map(|m| format!("{} ({} rules{})", m.id, m.rules, if m.enabled { "" } else { ", disabled" })).collect::<Vec<_>>().join(", ")));
     push(&mut s, String::new());
 
+    push(&mut s, "## The balance to strike".into());
+    push(&mut s, "Free as much as possible without getting in the user's way. Every clean of something they still use costs a rebuild, a redownload or a broken run, and that is worse than a few GB kept a little longer. So: keep whatever the user is working on (the projects, worktrees and stacks in flight this week, judged from git activity, open agents and what they tell you) out of reach of schedules and agents; let what is clearly finished, orphaned, landed or reproducible in seconds go early and on its own. Expensive rebuilds (Xcode DerivedData, Rust target, Docker images, models, simulator runtimes) deserve longer windows or check_first; cheap ones (package caches, logs, node_modules of parked projects) can be disposable. Change what the evidence shows: the rebuilt list above, `poo history`, the projects' activity, rather than everything at once.".into());
+    push(&mut s, String::new());
+
     push(&mut s, "## What to decide with the user".into());
     for q in [
         "Dev roots: which folders hold their projects? Confirm or fix the detected roots (`poo roots add/rm`).",
         "Active work: which projects and worktrees are in flight right now? Mark them `active` so their builds stay warm (`poo projects set PATH active`).",
         "Dormant work: which projects are finished or parked? Mark them `stale` so their build output and dependencies count as cold.",
-        "Precious folders: anything poo must never touch (generated data they cannot recreate, fixtures, large datasets)? Mark the project `protected` or disable the rule.",
+        "Precious folders: anything poo must never touch (generated data they cannot recreate, fixtures, large datasets, a model they fine-tuned)? `poo config add safety.keep <folder|glob|bucket:id|rule:id>`, or mark the whole project `protected`.",
+        "Ask first: things that are reproducible but slow or annoying to get back (a big Docker image, a toolchain, a dataset download)? `poo config add safety.check_first ...`: only cleaned when the user picks them.",
+        "Disposable: things they never mind losing (scratch folders, experiments, a monorepo's node_modules that installs in seconds)? `poo config add safety.disposable ...`: unused as soon as nothing is using them.",
+        "How far routine cleanups go: `safety.auto_max_tier` (junk, cold, idle or warm; default idle, what nothing is using). The low-disk guard goes past it only when the disk is still below its trigger afterwards. Lower it if schedules cleaned things the user still wanted; raise it to warm only if they want routine cleanups to take in-use caches too.",
         "Worktree habits: do agents create worktrees per task? How soon after merging are those disposable? Tune `scan.worktree_idle_hours` (default 4, builds of agent worktrees nobody has open go idle) and `scan.landed_idle_hours` (default 1, after a merge). Squash and rebase merges count; `scan.pr_lookup` also asks GitHub through `gh`.",
         "Pace: one knob for all windows: `scan.pace = relaxed` (keep builds twice as long) or `eager` (half as long).",
         "Rebuild tolerance: how painful is a cold rebuild for their main stacks (Xcode, Rust, Node)? Raise warm_days for expensive stacks, lower it for cheap ones.",
@@ -405,12 +447,12 @@ pub fn setup_brief(cfg: &Config, cat: &Catalog, r: &Report) -> String {
         "Agent hooks: offer `poo hooks install claude|codex` (clean a worktree's build output when an agent finishes there). They edit the agent's own settings, so install only after the user says yes.",
         "Packs: are there stacks or apps they never want touched, or extra ones to turn on? `poo rules ls --hits` shows what matched; `poo rules disable --tag <t>` turns a pack off.",
         "Buckets: does the default grouping match how they think? Rename, merge, reorder or hide buckets.",
-        "Unexplained space: `poo suggest` lists big folders no rule covers; offer to draft a rule for each and, with their OK, share it with `poo mods submit`.",
+        "Unexplained and unmatched space: the folders above, `poo ls other` and `poo suggest` are space poo cannot act on yet. Also look at their own setup for what no rule names: custom build folders from their build scripts (Makefile, package.json scripts, CI config, .gitignore entries), per-project caches, tool homes in ~/, in-repo datasets and generated code. Write a mod for these in ~/.config/poo/mods/<user>/ so poo matches them, with the right cost, stacks and `running_apps`; with their OK, share the generic ones with `poo mods submit`.",
     ] {
         push(&mut s, format!("- {}", q));
     }
     push(&mut s, String::new());
-    push(&mut s, "Infer what you can from memory, their repos, CLAUDE.md/AGENTS.md conventions (where builds go, how worktrees are named) and the data above. Ask the rest in one short message, together with your proposal, and wait for the answer before applying. Never change `agents.auto_clean_max_tier`, add roots, schedules or hooks without a yes. Suggest structural fixes too, for example keeping each worktree's build outputs under one build/ folder, or Rust `[profile.dev] debug = \"line-tables-only\"`.".into());
+    push(&mut s, "Infer what you can from memory, their repos, CLAUDE.md/AGENTS.md conventions (where builds go, how worktrees are named) and the data above. Ask the rest in one short message, together with your proposal, and wait for the answer before applying. Never change `agents.auto_clean_max_tier`, `safety.*`, the scan windows, roots, schedules or hooks without a yes; poo stops with exit 5 (or `needs_approval`) on changes that let it clean more until you pass `--yes` after the user agreed. Suggest structural fixes too, for example keeping each worktree's build outputs under one build/ folder, or Rust `[profile.dev] debug = \"line-tables-only\"`.".into());
     push(&mut s, String::new());
 
     push(&mut s, "## Commands to apply it".into());
@@ -421,7 +463,12 @@ pub fn setup_brief(cfg: &Config, cat: &Catalog, r: &Report) -> String {
         "poo rules disable system.app-caches       poo rules enable system.sandbox-caches",
         "poo buckets set build --name \"Builds\" --order 5     poo buckets add work --name \"Work repos\" --color \"#FF9500\"",
         "poo rules set rust.target bucket=work    (move a rule to another bucket)",
-        "poo config set agents.auto_clean_max_tier cold",
+        "poo config set agents.auto_clean_max_tier cold     poo config set safety.auto_max_tier idle",
+        "poo config add safety.keep ~/dev/data-app/fixtures     poo config add safety.check_first bucket:models rule:docker.images",
+        "poo config add safety.disposable '~/scratch/**' tag:logs     poo config rm safety.disposable '~/scratch/**'",
+        "poo config set scan.hot_minutes 120     poo config unset scan.warm_days     poo config keys",
+        "poo history --rebuilt   (what came back after a clean: windows too short there)",
+        "poo suggest --write <user>     (draft rules for unmatched folders; fill every TODO, then poo mods validate)",
         "poo config set scan.keep_recent_checkouts 3     poo config set scan.idle_hours 4",
         "poo config set scan.pace eager     poo config set scan.worktree_idle_hours 8",
         "poo rules disable --tag games     poo rules enable --tag <pack>",

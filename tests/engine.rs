@@ -126,6 +126,24 @@ recommend = "Manage it in Fake.app"
     let e = poo::ops::resolve_ids(&report, &[media.id.clone()]).unwrap_err();
     assert!(e.downcast_ref::<poo::ops::ReportOnlyError>().is_some());
 
+    // Your own [safety] lists set tiers, and clean checks them again: a report made before
+    // you kept something cannot remove it.
+    let mut mine = cfg.clone();
+    mine.safety.keep = vec!["~/tools/othercache".into()];
+    mine.safety.check_first = vec!["rule:fake.cache".into()];
+    let r2 = scan::scan(&mine, &cat, &opts);
+    let tier_of = |rule: &str| r2.items.iter().find(|i| i.rule == rule).unwrap().tier;
+    assert_eq!(tier_of("fake.nocmd"), Tier::Protected);
+    assert_eq!(tier_of("fake.cache"), Tier::Review);
+    let o = CleanOptions::from_config(&mine, RiskLevel::Force, true, "cli");
+    assert!(clean::admit(&get("fake.nocmd"), &cat, &o, &[]).unwrap_err().contains("safety.keep"));
+    let o = CleanOptions::from_config(&mine, RiskLevel::Danger, true, "schedule:nightly");
+    assert!(clean::admit(&get("fake.cache"), &cat, &o, &[]).unwrap_err().contains("safety.check_first"));
+    let o = CleanOptions { unattended: true, ..CleanOptions::from_config(&mine, RiskLevel::Force, true, "mcp") };
+    assert!(clean::admit(&get("fake.cache"), &cat, &o, &[]).unwrap_err().contains("safety.check_first"));
+    let o = CleanOptions::from_config(&mine, RiskLevel::Force, true, "cli");
+    assert!(clean::admit(&get("fake.cache"), &cat, &o, &[]).is_ok(), "a person picking it with --include-in-use may");
+
     // C12: the probe says no -> skipped, nothing ran.
     let real = CleanOptions { dry_run: false, ..Default::default() };
     let res = clean::clean(&[fake.clone()], &cat, &real);

@@ -324,6 +324,102 @@ pub fn set_config_key(cfg: &Config, key: &str, value: &str) -> Result<Config> {
     Ok(new)
 }
 
+/// Resets one dotted key to its default.
+pub fn unset_config_key(cfg: &Config, key: &str) -> Result<Config> {
+    let mut root = toml::Value::try_from(cfg)?;
+    let parts: Vec<&str> = key.split('.').collect();
+    let mut cur = &mut root;
+    for (i, part) in parts.iter().enumerate() {
+        let table = cur.as_table_mut().ok_or_else(|| anyhow!("`{}` is not a table", parts[..i].join(".")))?;
+        if i == parts.len() - 1 {
+            if table.remove(*part).is_none() {
+                bail!("no config key `{}`", key);
+            }
+            break;
+        }
+        cur = table.get_mut(*part).ok_or_else(|| anyhow!("no config key `{}`", key))?;
+    }
+    root.try_into().map_err(|e| anyhow!("resetting {}: {}", key, e))
+}
+
+const SAFETY_LISTS: [&str; 3] = ["safety.keep", "safety.check_first", "safety.disposable"];
+
+/// Adds entries to (or removes them from) a list key such as `safety.keep` or `scan.exclude`.
+/// An entry added to one safety list leaves the other two, so it has one meaning.
+pub fn edit_config_list(cfg: &Config, cat: &Catalog, key: &str, values: &[String], add: bool) -> Result<Config> {
+    let current = serde_json::to_value(cfg)?;
+    let mut cur = &current;
+    for k in key.split('.') {
+        cur = cur.get(k).ok_or_else(|| anyhow!("no config key `{}`", key))?;
+    }
+    let mut list: Vec<String> = match cur {
+        Value::Array(a) => a.iter().map(|v| v.as_str().map(String::from).ok_or_else(|| anyhow!("`{}` is not a list of strings", key))).collect::<Result<_>>()?,
+        _ => bail!("`{}` is not a list; use `poo config set`", key),
+    };
+    let safety = SAFETY_LISTS.contains(&key);
+    let mut out = cfg.clone();
+    let home = crate::util::home().to_string_lossy().trim_end_matches('/').to_string();
+    for v in values {
+        let mut v = v.trim().to_string();
+        // Folders under home are kept as ~/…, readable and the same on every Mac.
+        if v == home || v.starts_with(&format!("{}/", home)) {
+            v = format!("~{}", &v[home.len()..]);
+        }
+        if add {
+            if safety {
+                crate::safety::validate(&v, cat).map_err(|e| anyhow!("{}: {}", v, e))?;
+                for other in SAFETY_LISTS.iter().filter(|k| **k != key) {
+                    let l = safety_list(&mut out, other);
+                    l.retain(|e| e != &v);
+                }
+            }
+            if !list.contains(&v) {
+                list.push(v);
+            }
+        } else {
+            let before = list.len();
+            list.retain(|e| e != &v);
+            if list.len() == before {
+                bail!("`{}` is not in {}", v, key);
+            }
+        }
+    }
+    let toml_list = toml::Value::Array(list.into_iter().map(toml::Value::String).collect());
+    set_config_key(&out, key, &toml_list.to_string())
+}
+
+fn safety_list<'a>(cfg: &'a mut Config, key: &str) -> &'a mut Vec<String> {
+    match key {
+        "safety.keep" => &mut cfg.safety.keep,
+        "safety.check_first" => &mut cfg.safety.check_first,
+        _ => &mut cfg.safety.disposable,
+    }
+}
+
+/// Values serde accepts but poo does not: refused when set, so a typo never loosens safety.
+pub fn check_config(old: &Config, new: &Config, cat: &Catalog) -> Result<()> {
+    let t = new.safety.auto_max_tier;
+    if t.rank() > Tier::Warm.rank() {
+        bail!("safety.auto_max_tier can be junk, cold, idle or warm, not {}: active, check-first and kept items never clean on their own", t.as_str());
+    }
+    let t = new.agents.auto_clean_max_tier;
+    if t.rank() > Tier::Warm.rank() {
+        bail!("agents.auto_clean_max_tier can be junk, cold, idle or warm, not {}", t.as_str());
+    }
+    for (k, (a, b)) in SAFETY_LISTS.iter().zip([(&old.safety.keep, &new.safety.keep), (&old.safety.check_first, &new.safety.check_first), (&old.safety.disposable, &new.safety.disposable)]) {
+        for e in b.iter().filter(|e| !a.contains(e)) {
+            crate::safety::validate(e, cat).map_err(|err| anyhow!("{}: {}", k, err))?;
+        }
+    }
+    if !["all", "not_in_use"].contains(&new.app.overview_items.as_str()) {
+        bail!("app.overview_items is all or not_in_use");
+    }
+    if !["grouped", "ranked", "classic"].contains(&new.app.overview_area_style.as_str()) {
+        bail!("app.overview_area_style is grouped, ranked or classic");
+    }
+    Ok(())
+}
+
 pub fn set_rule(ctx: &Ctx, id: &str, assignments: &[String]) -> Result<Config> {
     if ctx.cat.rule(id).is_none() {
         bail!("unknown rule `{}` (see `poo rules`)", id);
@@ -591,4 +687,60 @@ pub fn validate_mods(ctx: &Ctx) -> Value {
 
 pub fn path_exists(p: &str) -> bool {
     Path::new(&expand(p)).exists()
+}
+
+/// Something poo cleaned that came back: a sign poo cleaned it too early for this user.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Rebuilt {
+    pub path: String,
+    pub rule: String,
+    pub bucket: String,
+    /// Who cleaned it: cli, app, mcp, schedule:<id>, hook:<agent>.
+    pub actor: String,
+    /// The tier it had when it was cleaned.
+    pub tier: String,
+    pub cleaned_at: i64,
+    /// Seconds from the clean to the first sign of use afterwards.
+    pub back_after_secs: i64,
+    pub bytes_now: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+/// Items cleaned in the last `days` that exist again and were used after the clean,
+/// newest clean first. One entry per path.
+pub fn rebuilt_after_clean(report: &Report, days: i64) -> Vec<Rebuilt> {
+    let since = now() - days * 86400;
+    let by_path: std::collections::HashMap<&str, &Item> = report.items.iter().map(|i| (i.path.as_str(), i)).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = vec![];
+    for e in crate::clean::history(5000) {
+        let at = e["at"].as_i64().unwrap_or(0);
+        if at < since {
+            break;
+        }
+        // Skips and failures carry a status; cleans do not.
+        // Junk regrowing costs nothing: only things that needed a rebuild count.
+        if e.get("status").is_some() || e["bytes"].as_u64().unwrap_or(0) == 0 || e["tier"] == "junk" {
+            continue;
+        }
+        let path = e["path"].as_str().unwrap_or_default();
+        if path.contains("://") || !seen.insert(path.to_string()) {
+            continue;
+        }
+        let Some(item) = by_path.get(path) else { continue };
+        let Some(used) = item.last_used.filter(|u| *u > at) else { continue };
+        out.push(Rebuilt {
+            path: path.to_string(),
+            rule: e["rule"].as_str().unwrap_or(&item.rule).to_string(),
+            bucket: item.bucket.clone(),
+            actor: e["actor"].as_str().unwrap_or("").to_string(),
+            tier: e["tier"].as_str().unwrap_or("").to_string(),
+            cleaned_at: at,
+            back_after_secs: used - at,
+            bytes_now: item.bytes,
+            project: item.project.clone(),
+        });
+    }
+    out
 }

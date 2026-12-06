@@ -30,6 +30,11 @@ pub struct CleanOptions {
     pub backup: crate::config::BackupConfig,
     /// Erase moved folders in a detached `poo gc` so the clean returns quickly.
     pub background_delete: bool,
+    /// The user's `[safety]` lists, checked again here: the report may predate them.
+    pub safety: std::sync::Arc<crate::safety::Safety>,
+    /// Nobody picked these items (an agent without the user's approval): check-first
+    /// items are refused, as they are for schedules and hooks.
+    pub unattended: bool,
 }
 
 impl Default for CleanOptions {
@@ -42,6 +47,8 @@ impl Default for CleanOptions {
             actor: "cli".into(),
             backup: Default::default(),
             background_delete: false,
+            safety: Default::default(),
+            unattended: false,
         }
     }
 }
@@ -57,6 +64,8 @@ impl CleanOptions {
             actor: actor.into(),
             backup: cfg.backup.clone(),
             background_delete: true,
+            safety: std::sync::Arc::new(crate::safety::Safety::new(&cfg.safety)),
+            unattended: false,
         }
     }
 }
@@ -962,8 +971,27 @@ pub fn admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &[Proc
     }
     // Check-first and kept items (simulator runtimes, SDKs, models, data) are only removed
     // when someone picks them: never by a schedule or a hook, whatever plan or mode it runs.
-    if matches!(item.tier, Tier::Review | Tier::Protected) && (opts.actor.starts_with("schedule") || opts.actor.starts_with("hook")) {
+    let scheduled = opts.actor.starts_with("schedule") || opts.actor.starts_with("hook");
+    if matches!(item.tier, Tier::Review | Tier::Protected) && scheduled {
         return Err(format!("{}; only removed when you pick it, never on a schedule", if item.tier == Tier::Review { "marked check first" } else { "kept" }));
+    }
+    // Your own lists, as they are now.
+    if !opts.safety.is_empty() {
+        let tags = cat.rule(&item.rule).map(|r| r.tags.as_slice()).unwrap_or(&[]);
+        let subject = crate::safety::Subject::of(item, tags);
+        if let Some(why) = opts.safety.kept(&subject) {
+            if opts.mode < RiskLevel::Danger || scheduled {
+                return Err(format!("{} (safety.keep; needs --dangerously-include-protected)", why));
+            }
+        }
+        if let Some(why) = opts.safety.check_first(&subject) {
+            if scheduled || opts.unattended {
+                return Err(format!("{}; only removed when someone picks it (safety.check_first)", why));
+            }
+            if opts.mode < RiskLevel::Force {
+                return Err(format!("{} (safety.check_first; needs --include-in-use)", why));
+            }
+        }
     }
     let mut warnings = admit_static(item, cat, opts.mode, opts.max_tier)?;
     if !item.path.contains("://") {

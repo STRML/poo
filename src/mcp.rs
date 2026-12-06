@@ -63,16 +63,16 @@ fn tools() -> Value {
          }}},
         {"name": "explain_path", "description": "Which rules match a path, whether git ignores it, and how it appears in the report.",
          "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}},
-        {"name": "configure", "description": "Change poo's configuration. Actions: add_root, remove_root, set_project_policy (path, policy: active|stale|protected|auto), disable_rule / enable_rule (id, or tag/group/bucket/stack for many), set_rule (id, values: [\"warm_days=7\", \"bucket=work\"]), add_bucket / set_bucket (id, name, order, color, symbol, description, hidden), remove_bucket (id, move_to), set (key, value) for config keys like agents.auto_clean_max_tier (raising it needs approved_by_user), setup_done (by, notes). Propose changes to the user before applying them.",
+        {"name": "configure", "description": "Change poo's configuration. Actions: add_root, remove_root, set_project_policy (path, policy), disable_rule / enable_rule (id, or tag/group/bucket/stack), set_rule (id, values), add_bucket / set_bucket / remove_bucket, set (key, value), add / remove (key, values) for lists, unset (key), setup_done (by, notes). What is safe to delete and when things count as unused: see `key`. Changes that let poo clean more or sooner need approved_by_user. Propose changes to the user before applying them.",
          "inputSchema": {"type": "object", "properties": {
             "action": {"type": "string"}, "path": {"type": "string"}, "policy": {"type": "string"},
             "id": {"type": "string"}, "values": {"type": "array", "items": {"type": "string"}},
             "name": {"type": "string"}, "order": {"type": "integer"}, "color": {"type": "string"},
             "symbol": {"type": "string"}, "description": {"type": "string"}, "hidden": {"type": "boolean"},
-            "move_to": {"type": "string"}, "key": {"type": "string"}, "value": {"type": "string"},
+            "move_to": {"type": "string"}, "key": {"type": "string", "description": "Dotted config key (`poo config keys`). [safety]: auto_max_tier (junk|cold|idle|warm: how far schedules and the guard go), keep (never cleaned), check_first (only when someone picks it), disposable (unused as soon as nothing uses it); entries are folders, globs, bucket:<id>, rule:<id> or tag:<tag>. Windows: scan.hot_minutes, scan.warm_days, scan.idle_days, scan.idle_hours, scan.keep_recent_checkouts, scan.landed_idle_hours, scan.worktree_idle_hours, scan.pace."}, "value": {"type": "string"},
             "tag": {"type": "string"}, "group": {"type": "string"}, "bucket": {"type": "string"}, "stack": {"type": "string"},
             "by": {"type": "string"}, "notes": {"type": "string"},
-            "approved_by_user": {"type": "boolean", "default": false, "description": "Required to raise agents.auto_clean_max_tier; only after the user said yes"}
+            "approved_by_user": {"type": "boolean", "default": false, "description": "Required for changes that let poo clean more or sooner on its own (raising a tier, removing from keep or check_first, adding to disposable, shortening a window); only after the user said yes"}
          }, "required": ["action"]}},
         {"name": "setup_brief", "description": "A brief for configuring poo to this user's workflows: machine, space, projects, duplication, everything poo knows, questions to ask and commands to apply.",
          "inputSchema": {"type": "object", "properties": {}}},
@@ -224,6 +224,7 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
             }
             v["setup_completed"] = json!(ctx.cfg.setup.completed_at.is_some());
             v["autonomy_max_tier"] = json!(ctx.cfg.agents.auto_clean_max_tier);
+            v["safety"] = json!(ctx.cfg.safety);
             Ok(v)
         }
         "list_items" => {
@@ -288,6 +289,7 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
             }
             let mut opts = CleanOptions::from_config(&ctx.cfg, mode, dry, "mcp");
             opts.max_tier = Some(if approved { Tier::Warm } else { limit });
+            opts.unattended = !approved;
             // Waits a minute for another clean (the low-disk guard, the app) before giving up.
             let _lock = if dry {
                 None
@@ -351,14 +353,13 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
                     ops::set_bucket(ctx, &need("id")?, e, action == "add_bucket")?
                 }
                 "remove_bucket" => ops::remove_bucket(ctx, &need("id")?, s(a, "move_to").as_deref())?,
-                "set" => {
-                    let (k, v) = (need("key")?, need("value")?);
-                    let raises = k == "agents.auto_clean_max_tier" && Tier::parse(&v).map_or(false, |t| t.rank() > ctx.cfg.agents.auto_clean_max_tier.rank());
-                    if raises && !a.get("approved_by_user").and_then(|x| x.as_bool()).unwrap_or(false) {
-                        return Ok(json!({"status": "needs_approval", "message": format!("Not changed. Raising agents.auto_clean_max_tier from {} to {} lets agents clean more without asking; call again with approved_by_user: true after the user agrees.", ctx.cfg.agents.auto_clean_max_tier.as_str(), v)}));
-                    }
-                    ops::set_config_key(&ctx.cfg, &k, &v)?
+                "set" => ops::set_config_key(&ctx.cfg, &need("key")?, &need("value")?)?,
+                "add" | "remove" => {
+                    let vals: Vec<String> = a.get("values").and_then(|v| v.as_array()).map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                    let vals = if vals.is_empty() { vec![need("value")?] } else { vals };
+                    ops::edit_config_list(&ctx.cfg, &ctx.cat, &need("key")?, &vals, action == "add")?
                 }
+                "unset" => ops::unset_config_key(&ctx.cfg, &need("key")?)?,
                 "setup_done" => {
                     let mut c = ctx.cfg.clone();
                     c.setup.completed_at = Some(crate::util::now());
@@ -368,6 +369,11 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
                 }
                 _ => return Err(anyhow!("unknown action `{}`", action)),
             };
+            ops::check_config(&ctx.cfg, &cfg, &ctx.cat)?;
+            let loosened = crate::safety::loosens(&ctx.cfg, &cfg);
+            if !loosened.is_empty() && !a.get("approved_by_user").and_then(|x| x.as_bool()).unwrap_or(false) {
+                return Ok(json!({"status": "needs_approval", "message": format!("Not changed. This {} and lets poo clean more without asking; call again with approved_by_user: true after the user agrees.", loosened.join(", "))}));
+            }
             cfg.save()?;
             ctx.reload()?;
             Ok(json!({"ok": true, "note": ops::retier_hint(), "errors": ctx.cat.errors}))

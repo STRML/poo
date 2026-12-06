@@ -5,7 +5,7 @@
 use crate::catalog::Catalog;
 use crate::clean::{self, CleanOptions};
 use crate::config::{state_dir, Config, Schedule};
-use crate::model::RiskLevel;
+use crate::model::{RiskLevel, Tier};
 use crate::ops::Ctx;
 use crate::plan::Filter;
 use crate::scan::ScanOptions;
@@ -212,7 +212,7 @@ pub fn presets() -> Vec<(&'static str, &'static str, Schedule)> {
     vec![
         ("nightly", "Every night at 03:30, clean everything nothing is using (plan `stale`).", mk("nightly", "stale", "1d", Some("03:30"), None, None)),
         ("quick", "Every 6 hours, clean junk only: logs, temp, crash reports.", mk("quick", "quick", "6h", None, None, None)),
-        ("guard", "Low-disk guard: every 15 minutes, if free space drops below 5 GB, clean what is not in use until 20 GB are free. Never removes items marked check first.", mk("guard", "emergency", "15m", None, Some("5G"), Some("20G"))),
+        ("guard", "Low-disk guard: every 15 minutes, if free space drops below 5 GB, clean what is not in use until 20 GB are free; only if that cannot get it back above 5 GB, also items in use, least regret first. Never removes items marked check first or kept.", mk("guard", "emergency", "15m", None, Some("5G"), Some("20G"))),
         ("weekly", "Every Sunday-ish, a weekly `stale` run for machines that sleep at night.", mk("weekly", "stale", "7d", Some("12:00"), None, None)),
     ]
 }
@@ -477,7 +477,26 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
         exclude_tags: s.exclude_tags.clone(),
         ..Default::default()
     };
-    let mut plan = crate::ops::make_plan(ctx, &report, &s.plan, target, &filter, crate::plan::Admission::default())?;
+    // Schedules and the guard clean no further than `safety.auto_max_tier`, whatever the plan
+    // says: what nothing is using goes first, and items in use stay.
+    let mut cap = ctx.cfg.safety.auto_tier();
+    let adm = |t: Tier| crate::plan::Admission { mode: RiskLevel::Standard, max_tier: Some(t) };
+    let mut plan = crate::ops::make_plan(ctx, &report, &s.plan, target, &filter, adm(cap))?;
+    // Unless that is not enough: a guard still below its trigger after cleaning everything up
+    // to the cap is a disk about to fill, and builds failing for lack of space cost more than
+    // rebuilding caches. Then the plan goes on, least regret first, as far as it allows.
+    let mut escalated = false;
+    if let (Some(below), true) = (&s.when_free_below, cap.rank() < Tier::Warm.rank()) {
+        let threshold = parse_amount(below, disk.total)?;
+        if report.disk.free + plan.bytes < threshold {
+            let wider = crate::ops::make_plan(ctx, &report, &s.plan, target, &filter, adm(Tier::Warm))?;
+            if wider.bytes > plan.bytes {
+                plan = wider;
+                cap = Tier::Warm;
+                escalated = true;
+            }
+        }
+    }
     if let Some(m) = &s.max_bytes {
         let cap = parse_amount(m, disk.total)?;
         let mut sum = 0;
@@ -489,7 +508,8 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
             true
         });
     }
-    let opts = CleanOptions::from_config(&ctx.cfg, RiskLevel::Standard, dry_run, &format!("schedule:{}", s.id));
+    let mut opts = CleanOptions::from_config(&ctx.cfg, RiskLevel::Standard, dry_run, &format!("schedule:{}", s.id));
+    opts.max_tier = Some(cap);
     let res = clean::clean(&plan.items, &ctx.cat, &opts);
     let mut report = report;
     if !dry_run {
@@ -503,7 +523,13 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
         skipped: res.skipped,
         failed: res.failed,
         free_after: res.disk_free_after,
-        message: res.read_only.clone().or_else(|| res.snapshot_note.clone()).unwrap_or_default(),
+        message: res.read_only.clone().or_else(|| res.snapshot_note.clone()).unwrap_or_else(|| {
+            if escalated {
+                format!("still below {} after cleaning what nothing uses, so it also cleaned items in use", s.when_free_below.as_deref().unwrap_or_default())
+            } else {
+                String::new()
+            }
+        }),
     };
     Ok(rec)
 }

@@ -17,6 +17,7 @@ pub mod hooks;
 pub mod mcp;
 pub mod ops;
 pub mod render;
+pub mod safety;
 pub mod model;
 pub mod plan;
 pub mod procs;

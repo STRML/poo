@@ -14,7 +14,7 @@ The one thing a mod cannot change is the **safety floor** (see the end of this p
 |---|---|
 | built in (`rules/core/*.toml` in the repo) | the `core` mod, embedded in the binary |
 | `~/.config/poo/mods/<id>/` | user and agent mods, loaded in id order |
-| `~/.config/poo/config.toml` | roots, project policies, disabled rules, per-rule overrides |
+| `~/.config/poo/config.toml` | roots, project policies, disabled rules, per-rule overrides, what is safe to delete (`[safety]`), tier windows, and Poo.app's own settings |
 
 `poo mods new <id>` scaffolds a mod. `poo mods validate` checks every mod and prints
 precise errors. `poo rules explain <path>` shows which rule matches a path and why.
@@ -390,7 +390,35 @@ policy = "stale"           # active | stale | protected | auto
 
 [agents]
 auto_clean_max_tier = "cold"   # MCP may clean junk and cold without asking
+
+[safety]
+auto_max_tier = "idle"         # schedules and the guard: junk | cold | idle (default) | warm
+keep = ["~/dev/data-app/fixtures"]            # never cleaned
+check_first = ["bucket:models", "rule:docker.*"]  # only when you pick it
+disposable = ["~/scratch/**", "tag:logs"]     # unused as soon as nothing uses it
+
+[scan]                         # when things count as active, idle or unused
+hot_minutes = 60
+warm_days = 7
+idle_days = 3
+pace = "default"               # relaxed doubles every window, eager halves
+
+[menubar]
+show = true                    # Poo.app follows these too, live
+
+[app]
+overview_items = "all"         # all | not_in_use
+
+[updates]
+check = true                   # also Poo.app's automatic update checks
+auto = true
 ```
+
+`[safety]` entries are folders (with everything inside them, and any parent whose removal
+would take them), globs, `bucket:<id>`, `rule:<id>` (globs allowed) or `tag:<tag>`.
+Change them with `poo config add|rm <key> <entry>`, reset any key with `poo config unset`,
+and open the file with `poo config edit`. A mod can add rules and change their windows;
+only config.toml (yours) can keep, check first or mark disposable.
 
 ## Share a rule
 

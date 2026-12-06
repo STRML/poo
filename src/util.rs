@@ -162,6 +162,13 @@ pub fn age(secs: i64) -> String {
     }
 }
 
+/// A rough duration: 40 minutes, 5 hours, 3 days.
+pub fn span(d: i64) -> String {
+    let d = d.max(0);
+    let (n, unit) = if d < 3600 { ((d / 60).max(1), "minute") } else if d < 2 * 86400 { (d / 3600, "hour") } else { (d / 86400, "day") };
+    format!("{} {}{}", n, unit, if n == 1 { "" } else { "s" })
+}
+
 /// A short duration: 45s, 3m, 2h 5m.
 pub fn ago_secs(d: i64) -> String {
     let d = d.max(0);

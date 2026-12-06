@@ -217,6 +217,10 @@ enum Cmd {
     History {
         #[arg(long, short = 'n', default_value_t = 30)]
         limit: usize,
+        /// Only what came back: cleaned in the last 14 days, then used and rebuilt. These
+        /// are places poo cleans too soon for how you work.
+        #[arg(long)]
+        rebuilt: bool,
     },
     /// What grew since a point in time, and how long free space lasts at this pace.
     ///
@@ -487,6 +491,34 @@ enum ConfigCmd {
         #[arg(long, short = 'y')]
         yes: bool,
     },
+    /// Add entries to a list setting: `poo config add safety.keep ~/dev/app bucket:models`.
+    Add {
+        key: String,
+        #[arg(required = true)]
+        values: Vec<String>,
+        /// Confirm a change asked for by a coding agent (agents must ask the user first).
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Remove entries from a list setting.
+    #[command(alias = "remove")]
+    Rm {
+        key: String,
+        #[arg(required = true)]
+        values: Vec<String>,
+        /// Confirm a change asked for by a coding agent (agents must ask the user first).
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Reset a setting to its default.
+    Unset {
+        key: String,
+        /// Confirm a change asked for by a coding agent (agents must ask the user first).
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Open config.toml in your editor ($VISUAL, $EDITOR, or the default text editor).
+    Edit,
 }
 
 #[derive(Subcommand)]
@@ -682,6 +714,39 @@ fn agent_gate(yes: bool, what: String) -> R {
     }
 }
 
+/// Validates and saves a changed config. Changes that let poo clean more on its own (or
+/// sooner) need the user's word when an agent asks for them.
+fn change_config(ctx: &Ctx, out: &Out, cfg: poo::config::Config, yes: bool, what: &str) -> R {
+    ops::check_config(&ctx.cfg, &cfg, &ctx.cat).map_err(|e| CliError::new("usage", 2, e.to_string()))?;
+    let loosened = poo::safety::loosens(&ctx.cfg, &cfg);
+    if !loosened.is_empty() {
+        agent_gate(yes, format!("this {} and lets poo clean more without asking", loosened.join(", ")))?;
+    }
+    save(&cfg, out, what)
+}
+
+/// `poo config edit`: the editor, then a check that the file still loads.
+fn edit_config(ctx: &Ctx) -> R {
+    let path = poo::config::config_path();
+    if !path.exists() {
+        // Start from the current settings so there is something to edit.
+        ctx.cfg.save().map_err(|e| CliError::new("io", 1, e.to_string()))?;
+    }
+    let editor = std::env::var("VISUAL").or_else(|_| std::env::var("EDITOR")).ok().filter(|e| !e.trim().is_empty());
+    let status = match &editor {
+        Some(e) => std::process::Command::new("sh").arg("-c").arg(format!("{} \"$1\"", e)).arg("sh").arg(&path).status(),
+        None => std::process::Command::new("open").arg("-t").arg("-W").arg(&path).status(),
+    };
+    status.map_err(|e| CliError::new("io", 1, format!("opening an editor: {}", e)))?;
+    match poo::config::Config::load() {
+        Ok(_) => {
+            println!("{}", path.display());
+            Ok(())
+        }
+        Err(e) => Err(config_error(e)),
+    }
+}
+
 /// A config.toml that does not load: a typed error agents can act on.
 fn config_error(e: anyhow::Error) -> CliError {
     CliError::new("invalid_config", 8, format!("{:#}", e)).hint(format!(
@@ -819,11 +884,12 @@ fn save(cfg: &poo::config::Config, out: &Out, what: &str) -> R {
 
 #[allow(clippy::too_many_arguments)]
 fn run_clean(ctx: &Ctx, out: &Out, mut report: poo::model::Report, items: Vec<poo::model::Item>, dry: bool, yes: bool, trash: bool, mode: RiskLevel, max_tier: Option<Tier>) -> R {
-    run_clean_p(ctx, out, &mut report, items, dry, yes, trash, mode, max_tier, false)
+    run_clean_p(ctx, out, &mut report, items, dry, yes, trash, mode, max_tier, false, false)
 }
 
+/// `unattended`: an agent cleaning on its own (`--max-tier auto`): check-first items are refused.
 #[allow(clippy::too_many_arguments)]
-fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec<poo::model::Item>, dry: bool, yes: bool, trash: bool, mode: RiskLevel, max_tier: Option<Tier>, progress: bool) -> R {
+fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec<poo::model::Item>, dry: bool, yes: bool, trash: bool, mode: RiskLevel, max_tier: Option<Tier>, progress: bool, unattended: bool) -> R {
     if items.is_empty() {
         if out.json {
             emit(out, &json!({"freed_bytes": 0, "results": []}));
@@ -836,6 +902,7 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
     let mut opts = CleanOptions::from_config(&ctx.cfg, mode, dry, poo::telemetry::client());
     opts.trash = trash || ctx.cfg.backup.use_trash;
     opts.max_tier = Some(max_tier.unwrap_or(Tier::Warm));
+    opts.unattended = unattended;
     if !dry && !yes {
         if !is_tty(0) || out.json {
             return Err(CliError::new("needs_approval", 5, format!("cleaning {} ({}) needs confirmation", plural(items.len() as u64, "item"), bytes(total)))
@@ -1138,7 +1205,8 @@ fn real_main(cli: Cli) -> R {
                 return Err(CliError::new("usage", 2, "pass item ids or --plan").hint("poo plan stale shows what --plan stale would clean"));
             };
             let mut r = r;
-            run_clean_p(&ctx, &out, &mut r, items, dry_run, yes, trash, mode, mt, progress)?;
+            let unattended = max_tier.as_deref() == Some("auto");
+            run_clean_p(&ctx, &out, &mut r, items, dry_run, yes, trash, mode, mt, progress, unattended)?;
         }
         Cmd::Free { size, dry_run, yes, force } => {
             let target = parse_bytes(&size).ok_or_else(|| CliError::new("usage", 2, format!("bad size `{}`", size)))?;
@@ -1441,12 +1509,22 @@ fn real_main(cli: Cli) -> R {
                 }
             }
             ConfigCmd::Set { key, value, yes } => {
-                if key == "agents.auto_clean_max_tier" && Tier::parse(&value).map_or(false, |t| t.rank() > ctx.cfg.agents.auto_clean_max_tier.rank()) {
-                    agent_gate(yes, format!("raising agents.auto_clean_max_tier from {} to {} lets agents clean more without asking", ctx.cfg.agents.auto_clean_max_tier.as_str(), value))?;
-                }
                 let cfg = ops::set_config_key(&ctx.cfg, &key, &value).map_err(|e| CliError::new("usage", 2, e.to_string()))?;
-                save(&cfg, &out, &format!("{} = {}", key, value))?;
+                change_config(&ctx, &out, cfg, yes, &format!("{} = {}", key, value))?;
             }
+            ConfigCmd::Add { key, values, yes } => {
+                let cfg = ops::edit_config_list(&ctx.cfg, &ctx.cat, &key, &values, true).map_err(|e| CliError::new("usage", 2, e.to_string()))?;
+                change_config(&ctx, &out, cfg, yes, &format!("added {} to {}", values.join(", "), key))?;
+            }
+            ConfigCmd::Rm { key, values, yes } => {
+                let cfg = ops::edit_config_list(&ctx.cfg, &ctx.cat, &key, &values, false).map_err(|e| CliError::new("usage", 2, e.to_string()))?;
+                change_config(&ctx, &out, cfg, yes, &format!("removed {} from {}", values.join(", "), key))?;
+            }
+            ConfigCmd::Unset { key, yes } => {
+                let cfg = ops::unset_config_key(&ctx.cfg, &key).map_err(|e| CliError::new("usage", 2, e.to_string()))?;
+                change_config(&ctx, &out, cfg, yes, &format!("{} reset to its default", key))?;
+            }
+            ConfigCmd::Edit => edit_config(&ctx)?,
         },
         Cmd::Growth { since } => {
             let secs = poo::growth::parse_since(&since).ok_or_else(|| CliError::new("usage", 2, format!("bad duration `{}`", since)).hint("use 24h, 7d or 2w"))?;
@@ -1459,7 +1537,29 @@ fn real_main(cli: Cli) -> R {
                 print_growth(&g);
             }
         }
-        Cmd::History { limit } => {
+        Cmd::History { limit, rebuilt: true } => {
+            let r = poo::scan::load_report().ok_or_else(|| CliError::new("not_found", 3, "no report yet").hint("run `poo scan` first"))?;
+            let mut back = ops::rebuilt_after_clean(&r, 14);
+            back.truncate(limit);
+            if out.json {
+                emit(&out, &json!({"rebuilt": back}));
+            } else if back.is_empty() {
+                println!("Nothing poo cleaned in the last 14 days has come back.");
+            } else {
+                for b in back {
+                    println!(
+                        "{:>9}  back after {:<10} {:<16} {} ({}, was {})",
+                        bytes(b.bytes_now),
+                        poo::util::span(b.back_after_secs),
+                        b.actor,
+                        tilde(std::path::Path::new(&b.path)),
+                        b.rule,
+                        b.tier
+                    );
+                }
+            }
+        }
+        Cmd::History { limit, .. } => {
             let h = clean::history(limit);
             if out.json {
                 emit(&out, &json!({"history": h}));
@@ -1699,6 +1799,7 @@ fn real_main(cli: Cli) -> R {
                 "state": poo::config::state_dir(),
                 "roots": roots, "roots_detected": detected,
                 "mods": ctx.cat.mods.len(), "rules": ctx.cat.rules.len(), "mod_errors": ctx.cat.errors,
+                "safety_errors": poo::safety::invalid(&ctx.cfg.safety, &ctx.cat),
                 "report_age_seconds": poo::scan::load_report().map(|r| poo::util::now() - r.scanned_at),
                 "tools": tools,
                 "integrations": st,
@@ -1785,6 +1886,11 @@ fn print_doctor(ctx: &Ctx, roots: &[std::path::PathBuf], detected: bool, integra
                 None => "reinstall poo (see the README)".into(),
             }),
         ),
+    }
+
+    // Your own safety lists: an entry that does not parse is skipped, so say so.
+    for e in poo::safety::invalid(&ctx.cfg.safety, &ctx.cat) {
+        line(Some(false), format!("Skipped in config.toml: {}", e), Some("fix or remove it: `poo config rm <key> <entry>` or `poo config edit`".into()));
     }
 
     // Roots.

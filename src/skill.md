@@ -36,7 +36,8 @@ item gets a tier that says how much regret cleaning it causes.
 - Use IDs and paths exactly as poo prints them. Do not predict them.
 - Ask before anything that keeps acting after you leave or changes how poo decides:
   adding or enabling schedules, installing hooks or integrations, changing
-  `agents.auto_clean_max_tier`, adding roots, marking projects protected or stale.
+  `agents.auto_clean_max_tier`, `safety.*` or the `scan.*` windows, adding roots,
+  marking projects protected or stale.
   "Schedule a nightly cleanup" still gets a preview first: what the schedule does and
   what it would clean today (`poo plan <its plan>`), then one yes/no question.
 - If output mentions `POO_READ_ONLY`, nothing was deleted or changed; say so plainly.
@@ -55,6 +56,26 @@ JSON says `tier`; `--text` and the app show the `status` label.
 | review | check first | needs a human look (worktree with uncommitted work, unknown ignored folder, transcripts, archives) | never |
 | protected | kept | never cleaned (data, volumes, projects marked protected) | never |
 
+When things count as active, in use, idle or unused is the user's call, set in
+`~/.config/poo/config.toml` (the app's Settings > Cleaning edits the same file):
+`scan.hot_minutes` (60), `scan.warm_days` (7), `scan.idle_days` (3), `scan.idle_hours` (6),
+`scan.keep_recent_checkouts` (2), `scan.landed_idle_hours` (1), `scan.worktree_idle_hours`
+(4) and `scan.pace` (relaxed doubles all of them, eager halves). A rule can set its own
+`warm_days`. On top of that, `[safety]` pins things whatever poo would decide:
+
+- `safety.keep`: never cleaned, not even with `--include-in-use` (kept).
+- `safety.check_first`: cleaned only when someone picks it; schedules, the low-disk guard,
+  hooks and agents without approval skip it (check first).
+- `safety.disposable`: unused as soon as nothing is using it right now. Never overrides
+  data, kept items, protected projects or check-first rules.
+- `safety.auto_max_tier`: how far schedules and the guard go (junk, cold, idle, warm;
+  default idle). A guard still below its trigger after that also cleans items in use,
+  least regret first, so the disk never fills.
+
+Entries are folders (everything inside, and any parent that would remove them, is
+covered), globs (`~/dev/**/fixtures`), `bucket:<id>`, `rule:<id>` (globs allowed) or
+`tag:<tag>`. An item matched by one carries a reason saying so.
+
 An item's reasons say why it got its tier ("checkout used just now" means files in that
 checkout or its git metadata changed recently, not necessarily the item itself).
 
@@ -66,8 +87,10 @@ a bucket) rather than dumping everything. Errors are `{"error":{"kind","message"
 on stderr; follow the hint. Exit codes: 2 usage, 3 not found, 5 needs approval (show the
 user what the message lists, ask, and rerun with `--yes` only after they agree), 8 invalid
 config or mods, 9 busy. Run from a coding agent, `schedule add|enable`, `hooks install`,
-`integration install` and raising `agents.auto_clean_max_tier` stop with exit 5 until
-you pass `--yes`.
+`integration install` and any config change that lets poo clean more or sooner on its own
+(raising a tier, removing from `safety.keep` or `safety.check_first`, adding to
+`safety.disposable`, shortening a window) stop with exit 5 until you pass `--yes`.
+Tightening (keeping more, longer windows) never needs it.
 
 ```
 poo                         overview: free space, buckets, plan sizes
@@ -87,6 +110,11 @@ poo catalog                 every bucket, rule, provider and recommendation (lar
                             `poo rules ls --bucket <id>` or the MCP catalog with a filter)
 poo rules explain PATH      which rule matches a path and why
 poo history                 what poo cleaned before
+poo history --rebuilt       cleaned in the last 14 days, then used again: poo was too eager there
+poo config keys             every setting with its default and meaning
+poo config get safety       what is kept, checked first, disposable; how far schedules go
+poo config set KEY VALUE    poo config unset KEY (back to default)
+poo config add|rm KEY V...  list settings: safety.keep, safety.check_first, safety.disposable, scan.exclude
 poo setup --agent           setup brief for configuring poo for this user
 poo schedule add nightly    routine cleanups (presets: nightly, quick, guard, weekly)
 poo schedule ls | run <id> --dry-run | rm <id>
@@ -134,13 +162,38 @@ Before adding or enabling one, show `poo schedule presets` for it and `poo plan 
 - Duplicated builds: the same repo across many worktrees often costs 10-25 GB
   each (DerivedData, .build, target, node_modules). `poo ls --query <repo>` shows it.
 
-## Configure poo for the user
+## Tune poo to how the user works
 
 When asked to set up or tune poo, run `poo setup --agent` and follow the brief.
 Combine it with what you already know about the user's projects and habits
 from memory and context. Propose the configuration and ask what you cannot infer in
 one message; apply it after the user answers. Do not lower or raise the autonomy tier,
-add roots, schedules or hooks on your own.
+change `safety.*` or the windows, add roots, schedules or hooks on your own.
+
+The goal is a balance: free as much space as possible without ever stepping on the
+user's toes. A clean of something they still use costs a rebuild, a redownload or a
+broken run, which is worse than a few GB kept a little longer. Aim for:
+
+- **What they work on stays out of reach.** Projects, worktrees and stacks in flight this
+  week (git activity, open agents, what they tell you) are `active`, or their expensive
+  outputs are `safety.check_first`. Raise `scan.keep_recent_checkouts` if they build
+  several checkouts of one repo at once, `scan.hot_minutes` if builds sit untouched
+  for a while between runs.
+- **Slow to get back means ask first.** Xcode DerivedData of the main app, Rust `target`
+  of a big workspace, Docker images, models, simulator runtimes and toolchains: longer
+  `warm_days` on those rules, or `check_first` for the ones that take an hour to rebuild.
+- **Finished or cheap goes early, on its own.** Parked and finished projects `stale`;
+  scratch folders, experiments and caches that come back in seconds `disposable`;
+  landed agent worktrees on short windows. Then a nightly schedule or the low-disk guard
+  can do the rest without asking.
+- **Follow the evidence.** `poo history --rebuilt` lists what came back after a clean, and
+  who cleaned it: a rule or folder that shows up there is cleaned too soon. Lengthen that
+  window, mark the project active or add the folder to `check_first`. Big space that stays
+  `warm` for weeks is the opposite case. Change one thing at a time and rescan (`poo scan`)
+  to show the user what moved between tiers.
+
+Revisit when the user says poo cleaned something they needed, when rebuilds keep coming
+back, or when the disk keeps filling with space poo cannot act on.
 
 ## Extend poo with mods
 
@@ -154,9 +207,28 @@ poo rules explain <path>    check your rule matches (use a real folder from `poo
 poo mods docs               the full mod format
 ```
 
-## When you find space no rule explains
+## Teach poo the user's setup
 
-If `poo ls` puts big folders under Unclassified, or `poo suggest` lists any, you can teach poo:
+poo can only act on what a rule matches. Most machines have more than the built-in rules
+know: build folders named by the user's own scripts, per-project caches, tool homes in
+`~`, in-repo datasets and generated code, a team's internal tools. Match them with a mod
+of the user's own (`~/.config/poo/mods/<name>/`), so their space becomes something poo can
+tier and clean:
+
+- Look where poo is blind: `poo ls other` and `poo suggest` (big folders no rule explains),
+  then the user's repos: `.gitignore` entries, `Makefile`/`package.json`/`Cargo.toml`/CI
+  scripts that write output, `-derivedDataPath`, `CARGO_TARGET_DIR`, `--cache-dir` flags,
+  and dotfolders in `~` that grow.
+- For each, write a rule with the honest `cost` (none, rebuild, redownload, data), the
+  `stacks` it belongs to, `rebuild` (what brings it back), `clean_command` when the owning
+  tool has its own cleanup, `running_apps` for apps that hold it open, and a `warm_days`
+  that fits how often the user rebuilds it. A folder
+  that holds data gets `cost = "data"` so poo keeps it.
+- Fit existing rules to the user too: `poo rules set <id> warm_days=N` or `bucket=<id>`,
+  `poo rules disable --tag <pack>` for stacks they do not use, buckets named the way they
+  think (`poo buckets add work --name "Work repos"`).
+
+### Writing a rule for a folder poo cannot explain
 
 1. Run `poo suggest --write <mod>` (or write the rule yourself in ~/.config/poo/mods/<mod>/).
    Fill in every TODO: what writes the folder, the command that recreates it, its stacks,
@@ -168,5 +240,5 @@ If `poo ls` puts big folders under Unclassified, or `poo suggest` lists any, you
    sent to github.com/morajabi/poo via their gh account). Only after they say yes, run it
    again with `--yes`. Never pass `--yes` on your own.
 
-Prefer config overrides (`poo rules set <id> warm_days=7`, `poo rules disable <id>`,
+Prefer config overrides (`poo config add safety.check_first <folder>`, `poo rules set <id> warm_days=7`, `poo rules disable <id>`,
 `poo buckets set <id> --name ...`) for small changes and a mod for new knowledge.

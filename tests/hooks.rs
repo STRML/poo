@@ -45,7 +45,8 @@ fn hook_waits_for_a_running_clean() {
     let out = hook_behind_a_clean(&home, &wt, || {});
     let log = std::fs::read_to_string(&log_path).unwrap_or_default();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(log.contains("app-wt: waiting for the scheduled clean `guard` to finish"), "the hook did not wait for the clean ahead of it: {}", log);
+    // A slow start adds "(running for 6s)" before "to finish".
+    assert!(log.contains("app-wt: waiting for the scheduled clean `guard`"), "the hook did not wait for the clean ahead of it: {}", log);
     assert!(log.contains("(1 cleaned, 0 skipped)"), "{}", log);
     assert!(!wt.join("node_modules").exists(), "the worktree's build output is still there: {}", log);
 
