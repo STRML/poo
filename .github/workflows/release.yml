@@ -17,6 +17,10 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+# Compiled into the binaries: only release builds update themselves (src/update.rs).
+env:
+  POO_RELEASE_BUILD: "1"
+
 jobs:
   version:
     if: github.event_name == 'push' || github.ref == 'refs/heads/main'

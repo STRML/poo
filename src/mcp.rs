@@ -5,7 +5,6 @@ use crate::model::{ProjectPolicy, RiskLevel, Tier};
 use crate::ops::{self, BucketEdit, Ctx};
 use crate::plan::{Admission, Filter};
 use crate::scan::ScanOptions;
-use crate::util::parse_bytes;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -35,7 +34,7 @@ fn tools() -> Value {
     plan_props["mode"] = json!({"type": "string", "enum": ["safe", "in-use", "dangerous"], "default": "safe", "description": "Preview what clean would take in this mode; items it would refuse are left out."});
     let tools = json!([
         {"name": "overview", "description": "Disk usage, buckets with tier breakdown, plan sizes and the biggest items. Uses the cached scan when fresh.",
-         "inputSchema": {"type": "object", "properties": {"rescan": {"type": "boolean", "description": "Update the report now (from the file-change journal, usually under a second; a full walk when the journal cannot help)"}, "full": {"type": "boolean", "description": "Walk everything (10-60s)"}}}},
+         "inputSchema": {"type": "object", "properties": {"rescan": {"type": "boolean", "description": "Update the report now (from the file-change journal, usually under a second; a full walk when the journal cannot help)"}, "full": {"type": "boolean", "description": "Walk everything (a minute or two on a busy disk)"}}}},
         {"name": "list_items", "description": "Items (folders, simulators, images...) with size, tier, reasons. Filter by bucket, tier, project, size or text.",
          "inputSchema": {"type": "object", "properties": list_props}},
         {"name": "inspect", "description": "Full detail for one item by id or path: reasons, rebuild cost, rule, what is inside.",
@@ -135,16 +134,21 @@ fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(|x| x.as_str()).map(String::from)
 }
 
-fn filter_from(a: &Value) -> Filter {
-    Filter {
+/// A size an agent passed: `20G`; a bare number is refused like on the command line.
+fn size_arg(a: &Value, k: &str) -> Result<Option<u64>> {
+    s(a, k).map(|v| crate::util::parse_size(&v).map_err(|e| anyhow!("{} {}; {}", k, e, crate::util::SIZE_HINT))).transpose()
+}
+
+fn filter_from(a: &Value) -> Result<Filter> {
+    Ok(Filter {
         bucket: s(a, "bucket"),
         group: s(a, "group"),
         project: s(a, "project").map(|p| crate::util::expand(&p).to_string_lossy().to_string()),
-        tier: s(a, "tier").and_then(|t| Tier::parse(&t)),
-        min_bytes: s(a, "min_size").and_then(|m| parse_bytes(&m)).unwrap_or(0),
+        tier: s(a, "tier").and_then(|t| Tier::parse_any(&t)),
+        min_bytes: size_arg(a, "min_size")?.unwrap_or(0),
         query: s(a, "query"),
         ..Default::default()
-    }
+    })
 }
 
 /// Items for agents: the `ops::compact` fields minus nulls, `false` and empty lists, and a
@@ -231,7 +235,7 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
             let r = ops::report(ctx, false, ScanOptions::default())?;
             let limit = a.get("limit").and_then(|v| v.as_u64()).unwrap_or(25) as usize;
             let sort = s(a, "sort").unwrap_or_else(|| "size".into());
-            let f = filter_from(a);
+            let f = filter_from(a)?;
             let all = ops::list(&r, &f, &sort, 0);
             let total: u64 = all.iter().map(|i| i.bytes).sum();
             let shown = lean(all.iter().take(limit).copied());
@@ -251,8 +255,8 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
         "plan" => {
             let r = ops::report(ctx, false, ScanOptions::default())?;
             let id = s(a, "plan").ok_or_else(|| anyhow!("plan is required"))?;
-            let target = s(a, "free").and_then(|f| parse_bytes(&f));
-            let p = ops::make_plan(ctx, &r, &id, target, &filter_from(a), Admission::mode(mode_from(a)))?;
+            let target = size_arg(a, "free")?;
+            let p = ops::make_plan(ctx, &r, &id, target, &filter_from(a)?, Admission::mode(mode_from(a)))?;
             Ok(json!({"plan": p.plan, "name": p.name, "bytes": p.bytes, "count": p.count, "target_bytes": p.target_bytes,
                       "items": lean(&p.items)}))
         }
@@ -272,7 +276,7 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
             let items = if let Some(keys) = &id_keys {
                 ops::resolve_ids(&r, keys)?
             } else if let Some(p) = s(a, "plan") {
-                let target = s(a, "free").and_then(|f| parse_bytes(&f));
+                let target = size_arg(a, "free")?;
                 // Items above the autonomy tier stay in, so they can be shown for approval.
                 ops::make_plan(ctx, &r, &p, target, &Filter::default(), Admission::mode(mode))?.items
             } else {

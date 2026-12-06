@@ -55,3 +55,39 @@ fn unknown_command_suggests_the_close_one() {
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("'ls'"));
 }
+
+#[test]
+fn status_words_from_ls_work_as_tier_filters() {
+    for t in ["unused", "in use", "in-use", "check-first", "cold"] {
+        let o = poo(&["ls", "--tier", t, "--text"], "80");
+        assert!(o.status.success(), "--tier {}: {}", t, String::from_utf8_lossy(&o.stderr));
+    }
+    let o = poo(&["ls", "--tier", "nope", "--text"], "80");
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("unused, idle, in-use, active-now, check-first, kept"));
+}
+
+#[test]
+fn sizes_need_a_unit() {
+    for args in [&["free", "20", "--dry-run", "--text"][..], &["ls", "--min", "500", "--text"], &["plan", "emergency", "--free", "20", "--text"]] {
+        let o = poo(args, "80");
+        assert_eq!(o.status.code(), Some(2), "{:?}", args);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains("`") && err.contains("needs a unit") && err.contains("hint: try 20G or 500M"), "{:?}: {}", args, err);
+    }
+}
+
+#[test]
+fn rules_explain_and_show_have_a_text_view() {
+    let o = poo(&["rules", "explain", "/no/such/poo/path", "--text"], "80");
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "No rule matches /no/such/poo/path (it does not exist).");
+    assert!(o.stderr.is_empty(), "noise on stderr: {}", String::from_utf8_lossy(&o.stderr));
+
+    let o = poo(&["rules", "show", "rust.target", "--text"], "80");
+    assert!(o.status.success());
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.starts_with("rust.target  "), "{}", out);
+    assert!(out.contains("comes back with cargo build"), "{}", out);
+    assert!(!out.contains('{'), "still JSON: {}", out);
+}

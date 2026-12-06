@@ -288,6 +288,9 @@ pub fn explain(ctx: &Ctx, r: Option<&Report>, raw: &str) -> Value {
     let ignored = p.parent().map(|parent| {
         std::process::Command::new("git")
             .args(["-C", &parent.to_string_lossy(), "check-ignore", "-q", &p.to_string_lossy()])
+            // Outside a repo git says "fatal: not a git repository": that just means no.
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .map(|s| s.success())
             .unwrap_or(false)

@@ -5,7 +5,7 @@ use poo::ops::{self, BucketEdit, Ctx};
 use poo::plan::{Admission, Filter};
 use poo::render;
 use poo::scan::{Progress, ScanOptions};
-use poo::util::{bytes, is_tty, parse_bytes, plural, tilde};
+use poo::util::{bytes, is_tty, plural, tilde};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::process::ExitCode;
@@ -31,6 +31,21 @@ struct Cli {
     cmd: Option<Cmd>,
 }
 
+/// Status words as `poo ls` prints them; the tier ids (cold, warm, ...) and the words with
+/// a space ("in use") are accepted too.
+fn tier_values() -> clap::builder::PossibleValuesParser {
+    use clap::builder::PossibleValue as V;
+    clap::builder::PossibleValuesParser::new([
+        V::new("junk"),
+        V::new("unused").alias("cold"),
+        V::new("idle"),
+        V::new("in-use").aliases(["in use", "warm"]),
+        V::new("active-now").aliases(["active now", "hot"]),
+        V::new("check-first").aliases(["check first", "review"]),
+        V::new("kept").alias("protected"),
+    ])
+}
+
 #[derive(Args, Clone, Default)]
 struct FilterArgs {
     /// Bucket id: build, xcode, android, worktrees, deps, caches, ai, containers, system, junk,
@@ -39,8 +54,8 @@ struct FilterArgs {
     /// Group within a bucket, as shown in `poo ls`, e.g. Rust or DerivedData.
     #[arg(long)]
     group: Option<String>,
-    /// Only items in this tier.
-    #[arg(long, value_parser = ["junk", "cold", "idle", "warm", "hot", "review", "protected"])]
+    /// Only items with this status, as `poo ls` prints it (tier ids like cold or warm work too).
+    #[arg(long, value_parser = tier_values())]
     tier: Option<String>,
     /// Project, repo or path prefix.
     #[arg(long)]
@@ -139,8 +154,8 @@ enum Cmd {
         /// commits (saved to a poo/ branch first). Asks you to type "dangerous".
         #[arg(long = "dangerously-include-protected", alias = "danger")]
         danger: bool,
-        /// Highest tier to clean in standard mode (default warm). `auto`: the agent autonomy tier
-        /// (agents.auto_clean_max_tier); agents cleaning without asking pass it.
+        /// Highest status to clean: junk, unused, idle or in-use (the default). `auto`: the
+        /// agent autonomy tier (agents.auto_clean_max_tier); agents cleaning without asking pass it.
         #[arg(long)]
         max_tier: Option<String>,
         /// Stream progress as JSON lines on stderr.
@@ -491,7 +506,7 @@ enum ConfigCmd {
         #[arg(long, short = 'y')]
         yes: bool,
     },
-    /// Add entries to a list setting: `poo config add safety.keep ~/dev/app bucket:models`.
+    /// Add entries to a list setting: `poo config add safety.keep ~/dev/app bucket:ai`.
     Add {
         key: String,
         #[arg(required = true)]
@@ -782,16 +797,21 @@ fn filter(f: &FilterArgs, cat: &poo::catalog::Catalog) -> Result<Filter, CliErro
             std::fs::canonicalize(&e).unwrap_or(e).to_string_lossy().to_string()
         }),
         tier: match &f.tier {
-            Some(t) => Some(Tier::parse(t).ok_or_else(|| CliError::new("usage", 2, format!("unknown tier `{}`", t)))?),
+            Some(t) => Some(Tier::parse_any(t).ok_or_else(|| CliError::new("usage", 2, format!("unknown status `{}`", t)))?),
             None => None,
         },
         min_bytes: match &f.min {
-            Some(m) => parse_bytes(m).ok_or_else(|| CliError::new("usage", 2, format!("bad size `{}`", m)))?,
+            Some(m) => size(m)?,
             None => 0,
         },
         query: f.query.clone(),
         ..Default::default()
     })
+}
+
+/// A size from the command line: `20G`, `500M`. A bare `20` is refused, not read as bytes.
+fn size(s: &str) -> Result<u64, CliError> {
+    poo::util::parse_size(s).map_err(|e| CliError::new("usage", 2, e).hint(poo::util::SIZE_HINT))
 }
 
 /// `poo growth` for people: calm, a few lines.
@@ -1143,10 +1163,7 @@ fn real_main(cli: Cli) -> R {
         }
         Cmd::Plan { plan, free, f, force, danger } => {
             // Typos (size, bucket) fail before any scan.
-            let target = match free {
-                Some(s) => Some(parse_bytes(&s).ok_or_else(|| CliError::new("usage", 2, format!("bad size `{}`", s)))?),
-                None => None,
-            };
+            let target = free.as_deref().map(size).transpose()?;
             let flt = filter(&f, &ctx.cat)?;
             let r = ops::report(&ctx, false, scan_opts(&out, false))?;
             clear_progress(&out);
@@ -1159,6 +1176,8 @@ fn real_main(cli: Cli) -> R {
             }
         }
         Cmd::Clean { ids, plan, free, dry_run, yes, trash, force, danger, max_tier, progress, bucket, tag } => {
+            // Typos fail before any scan.
+            let target = free.as_deref().map(size).transpose()?;
             let mut sopts = scan_opts(&out, false);
             if progress {
                 // The scan before a clean can take a while after big builds: say so, so the
@@ -1179,13 +1198,12 @@ fn real_main(cli: Cli) -> R {
             }
             let r = if ids.is_empty() { ops::report(&ctx, false, sopts)? } else { ops::report_for_ids(&ctx, &ids, sopts)? };
             clear_progress(&out);
-            let target = free.as_ref().and_then(|s| parse_bytes(s));
             // `auto` is the agent autonomy tier: what an agent may clean without asking.
             let mt = match max_tier.as_deref() {
                 None => None,
                 Some("auto") => Some(ctx.cfg.agents.auto_clean_max_tier),
-                Some(t) => Some(Tier::parse(t).or_else(|| Tier::all().into_iter().find(|x| x.label() == t)).ok_or_else(|| {
-                    CliError::new("usage", 2, format!("unknown tier `{}`", t)).hint("junk, cold, idle, warm, or auto (agents.auto_clean_max_tier)")
+                Some(t) => Some(Tier::parse_any(t).ok_or_else(|| {
+                    CliError::new("usage", 2, format!("unknown status `{}`", t)).hint("junk, unused, idle, in-use, or auto (agents.auto_clean_max_tier)")
                 })?),
             };
             let mode = if danger { RiskLevel::Danger } else if force { RiskLevel::Force } else { RiskLevel::Standard };
@@ -1209,13 +1227,17 @@ fn real_main(cli: Cli) -> R {
             run_clean_p(&ctx, &out, &mut r, items, dry_run, yes, trash, mode, mt, progress, unattended)?;
         }
         Cmd::Free { size, dry_run, yes, force } => {
-            let target = parse_bytes(&size).ok_or_else(|| CliError::new("usage", 2, format!("bad size `{}`", size)))?;
+            let target = self::size(&size)?;
             let r = ops::report(&ctx, false, scan_opts(&out, false))?;
             clear_progress(&out);
             let mode = if force { RiskLevel::Force } else { RiskLevel::Standard };
             let p = ops::make_plan(&ctx, &r, "emergency", Some(target), &Filter::default(), Admission::mode(mode)).map_err(|e| CliError::new("not_found", 3, e.to_string()))?;
             if p.bytes < target && !out.json {
-                eprintln!("Only {} can be freed without touching hot, review or protected items.", bytes(p.bytes));
+                if force {
+                    eprintln!("Only {} can be freed without touching items that are active now, check first or kept.", bytes(p.bytes));
+                } else {
+                    eprintln!("Only {} can be freed without touching items in use, active now, check first or kept. Add --include-in-use to take items in use too.", bytes(p.bytes));
+                }
             }
             run_clean(&ctx, &out, r, p.items, dry_run, yes, false, mode, None)?;
         }
@@ -1370,7 +1392,7 @@ fn real_main(cli: Cli) -> R {
                 if out.json {
                     emit(&out, &rule);
                 } else {
-                    println!("{}", serde_json::to_string_pretty(&rule).unwrap_or_default());
+                    render::rule(&rule, &ctx.cat);
                 }
             }
             RulesCmd::Disable { sel } | RulesCmd::Enable { sel } if select_rules(&ctx, &sel).is_empty() => {
@@ -1402,7 +1424,7 @@ fn real_main(cli: Cli) -> R {
                 if out.json {
                     emit(&out, &v);
                 } else {
-                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                    render::explain(&v, &ctx.cat);
                 }
             }
         },
@@ -1686,7 +1708,7 @@ fn real_main(cli: Cli) -> R {
                 } else if v == poo::VERSION {
                     println!("poo {} is the latest.", v);
                 } else {
-                    println!("Updated to poo {}.", v);
+                    println!("Updated poo {} → {}.", poo::VERSION, v);
                 }
             }
         }
@@ -1803,7 +1825,8 @@ fn real_main(cli: Cli) -> R {
                 "report_age_seconds": poo::scan::load_report().map(|r| poo::util::now() - r.scanned_at),
                 "tools": tools,
                 "integrations": st,
-                "managed_by": poo::update::managed_by(&std::env::current_exe().unwrap_or_default()),
+                "managed_by": poo::update::manager(),
+                "release_build": poo::update::is_release_build(),
             });
             if out.json {
                 emit(&out, &v);
@@ -1844,7 +1867,7 @@ fn print_doctor(ctx: &Ctx, roots: &[std::path::PathBuf], detected: bool, integra
     };
     let exe = std::env::current_exe().ok();
     let exe_real = exe.as_ref().and_then(|e| std::fs::canonicalize(e).ok());
-    let managed = poo::update::managed_by(exe.as_deref().unwrap_or(std::path::Path::new("")));
+    let managed = poo::update::manager();
 
     // Version and updates, from the last check on record (doctor never goes online).
     match poo::update::last_check() {
@@ -1925,7 +1948,7 @@ fn print_doctor(ctx: &Ctx, roots: &[std::path::PathBuf], detected: bool, integra
     // Last scan.
     match poo::scan::load_report() {
         Some(r) => line(Some(true), format!("last scan {}", poo::util::age(r.scanned_at)), None),
-        None => line(Some(false), "no scan yet".into(), Some("run `poo scan` (the first full scan takes 10-60s)".into())),
+        None => line(Some(false), "no scan yet".into(), Some("run `poo scan` (the first full scan takes a minute or two on a busy disk)".into())),
     }
 
     // Coding agent integrations: only the agents found on this Mac.

@@ -173,7 +173,7 @@ sets when things count as active, idle or unused, how far schedules and the guar
 
 ```sh
 poo config add safety.keep ~/dev/data-app/fixtures      # never cleaned
-poo config add safety.check_first bucket:models         # only when you pick it
+poo config add safety.check_first bucket:ai             # only when you pick it
 poo config add safety.disposable '~/scratch/**'         # unused as soon as nothing uses it
 poo config set safety.auto_max_tier cold                # schedules stop at unused (default idle)
 poo history --rebuilt                                   # what came back after a clean
@@ -209,7 +209,7 @@ agent finishes there and its work already landed in main. Nothing is installed b
 
 ### Fast, current numbers
 
-The first scan walks everything (5 to 20 seconds with a warm disk cache). After that poo
+The first scan walks everything (a minute or two on a busy disk). After that poo
 keeps an index and reads the macOS file-change journal (FSEvents), so only folders that
 changed are measured again. `poo scan --full` walks everything; `poo watch` keeps the
 report live while the app is open.
@@ -227,7 +227,7 @@ Run bare, `poo` opens an interactive terminal UI. Piped, every command prints JS
 ```
 poo                         interactive terminal UI (plain overview when piped or with --text)
 poo scan [--full]           update the report (incremental unless --full)
-poo ls [bucket] [--tier cold] [--project PATH] [--min 1G] [-q text]
+poo ls [bucket] [--tier unused] [--project PATH] [--min 1G] [-q text]
 poo show <id|path>          why it is there, what it costs to rebuild, what is inside
 poo plan stale              preview a plan (quick, stale, deep, emergency)
 poo clean <id>... | --plan stale [--dry-run] [--trash] [--yes]

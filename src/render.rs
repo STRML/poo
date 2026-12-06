@@ -326,7 +326,9 @@ pub fn item_detail(i: &Item, rule: Option<&crate::catalog::Rule>) {
         kv(&st, "check", &format!("{} {}", r.message, st.dim(&format!("({})", r.level.flag()))));
     }
     for g in &i.safeguards {
-        kv(&st, "safe", &format!("{} {}", st.good("↺"), g));
+        // Data does not come back: no "restore" mark on it.
+        let mark = if i.cost == Cost::Data && g.contains("cannot bring it back") { st.note("!") } else { st.good("↺") };
+        kv(&st, "safe", &format!("{} {}", mark, g));
     }
     kv(&st, "area", &format!("{} / {}", i.bucket, i.group));
     kv(&st, "rule", &st.dim(&i.rule));
@@ -368,6 +370,113 @@ pub fn item_detail(i: &Item, rule: Option<&crate::catalog::Rule>) {
             println!("  {:>9}  {}  {}", bytes(c.bytes), st.bar(c.bytes as f64 / max as f64, 10, Some("#8a8f98")), c.name);
         }
     }
+}
+
+/// `poo rules explain <path> --text`: one sentence, then the other rules that match.
+pub fn explain(v: &serde_json::Value, cat: &crate::catalog::Catalog) {
+    let st = Style::new();
+    let w = width();
+    let path = tilde(Path::new(v["path"].as_str().unwrap_or("")));
+    let area = |bucket: &str, group: &str| {
+        let b = cat.bucket(bucket).map(|b| b.name.clone()).unwrap_or_else(|| bucket.to_string());
+        if group.is_empty() { b } else { format!("{} / {}", b, group) }
+    };
+    let rules: Vec<&serde_json::Value> = v["matching_rules"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    let item = v["in_report_as"].as_object().map(|_| &v["in_report_as"]);
+    let item_path = item.and_then(|i| i["path"].as_str()).unwrap_or("");
+    let line = if !v["exists"].as_bool().unwrap_or(false) {
+        format!("No rule matches {} (it does not exist).", path)
+    } else if let Some(i) = item {
+        let status = i["status"].as_str().unwrap_or("");
+        let why = i["reasons"].as_array().and_then(|r| r.first()).and_then(|r| r.as_str()).map(|r| format!(": {}", r)).unwrap_or_default();
+        let inside = if item_path != v["path"].as_str().unwrap_or("") { format!(" is inside {}", tilde(Path::new(item_path))) } else { String::new() };
+        format!(
+            "{}{}: matched by {} ({}), {}, {}{}",
+            path,
+            inside,
+            i["rule"].as_str().unwrap_or(""),
+            area(i["bucket"].as_str().unwrap_or(""), i["group"].as_str().unwrap_or("")),
+            bytes(i["total_bytes"].as_u64().unwrap_or(0)),
+            status,
+            why
+        )
+    } else if let Some(r) = rules.first() {
+        let id = r["rule"].as_str().unwrap_or("");
+        let group = cat.rule(id).map(|r| r.group.clone()).unwrap_or_default();
+        let off = if r["enabled"].as_bool() == Some(false) { ", but the rule is off" } else { "" };
+        format!("{}: matched by {} ({}){}; not in the last report (too small, or changed since the last scan)", path, id, area(r["bucket"].as_str().unwrap_or(""), &group), off)
+    } else {
+        format!("No rule matches {}.", path)
+    };
+    for l in wrap(&line, w, 2) {
+        println!("{}", l);
+    }
+    let shown = item.and_then(|i| i["rule"].as_str()).or_else(|| rules.first().and_then(|r| r["rule"].as_str()));
+    let others: Vec<String> = rules
+        .iter()
+        .filter_map(|r| r["rule"].as_str().map(|id| (id, r["enabled"].as_bool() != Some(false))))
+        .filter(|(id, _)| Some(*id) != shown)
+        .map(|(id, on)| if on { id.to_string() } else { format!("{} (off)", id) })
+        .collect();
+    if !others.is_empty() {
+        for l in wrap(&format!("also matches: {} (the first match wins)", others.join(", ")), w, 2) {
+            println!("{}", st.dim(&l));
+        }
+    }
+    if v["git_ignored"].as_bool() == Some(true) {
+        println!("{}", st.dim("git ignores it"));
+    }
+}
+
+/// `poo rules show <id> --text`.
+pub fn rule(r: &serde_json::Value, cat: &crate::catalog::Catalog) {
+    let st = Style::new();
+    let w = width();
+    let s = |k: &str| r[k].as_str().unwrap_or("").to_string();
+    let list = |k: &str| r[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+    let kvw = |k: &str, v: &str| {
+        if v.is_empty() {
+            return;
+        }
+        for (i, l) in wrap(v, w.saturating_sub(13), 0).into_iter().enumerate() {
+            println!("  {}  {}", st.dim(&pad(if i == 0 { k } else { "" }, 9)), l);
+        }
+    };
+    let off = if r["enabled"].as_bool() == Some(false) { st.dim("  (off)") } else { String::new() };
+    println!("{}  {}{}", st.bold(&s("id")), s("name"), off);
+    let bucket = cat.bucket(&s("bucket")).map(|b| b.name.clone()).unwrap_or_else(|| s("bucket"));
+    kvw("area", &format!("{} / {}", bucket, s("group")));
+    let mut finds = vec![];
+    if !list("names").is_empty() {
+        finds.push(format!("folders named {}", list("names")));
+    }
+    if !list("parent_any").is_empty() {
+        finds.push(format!("next to {}", list("parent_any")));
+    }
+    if !list("children_any").is_empty() {
+        finds.push(format!("holding any of {}", list("children_any")));
+    }
+    if !list("paths").is_empty() {
+        finds.push(format!("{}{}", list("paths"), if r["each"].as_bool() == Some(true) { " (each entry inside)" } else { "" }));
+    }
+    if let Some(p) = r["provider"].as_str() {
+        finds.push(format!("found by the {} provider", p));
+    }
+    kvw("finds", &finds.join(", "));
+    let cost = s("cost");
+    kvw("costs", &match r["rebuild"].as_str() {
+        Some(rb) => format!("{} (comes back with {})", cost, rb),
+        None if cost == "data" => "data (poo cannot bring it back)".into(),
+        None => cost,
+    });
+    if let Some(d) = r["warm_days"].as_u64().filter(|d| *d > 0) {
+        kvw("unused", &format!("after {}", plural(d, "day")));
+    }
+    kvw("clean", &s("action"));
+    kvw("about", &s("description"));
+    kvw("tip", &s("recommend"));
+    kvw("tags", &list("tags"));
+    kvw("from", &s("source"));
 }
 
 pub fn plan(p: &PlanResult) {

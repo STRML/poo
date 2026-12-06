@@ -202,7 +202,7 @@ fn loading(f: &mut Frame, area: Rect, app: &App, th: &Theme) {
             lines.push(Line::from(Span::styled(format!("{}  ·  {} in {} files", s.phase, bytes(s.bytes), thousands(s.files)), th.dim())));
             lines.push(Line::from(Span::styled(fit_mid(&s.detail, area.width.saturating_sub(4) as usize), th.dim())));
             lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled("The first scan takes a minute; after that poo updates from file changes.", th.dim())));
+            lines.push(Line::from(Span::styled("The first scan takes a minute or two on a busy disk; after that poo updates from file changes.", th.dim())));
         }
         None => lines.push(Line::from(Span::styled("Loading…", th.dim()))),
     }

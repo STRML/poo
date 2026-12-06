@@ -1504,6 +1504,8 @@ fn safeguards_for(cfg: &Config, rule: &Rule, action: ActionKind, command: Option
             let what = if contents { "Empties the folder (the folder itself stays)" } else { "Deleted permanently" };
             match (&rule.rebuild, raw.cost.unwrap_or(rule.cost)) {
                 (_, Cost::None) => v.push(format!("{}; nothing to rebuild", what)),
+                // Data never regenerates: say so, whatever the rule's rebuild line says.
+                (_, Cost::Data) => v.push(format!("{}. Your data: poo cannot bring it back", what)),
                 (Some(r), _) => v.push(format!("{}; comes back with: {}", what, r)),
                 (None, Cost::Redownload) => v.push(format!("{}; downloaded again when needed", what)),
                 (None, _) => v.push(format!("{}; regenerated when needed", what)),
