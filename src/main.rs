@@ -139,8 +139,9 @@ enum Cmd {
         /// commits (saved to a poo/ branch first). Asks you to type "dangerous".
         #[arg(long = "dangerously-include-protected", alias = "danger")]
         danger: bool,
-        /// Highest tier to clean in standard mode (default warm). `auto`: the agent autonomy tier
-        /// (agents.auto_clean_max_tier); agents cleaning without asking pass it.
+        /// Highest tier to clean (default warm, which --include-in-use lifts; a lower tier holds
+        /// in every mode). `auto`: the agent autonomy tier (agents.auto_clean_max_tier), which
+        /// holds in every mode; agents cleaning without asking pass it.
         #[arg(long)]
         max_tier: Option<String>,
         /// Stream progress as JSON lines on stderr.

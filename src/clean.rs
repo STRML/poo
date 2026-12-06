@@ -1015,14 +1015,17 @@ pub fn admit_static(item: &Item, cat: &Catalog, mode: RiskLevel, max_tier: Optio
         return Err(report_only_message(item));
     }
     if let Some(limit) = max_tier {
-        if item.tier.rank() > limit.rank() && mode == RiskLevel::Standard {
+        // The default limit (warm) is what --include-in-use lifts. A lower one was set on
+        // purpose (--max-tier, an agent's autonomy tier, a schedule's cap) and holds in every mode.
+        let lifts = limit.rank() >= Tier::Warm.rank();
+        if item.tier.rank() > limit.rank() && (mode == RiskLevel::Standard || !lifts) {
             let what = match item.tier {
-                Tier::Hot => "in use right now".to_string(),
-                Tier::Review => "marked check first".to_string(),
-                Tier::Protected => "kept".to_string(),
+                Tier::Hot if lifts => "in use right now".to_string(),
+                Tier::Review if lifts => "marked check first".to_string(),
+                Tier::Protected if lifts => "kept".to_string(),
                 t => format!("{} is above this run's limit ({})", t.label(), limit.label()),
             };
-            return Err(format!("{}; add --include-in-use to clean it anyway", what));
+            return Err(if lifts { format!("{}; add --include-in-use to clean it anyway", what) } else { what });
         }
     }
     for r in &item.risks {
@@ -1070,6 +1073,12 @@ pub fn admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &[Proc
         }
     }
     let mut warnings = admit_static(item, cat, opts.mode, opts.max_tier)?;
+    // Nobody picked it: the limit holds whatever mode was asked for, warm included.
+    if let (true, Some(limit)) = (opts.unattended, opts.max_tier) {
+        if item.tier.rank() > limit.rank() {
+            return Err(format!("{} is above this run's limit ({}); only removed when someone picks it", item.tier.label(), limit.label()));
+        }
+    }
     if !item.path.contains("://") {
         if let Err(e) = still_matches(item, cat) {
             if opts.mode < RiskLevel::Danger || e == "no longer exists" {
