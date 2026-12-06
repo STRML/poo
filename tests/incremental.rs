@@ -65,7 +65,8 @@ impl Env {
     /// Scans (incrementally unless `full`) and returns item path -> MB under the test root.
     fn items(&self, full: bool) -> (BTreeMap<String, u64>, bool) {
         let (_, stderr) = if full { self.poo(&["scan", "--full", "--json"]) } else { self.poo(&["scan", "--json"]) };
-        let incremental = stderr.contains("trace");
+        // Only incremental scans replay the journal; a fallback says why it walked.
+        let incremental = stderr.contains("ms  replay") && !stderr.contains("full walk:");
         let (v, _) = self.poo(&["ls", "-n", "0", "--json"]);
         let root = self.root().to_string_lossy().to_string();
         let mut m = BTreeMap::new();
@@ -185,4 +186,39 @@ fn removing_a_subfolder_is_not_use() {
     settle();
     assert!(age(&env, false) > 29 * 86400, "a removed folder must not count as use");
     assert!(age(&env, true) > 29 * 86400, "full scans agree");
+}
+
+/// Scans run from the app, a terminal and launchd differ in Full Disk Access. That flips the
+/// rules gated on it, which must not throw away the index each time.
+#[test]
+fn full_disk_access_flapping_keeps_the_index() {
+    let env = Env::new("fda");
+    let p = env.root().join("lib");
+    std::fs::create_dir_all(&p).unwrap();
+    std::fs::write(p.join("Cargo.toml"), "[package]\n").unwrap();
+    write_mb(&p.join("target/debug/a.bin"), 2);
+    let (full, _) = env.items(true);
+    let index = || -> serde_json::Value { serde_json::from_slice(&std::fs::read(env.dir.join("poo/state/index.json")).unwrap()).unwrap() };
+    assert_eq!(index()["full_reason"], "full scan asked for");
+    assert!(index()["parts"].as_object().is_some_and(|m| m.contains_key("enabled")));
+
+    // A readable Safari folder is what Full Disk Access looks like to poo.
+    let safari = env.dir.join("home/Library/Safari");
+    std::fs::create_dir_all(&safari).unwrap();
+    settle();
+    let (inc, was_inc) = env.items(false);
+    assert!(was_inc, "gaining Full Disk Access forced a full walk");
+    assert_eq!(inc, full);
+    std::fs::remove_dir_all(&safari).unwrap();
+    settle();
+    let (_, was_inc) = env.items(false);
+    assert!(was_inc, "losing Full Disk Access forced a full walk");
+
+    // A real settings change still walks, and says which part changed.
+    let cfg = env.dir.join("poo/config/config.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(&cfg, text.replace("[scan]\n", "[scan]\nexclude = [\"/nowhere\"]\n")).unwrap();
+    let (_, stderr) = env.poo(&["scan", "--json"]);
+    assert!(stderr.contains("full walk: settings changed: exclude"), "{}", stderr);
+    assert_eq!(index()["full_reason"], "settings changed: exclude");
 }

@@ -672,9 +672,13 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
         trace(&started, "worktree items");
         // Save what this scan saw, so the next one only re-measures what changed.
         if opts.roots.is_none() && !opts.no_providers && !opts.roots_only {
+            let parts = fingerprint_parts(cfg, cat, &roots);
             save_index(&Index {
                 version: INDEX_VERSION,
-                fingerprint: fingerprint(cfg, cat, &roots),
+                fingerprint: fingerprint_of(&parts),
+                parts,
+                gated_on: gated_on(cat),
+                full_reason: FULL_REASON.lock().unwrap().take().unwrap_or_else(|| "full scan asked for".into()),
                 event_id,
                 full_at: now(),
                 updated_at: now(),
@@ -1664,6 +1668,17 @@ pub struct Index {
     /// Sizes of big folders, so rescans re-measure only changed branches.
     #[serde(default)]
     pub dirs: Vec<(PathBuf, Sized)>,
+    /// `fingerprint` part by part, so a full walk can say which part changed.
+    #[serde(default)]
+    pub parts: std::collections::BTreeMap<String, String>,
+    /// Rules that need Full Disk Access and had it. Not in the fingerprint: scans run from
+    /// the app, a terminal and launchd see different access, and each would otherwise
+    /// throw away the others' index.
+    #[serde(default)]
+    pub gated_on: Vec<String>,
+    /// Why the last full walk happened instead of an incremental scan.
+    #[serde(default)]
+    pub full_reason: String,
 }
 
 fn index_path() -> PathBuf {
@@ -1703,19 +1718,52 @@ pub fn forget_in_index(paths: &[String]) {
     }
 }
 
-/// Changes to rules, roots or scan settings invalidate the index.
-fn fingerprint(cfg: &Config, cat: &Catalog, roots: &[PathBuf]) -> String {
-    let rules: Vec<(&str, bool, &RuleSpec)> = cat.rules.iter().map(|r| (r.id.as_str(), r.enabled, &r.spec)).collect();
-    let data = serde_json::json!({
-        "v": crate::VERSION,
-        "rules": rules,
-        "roots": roots,
-        "homes": cat.worktree_homes,
-        "depth": cfg.scan.max_depth,
-        "exclude": cfg.scan.exclude,
-        "backup": cfg.backup.config_files,
-    });
-    crate::util::short_hash(&data.to_string())
+/// Changes to rules, roots or scan settings invalidate the index. Hashed part by part.
+///
+/// A rule that needs Full Disk Access counts as the config leaves it, not as this process's
+/// access makes it: the app, a terminal and launchd jobs differ in access, and the rules
+/// it gates are path rules and leftovers, which incremental scans list afresh anyway.
+fn fingerprint_parts(cfg: &Config, cat: &Catalog, roots: &[PathBuf]) -> std::collections::BTreeMap<String, String> {
+    let rules: Vec<(&str, &RuleSpec)> = cat.rules.iter().map(|r| (r.id.as_str(), &r.spec)).collect();
+    let enabled: Vec<(&str, bool)> = cat.rules.iter().map(|r| (r.id.as_str(), configured_enabled(cfg, r))).collect();
+    let parts = [
+        ("v", serde_json::json!(crate::VERSION)),
+        ("rules", serde_json::json!(rules)),
+        ("enabled", serde_json::json!(enabled)),
+        ("roots", serde_json::json!(roots)),
+        ("homes", serde_json::json!(cat.worktree_homes)),
+        ("depth", serde_json::json!(cfg.scan.max_depth)),
+        ("exclude", serde_json::json!(cfg.scan.exclude)),
+        ("backup", serde_json::json!(cfg.backup.config_files)),
+    ];
+    parts.into_iter().map(|(k, v)| (k.to_string(), crate::util::short_hash(&v.to_string()))).collect()
+}
+
+fn fingerprint_of(parts: &std::collections::BTreeMap<String, String>) -> String {
+    crate::util::short_hash(&serde_json::json!(parts).to_string())
+}
+
+/// Whether a rule is on, with Full Disk Access assumed for the rules gated on it.
+fn configured_enabled(cfg: &Config, r: &Rule) -> bool {
+    if !r.needs_permission {
+        return r.enabled;
+    }
+    !cfg.disabled_rules.contains(&r.id) && cfg.rule_overrides.get(&r.id).and_then(|o| o.enabled).unwrap_or(true)
+}
+
+/// Rules gated on Full Disk Access that this process runs.
+fn gated_on(cat: &Catalog) -> Vec<String> {
+    cat.rules.iter().filter(|r| r.needs_permission && r.enabled).map(|r| r.id.clone()).collect()
+}
+
+/// Why the last incremental scan in this process gave up, for the full walk's index.
+static FULL_REASON: Mutex<Option<String>> = Mutex::new(None);
+
+/// Records why an incremental scan falls back to a full walk (`POO_TRACE=1` prints it).
+fn full_walk_because(started: &Instant, reason: String) -> Option<Report> {
+    trace(started, &format!("full walk: {}", reason));
+    *FULL_REASON.lock().unwrap() = Some(reason);
+    None
 }
 
 fn access_warnings(cat: &Catalog) -> Vec<String> {
@@ -1786,18 +1834,24 @@ pub fn nearest_known(p: &Path, known: &HashSet<PathBuf>) -> Option<PathBuf> {
 
 /// Rescans using the index and the FSEvents journal. None when a full scan is needed.
 pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Option<Report> {
-    if opts.roots.is_some() || opts.no_providers || opts.roots_only {
-        return None;
-    }
     let started = Instant::now();
-    let idx = load_index()?;
-    if idx.version != INDEX_VERSION || now() - idx.full_at > FULL_EVERY {
-        return None;
+    if opts.roots.is_some() || opts.no_providers || opts.roots_only {
+        return full_walk_because(&started, "partial scan (roots or providers chosen)".into());
+    }
+    let Some(idx) = load_index() else { return full_walk_because(&started, "no index".into()) };
+    if idx.version != INDEX_VERSION {
+        return full_walk_because(&started, format!("index version {} (now {})", idx.version, INDEX_VERSION));
+    }
+    if now() - idx.full_at > FULL_EVERY {
+        return full_walk_because(&started, format!("last full walk {}h ago", (now() - idx.full_at) / 3600));
     }
     // Same roots and rules as when the index was built.
     let (roots, homes, detected) = scan_roots(cfg, cat);
-    if fingerprint(cfg, cat, &roots) != idx.fingerprint {
-        return None;
+    let parts = fingerprint_parts(cfg, cat, &roots);
+    if fingerprint_of(&parts) != idx.fingerprint {
+        let changed: Vec<&str> = parts.iter().filter(|(k, v)| idx.parts.get(*k) != Some(v)).map(|(k, _)| k.as_str()).collect();
+        let what = if idx.parts.is_empty() { "index from an older poo".to_string() } else { changed.join(", ") };
+        return full_walk_because(&started, format!("settings changed: {}", what));
     }
     trace(&started, "load");
     let new_id = crate::fsevents::current_id();
@@ -1812,15 +1866,17 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
         let procs_list = procs::list();
         (replay.join().ok().flatten(), candidates, cheap, procs_list)
     });
-    let changes = changes?;
+    let Some(changes) = changes else {
+        return full_walk_because(&started, "file-change journal did not answer in time".into());
+    };
     if changes.lost {
-        return None;
+        return full_walk_because(&started, "file-change journal lost events".into());
     }
     trace(&started, "replay");
     let state = state_dir();
     let changed: Vec<PathBuf> = changes.paths.into_iter().filter(|p| !p.starts_with(&state)).collect();
-    if changes.rescan_dirs.iter().any(|d| roots.iter().any(|r| d.starts_with(r) || r.starts_with(d))) {
-        return None;
+    if let Some(d) = changes.rescan_dirs.iter().find(|d| roots.iter().any(|r| d.starts_with(r) || r.starts_with(d))) {
+        return full_walk_because(&started, format!("file-change journal asks to rescan {}", d.display()));
     }
     if let Some(cb) = &opts.on_progress {
         cb(&Progress { phase: "updating".into(), detail: format!("{} changed folders", changed.len()), files: 0, bytes: 0, items: idx.raws.len(), elapsed_ms: started.elapsed().as_millis() as u64 });
@@ -1829,6 +1885,12 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     let ctx = SizeCtx::recording(idx.dirs.iter().cloned().collect());
     let old_dirs = idx.dirs;
     let mut raws = idx.raws;
+    // A process without Full Disk Access drops what a process with it found, and one that
+    // gained rules asks the slow providers (app leftovers) again.
+    let gated = gated_on(cat);
+    let off: HashSet<&str> = cat.rules.iter().filter(|r| !r.enabled).map(|r| r.id.as_str()).collect();
+    raws.retain(|r| !off.contains(r.rule.as_str()));
+    let gained_access = gated.iter().any(|g| !idx.gated_on.contains(g));
     let mut projects = idx.projects;
     // Gone items drop out. A removed folder shows up as a change in one of its ancestors,
     // so only items below a changed folder need a look.
@@ -1985,7 +2047,7 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     trace(&started, "structural");
     // Slow providers: reuse until their TTL runs out.
     // simctl is slow to ask: only when simulators changed on disk, or with the slow providers.
-    let refresh_slow = now() - idx.slow_at > SLOW_TTL;
+    let refresh_slow = now() - idx.slow_at > SLOW_TTL || gained_access;
     let sim_root = home().join("Library/Developer/CoreSimulator");
     let sim_rules: HashSet<String> = rule_with_provider(cat, "simulator-devices").iter().map(|r| r.id.clone()).collect();
     let refresh_sims = !sim_rules.is_empty() && (refresh_slow || changed.iter().any(|c| c.starts_with(&sim_root)));
@@ -2123,6 +2185,9 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     save_index(&Index {
         version: INDEX_VERSION,
         fingerprint: idx.fingerprint,
+        parts: idx.parts,
+        gated_on: gated,
+        full_reason: idx.full_reason,
         event_id: new_id,
         full_at: idx.full_at,
         updated_at: now(),
