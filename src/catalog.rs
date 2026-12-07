@@ -828,10 +828,9 @@ fn compile_rule(s: &RuleSpec, src: &str, dir: Option<PathBuf>, buckets: &[Bucket
         }
         _ => {}
     }
-    let action = s.action.unwrap_or(match kind {
-        RuleKind::Provider => ActionKind::Command,
-        _ => ActionKind::Delete,
-    });
+    // Providers that run a command (docker, homebrew, simulators, snapshots, exec) set it
+    // on each item; the rest (versions, app-leftovers, git-ignored) list folders to delete.
+    let action = s.action.unwrap_or(ActionKind::Delete);
     if action == ActionKind::Command && s.command.is_none() && kind != RuleKind::Provider {
         return Err("action `command` needs `command`".into());
     }

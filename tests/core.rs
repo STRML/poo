@@ -47,6 +47,16 @@ fn core_mod_loads_cleanly() {
     for r in &cat.rules {
         assert!(cat.bucket(&r.bucket).is_some(), "{} -> {}", r.id, r.bucket);
     }
+    // Providers that list folders hand back items with no command of their own: their
+    // rules must delete, or every clean fails with "no command" (Sentry POO-3).
+    for r in &cat.rules {
+        if matches!(r.provider.as_deref(), Some("versions" | "app-leftovers" | "git-ignored")) {
+            assert!(r.action != ActionKind::Command || r.command.is_some(), "{} runs a command it does not have", r.id);
+        }
+    }
+    for id in ["leftovers.caches", "browser.chrome-old-versions", "xcode.device-support", "git.ignored"] {
+        assert_eq!(cat.rule(id).unwrap().action, ActionKind::Delete, "{}", id);
+    }
 }
 
 #[test]

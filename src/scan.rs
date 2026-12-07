@@ -1318,6 +1318,11 @@ fn build_report(
                 raw.meta.insert("owner_cleanup".into(), Value::Bool(true));
             }
         }
+        // A command action with nothing to run can only fail: show the item, offer no clean.
+        if action_kind == ActionKind::Command && command.as_ref().map_or(true, |c| c.is_empty()) {
+            action_kind = ActionKind::None;
+            reasons.push("its rule names no command to clean it with".into());
+        }
         // A command that cleans a folder is judged by re-measuring that folder afterwards.
         if !raw.is_virtual && action_kind == ActionKind::Command {
             raw.meta.insert("measure".into(), Value::from("path"));
