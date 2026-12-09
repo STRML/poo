@@ -8,6 +8,8 @@ use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub(crate) const HISTORY_APPEND_ERROR: &str = "could not append clean history";
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Outcome {
@@ -21,7 +23,7 @@ pub(crate) enum Outcome {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct RunItem {
     id: String,
-    path: String,
+    pub(crate) path: String,
     rule: String,
     tier: Tier,
     bytes: u64,
@@ -32,6 +34,12 @@ pub(crate) struct RunItem {
     freed_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+}
+
+impl RunItem {
+    pub(crate) fn history_error(&self) -> Option<&str> {
+        self.note.as_deref().filter(|note| note.starts_with(HISTORY_APPEND_ERROR))
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]

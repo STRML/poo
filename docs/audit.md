@@ -11,7 +11,7 @@ poo audit --since 2026-12-09 --text
 
 Dates start at midnight UTC. The default report shows the summary and rows
 with findings. Pass `--all` to include successful cleans and finished runs.
-The exit code is `3` for `LOST`, `backup-missing`, `interrupted`, or `malformed` and `0`
+The exit code is `3` for `LOST`, `backup-missing`, `interrupted`, `malformed`, or `history-error` and `0`
 otherwise. The read-only MCP tool `audit` accepts `since` and `all` and puts the
 exit code in the JSON report's `exit_code` field.
 
@@ -21,6 +21,7 @@ exit code in the JSON report's `exit_code` field.
 | `LOST` | Git confirmed that the worktree head had not landed when poo cleaned it. No Git ref reaches it now. |
 | `repo-missing` | The recorded repository is gone. |
 | `backup-missing` | A stash or rescue branch named in the clean history is gone. |
+| `history-error` | A finished run recorded an error appending an item to history. |
 | `unverifiable` | The available evidence leaves the outcome uncertain. A deleted upstream branch alone is a hint. |
 | `malformed` | A history line has invalid JSON or lacks a usable timestamp. The report lists its line number and includes it in every window because its date is uncertain. |
 | `rebuilt` | The path contains at least half as many allocated bytes as the clean freed. The reported hours use the path's creation time or the newest file modification. |
