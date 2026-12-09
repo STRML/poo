@@ -439,13 +439,16 @@ pub(crate) fn unpushed_reason(repo: &Path, head: &str, landing: &WorktreeLanding
         _ => {}
     }
     let range = landing.merged_head.as_ref().map_or_else(|| head.to_string(), |base| format!("{base}..{head}"));
-    match git(repo, &["rev-list", "--count", &range, "--not", "--remotes"], 10)
-        .and_then(|out| out.trim().parse::<u64>().ok())
-    {
+    match commits_on_no_remote(repo, &range) {
         Some(0) => None,
         Some(count) => Some(format!("{count} commits on no remote")),
         None => Some(unknown()),
     }
+}
+
+pub(crate) fn commits_on_no_remote(repo: &Path, range: &str) -> Option<u64> {
+    git(repo, &["rev-list", "--count", range, "--not", "--remotes"], 10)?
+        .trim().parse().ok()
 }
 
 /// A merged pull request for `branch`, through the GitHub CLI: (number, merged head sha).
