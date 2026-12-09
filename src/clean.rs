@@ -1812,11 +1812,17 @@ fn log_outcome(item: &Item, opts: &CleanOptions, evidence: &HistoryEvidence<'_>,
     append_history(row);
 }
 
+pub(crate) fn read_history() -> std::io::Result<Vec<serde_json::Value>> {
+    let text = match std::fs::read_to_string(state_dir().join("history.jsonl")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e),
+    };
+    Ok(text.lines().rev().filter_map(|line| serde_json::from_str(line).ok()).collect())
+}
+
 pub fn history(limit: usize) -> Vec<serde_json::Value> {
-    let p = state_dir().join("history.jsonl");
-    let text = std::fs::read_to_string(p).unwrap_or_default();
-    let mut v: Vec<serde_json::Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
-    v.reverse();
-    v.truncate(limit);
-    v
+    let mut rows = read_history().unwrap_or_default();
+    rows.truncate(limit);
+    rows
 }

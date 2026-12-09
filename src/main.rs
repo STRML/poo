@@ -240,6 +240,12 @@ enum Cmd {
         #[arg(long)]
         rebuilt: bool,
     },
+    /// Check past cleans for lost commits, rebuilt files and unfinished runs.
+    Audit {
+        /// A duration like 7d or a UTC date (YYYY-MM-DD).
+        #[arg(long, default_value = poo::audit::DEFAULT_SINCE)]
+        since: String,
+    },
     /// What grew since a point in time, and how long free space lasts at this pace.
     ///
     /// Per bucket and group, with unusual growth called out.
@@ -1347,7 +1353,7 @@ fn real_main(cli: Cli) -> R {
         return poo::mcp::serve().map_err(Into::into);
     }
     let mut ctx = Ctx::load().map_err(config_error)?;
-    if ctx.cfg.updates.check && !matches!(cmd, Cmd::Update { .. } | Cmd::Watch { .. }) && poo::update::background_allowed() {
+    if ctx.cfg.updates.check && !matches!(cmd, Cmd::Update { .. } | Cmd::Watch { .. } | Cmd::Audit { .. }) && poo::update::background_allowed() {
         if let Some(n) = poo::update::background(ctx.cfg.updates.auto) {
             if !out.json && is_tty(2) {
                 eprintln!("{}", n);
@@ -1843,6 +1849,19 @@ fn real_main(cli: Cli) -> R {
                 emit(&out, &g);
             } else {
                 print_growth(&g);
+            }
+        }
+        Cmd::Audit { since } => {
+            let since = poo::audit::since(&since)
+                .ok_or_else(|| CliError::new("usage", 2, poo::audit::SINCE_HELP))?;
+            let report = poo::audit::report(since)?;
+            if out.json {
+                emit(&out, &serde_json::to_value(&report).map_err(anyhow::Error::from)?);
+            } else {
+                print!("{}", report.text());
+            }
+            if report.exit_code != 0 {
+                return Err(CliError::new("audit_findings", report.exit_code, "audit found lost commits or interrupted runs"));
             }
         }
         Cmd::History { limit, rebuilt: true } => {
@@ -2640,7 +2659,7 @@ fn human_setup(ctx: &mut Ctx) -> R {
 /// `poo --help` lists commands by what you want to do instead of one long list. Every
 /// visible subcommand must appear in exactly one group (a test checks).
 const HELP_GROUPS: &[(&str, &[&str])] = &[
-    ("Look", &["ui", "overview", "ls", "show", "projects", "worktrees", "growth", "history"]),
+    ("Look", &["ui", "overview", "ls", "show", "projects", "worktrees", "growth", "history", "audit"]),
     ("Clean", &["plan", "clean", "free", "backups", "gc"]),
     ("Keep it tidy", &["scan", "watch", "schedule", "hooks"]),
     ("Agents", &["mcp", "integration", "prompt", "ask", "hint"]),
@@ -2699,6 +2718,9 @@ fn main() -> ExitCode {
     }
     let result = real_main(cli);
     if let Err(e) = &result {
+        if e.kind == "audit_findings" {
+            return ExitCode::from(e.code);
+        }
         poo::telemetry::cli_error(&command, e.kind, &e.message);
     }
     poo::telemetry::flush_in_background();
