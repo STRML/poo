@@ -701,12 +701,14 @@ fn backups_keep_an_unreadable_files_backup() {
     let record = json!({"id": "files", "at": 1, "kind": "files", "label": "files",
         "source": s.dev, "path": path});
     fs::write(backups.join("index.jsonl"), format!("{record}\n")).unwrap();
-    fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
-    let list = s.json(&["backups", "list"]);
-    let prune = s.json(&["backups", "prune", "files", "--yes"]);
-    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(list["backups"][0]["unverified"], true, "{list}");
-    assert_eq!(prune["pruned"], json!([]), "{prune}");
+    for dir in [&parent, &path] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let list = s.json(&["backups", "list"]);
+        let prune = s.json(&["backups", "prune", "files", "--yes"]);
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(list["backups"][0]["unverified"], true, "{list}");
+        assert_eq!(prune["pruned"], json!([]), "{prune}");
+    }
     assert_eq!(s.json(&["backups", "list"])["backups"][0]["id"], "files");
 }
 
@@ -768,6 +770,34 @@ fn backups_prune_keeps_a_rescue_branch_with_a_new_tip() {
     s.git(&s.repo, &["branch", "-f", &branch, &head]);
     assert_eq!(s.json(&["backups", "prune", &id, "--yes"])["pruned"], json!([id]));
     assert_eq!(s.git(&s.repo, &["branch", "--list", &branch]), "");
+}
+
+#[test]
+fn backups_prune_does_not_delete_a_rescue_ref_moved_during_prune() {
+    let s = Sandbox::new("prune-moved-rescue");
+    let (_, branch) = clean_detached(&s, false);
+    let id = s.json(&["backups", "list"])["backups"][0]["id"].as_str().unwrap().to_owned();
+    let reference = format!("refs/heads/{branch}");
+    let main = s.git(&s.repo, &["rev-parse", "main"]);
+    s.wrap_git(r#"#!/bin/sh
+case " $* " in
+  *" update-ref "*" -d "*|*" branch -D "*)
+    /usr/bin/git -C "$POO_TEST_REPO" update-ref "$POO_TEST_REF" refs/heads/main || exit
+    ;;
+esac
+exec /usr/bin/git "$@"
+"#);
+    let out = s.cmd().args(["backups", "prune", &id, "--yes", "--json"])
+        .env("POO_TEST_REPO", &s.repo)
+        .env("POO_TEST_REF", &reference)
+        .output().unwrap();
+
+    assert!(out.status.success(), "{}", describe(&out));
+    let result = output_json(&out);
+    assert_eq!(result["pruned"], json!([]), "{result}");
+    assert_eq!(result["failed"][0][0], id);
+    assert_eq!(s.git(&s.repo, &["rev-parse", &reference]), main);
+    assert!(fs::read_to_string(s.state.join("backups/index.jsonl")).unwrap().contains(&id));
 }
 
 #[test]
