@@ -72,6 +72,19 @@ fn audit(s: &Sandbox, code: i32, extra: &[&str]) -> Value {
     output_json(&out)
 }
 
+fn check<'a>(item: &'a Value, name: &str) -> &'a Value {
+    item["checks"]
+        .as_array()
+        .and_then(|checks| checks.iter().find(|check| check["check"] == name))
+        .unwrap_or_else(|| panic!("missing {name} check in {item}"))
+}
+
+fn audit_text(s: &Sandbox, code: i32) -> String {
+    let out = s.cmd().args(["audit", "--text"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(code), "{}", describe(&out));
+    String::from_utf8(out.stdout).unwrap()
+}
+
 fn failed_clean(s: &Sandbox, item: &Value) -> Value {
     let out = s.cmd()
         .args(["clean", item["id"].as_str().unwrap(), "--yes", "--include-in-use", "--json"])
@@ -246,7 +259,13 @@ fn audit_does_not_trust_stash_oids_from_rows_without_verified_identity() {
     assert!(row["evidence"]["stash"].is_string(), "{row}");
     row["evidence"].as_object_mut().unwrap().remove("stash_verified");
     fs::write(s.state.join("history.jsonl"), format!("{row}\n")).unwrap();
-    assert_eq!(audit(&s, 0, &["--all"])["items"][0]["verdict"], "unverifiable");
+    let report = audit(&s, 0, &["--all"]);
+    let item = &report["items"][0];
+    assert_eq!(item["verdict"], "unverifiable");
+    assert_eq!(check(item, "head")["verdict"], "ok");
+    let stash = check(item, "stash");
+    assert_eq!(stash["verdict"], "unverifiable");
+    assert!(stash["note"].is_string(), "{stash}");
 }
 
 #[test]
@@ -275,8 +294,29 @@ fn lost_head_and_dropped_stash_are_both_reported() {
     let report = audit(&s, 3, &[]);
     let item = &report["items"][0];
     assert_eq!(item["verdict"], "LOST", "{report}");
-    assert_eq!(item["backup_verdict"], "backup-missing", "{report}");
+    assert_eq!(check(item, "head")["verdict"], "LOST");
+    assert_eq!(check(item, "stash")["verdict"], "backup-missing");
+    assert_eq!(report["summary"]["counts"]["LOST"], 1, "{report}");
     assert_eq!(report["summary"]["counts"]["backup-missing"], 1, "{report}");
+    let text = audit_text(&s, 3);
+    assert!(text.contains("  head: LOST"), "{text}");
+    assert!(text.contains("  stash: backup-missing"), "{text}");
+}
+
+#[test]
+fn audit_includes_successful_head_and_stash_checks_under_all() {
+    let s = Sandbox::new("intact-stash");
+    s.init_repo(true);
+    let wt = s.worktree();
+    fs::write(wt.join("base.txt"), "uncommitted work").unwrap();
+    s.scan();
+    assert_eq!(s.clean(&s.item(&wt), true)["cleaned"], 1);
+    assert_eq!(audit(&s, 0, &[])["items"], json!([]));
+    let report = audit(&s, 0, &["--all"]);
+    let item = &report["items"][0];
+    assert_eq!(item["verdict"], "ok");
+    assert_eq!(check(item, "head")["verdict"], "ok");
+    assert_eq!(check(item, "stash")["verdict"], "ok");
 }
 
 #[test]
@@ -539,6 +579,60 @@ fn audit_flags_deleted_rescue_branch_even_when_head_is_reachable() {
     audit_with_backup_noted_only(&s, "rescue_branch");
 }
 
+fn clean_detached(s: &Sandbox, dirty: bool) -> (String, String) {
+    s.init_repo(true);
+    let wt = s.worktree();
+    s.git(&wt, &["switch", "--detach"]);
+    let head = s.commit(&wt, "detached.txt");
+    if dirty {
+        fs::write(wt.join("base.txt"), "uncommitted work").unwrap();
+    }
+    s.scan();
+    let item = s.item(&wt);
+    let clean = s.json(&["clean", item["id"].as_str().unwrap(), "--yes", "--dangerously-include-protected"]);
+    assert_eq!(clean["cleaned"], 1, "{clean}");
+    let row = s.history().remove(0);
+    let rescue = row["evidence"]["rescue_branch"].as_str().unwrap().to_owned();
+    s.remote_ref("saved-elsewhere", &head);
+    (head, rescue)
+}
+
+#[test]
+fn audit_keeps_missing_rescue_and_failed_stash_lookup_visible() {
+    let s = Sandbox::new("rescue-missing-stash-unknown");
+    let (_, rescue) = clean_detached(&s, true);
+    assert!(s.history()[0]["evidence"]["stash"].is_string());
+    s.git(&s.repo, &["branch", "-D", &rescue]);
+    s.wrap_git(r#"#!/bin/sh
+case " $* " in
+  *" stash list "*) exit 128;;
+esac
+exec /usr/bin/git "$@"
+"#);
+    let report = audit(&s, 3, &[]);
+    let item = &report["items"][0];
+    assert_eq!(check(item, "rescue")["verdict"], "backup-missing");
+    let stash = check(item, "stash");
+    assert_eq!(stash["verdict"], "unverifiable");
+    assert!(stash["note"].is_string(), "{stash}");
+    assert_eq!(report["summary"]["counts"]["backup-missing"], 1);
+    assert_eq!(report["summary"]["counts"]["unverifiable"], 1);
+}
+
+#[test]
+fn audit_flags_rescue_recreated_at_an_unrelated_commit() {
+    let s = Sandbox::new("replaced-rescue");
+    let (head, rescue) = clean_detached(&s, false);
+    s.git(&s.repo, &["branch", "-f", &rescue, &head]);
+    assert_eq!(audit(&s, 0, &["--all"])["items"][0]["verdict"], "ok");
+    s.git(&s.repo, &["branch", "-D", &rescue]);
+    s.git(&s.repo, &["branch", &rescue, "main"]);
+    let report = audit(&s, 3, &[]);
+    let item = &report["items"][0];
+    assert_eq!(check(item, "head")["verdict"], "ok");
+    assert_eq!(check(item, "rescue")["verdict"], "backup-missing");
+}
+
 fn audit_with_backup_noted_only(s: &Sandbox, field: &str) {
     let mut row = s.history().remove(0);
     row["evidence"].as_object_mut().unwrap().remove(field).unwrap();
@@ -596,6 +690,40 @@ fn audit_reports_deleted_repository() {
     let s = checked_worktree("missing-repo", true, false);
     fs::remove_dir_all(&s.repo).unwrap();
     assert_eq!(audit(&s, 0, &[])["items"][0]["verdict"], "repo-missing");
+}
+
+#[test]
+fn audit_marks_an_unreadable_repository_unverifiable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let s = checked_worktree("unreadable-repo", true, false);
+    let permissions = fs::metadata(&s.repo).unwrap().permissions();
+    fs::set_permissions(&s.repo, fs::Permissions::from_mode(0o000)).unwrap();
+    let out = s.cmd().args(["audit", "--json", "--all"]).output();
+    fs::set_permissions(&s.repo, permissions).unwrap();
+    let out = out.unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    let report = output_json(&out);
+    let item = &report["items"][0];
+    assert_eq!(item["verdict"], "unverifiable", "{item}");
+    assert!(check(item, "head")["note"].is_string(), "{item}");
+    assert!(report["summary"]["counts"]["repo-missing"].is_null(), "{report}");
+}
+
+#[test]
+fn audit_text_shows_both_long_lost_paths() {
+    let s = checked_worktree("long-lost-paths", false, false);
+    let mut first = s.history().remove(0);
+    let parent = format!("~/dev/{}", "long-component-".repeat(8));
+    let first_path = format!("{parent}/first-worktree");
+    let second_path = format!("{parent}/second-worktree");
+    first["path"] = json!(s.home.join(first_path.strip_prefix("~/").unwrap()));
+    let mut second = first.clone();
+    second["path"] = json!(s.home.join(second_path.strip_prefix("~/").unwrap()));
+    fs::write(s.state.join("history.jsonl"), format!("{first}\n{second}\n")).unwrap();
+    let text = audit_text(&s, 3);
+    assert!(text.lines().any(|line| line.trim() == first_path), "{text}");
+    assert!(text.lines().any(|line| line.trim() == second_path), "{text}");
 }
 
 #[test]

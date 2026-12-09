@@ -252,6 +252,70 @@ fn history_append_failure_warns_and_leaves_a_snapshot_note() {
 }
 
 #[test]
+fn audit_counts_history_errors_in_unfinished_runs() {
+    let s = Sandbox::new("unfinished-history-error");
+    let cache = s.build(&s.dev.join("app"));
+    s.scan();
+    let item = s.item(&cache);
+    let history = s.state.join("history.jsonl");
+    fs::create_dir(&history).unwrap();
+    assert_eq!(s.clean(&item, false)["cleaned"], 1);
+    fs::remove_dir(history).unwrap();
+
+    // Recreate the snapshot a periodic save leaves before the final update.
+    let (name, mut snapshot) = s.snapshots().remove(0);
+    assert!(snapshot["items"][0]["note"].as_str().unwrap().contains("could not append clean history"));
+    for key in ["finished_at", "free_after", "totals"] {
+        snapshot.as_object_mut().unwrap().remove(key).unwrap();
+    }
+    fs::write(s.state.join("runs").join(&name), snapshot.to_string()).unwrap();
+
+    let out = s.cmd().args(["audit", "--json"]).output().unwrap();
+    let report = output_json(&out);
+    assert_eq!(report["runs"][0]["status"], "unfinished");
+    assert_eq!(report["summary"]["counts"]["unfinished"], 1);
+    assert_eq!(report["summary"]["counts"]["history-error"], 1, "{report}");
+    assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+}
+
+#[test]
+fn stash_recovery_survives_failed_history_and_backup_writes() {
+    let s = Sandbox::new("stash-receipt-writes-fail");
+    s.init_repo(true);
+    let wt = s.worktree();
+    fs::write(wt.join("notes.txt"), "untracked work").unwrap();
+    s.scan();
+    let item = s.item(&wt);
+    s.wrap_git(r#"#!/bin/sh
+case " $* " in
+  *" stash push "*)
+    set -e
+    /usr/bin/git "$@"
+    index="$POO_HOME/state/backups/index.jsonl"
+    if [ -f "$index" ]; then mv "$index" "$index.before-test"; fi
+    mkdir -p "$POO_HOME/state/history.jsonl" "$index"
+    exit 0
+    ;;
+esac
+exec /usr/bin/git "$@"
+"#);
+    let out = s.cmd()
+        .args(["clean", item["id"].as_str().unwrap(), "--yes", "--include-in-use", "--json"])
+        .output().unwrap();
+    assert_eq!(out.status.code(), Some(6), "{}", describe(&out));
+    assert!(wt.exists() && !wt.join("notes.txt").exists());
+    let oid = s.git(&s.repo, &["rev-parse", "refs/stash"]);
+    assert_eq!(s.git(&s.repo, &["show", &format!("{oid}^3:notes.txt")]), "untracked work");
+    let (_, snapshot) = s.snapshots().remove(0);
+    let item = &snapshot["items"][0];
+    assert_eq!(item["outcome"], "failed");
+    assert!(item["reason"].as_str().unwrap().contains("could not record worktree stash"), "{item}");
+    assert!(item["note"].as_str().unwrap().contains("could not append clean history"));
+    assert_eq!(item["recovery"]["stash"], oid, "{item}");
+    assert!(item["recovery"]["note"].as_str().unwrap().contains(&oid), "{item}");
+}
+
+#[test]
 fn clean_records_two_thousand_items_without_per_item_snapshot_rewrites() {
     let s = Sandbox::new("large-run");
     let observed = observed_cleanup(&s, None);
