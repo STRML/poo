@@ -384,7 +384,14 @@ pub fn agent_done(agent: &str, cwd: Option<String>, detached: bool) -> Result<()
     }
     // The agent just finished: allow "used recently" and "agent open", never running builds.
     let opts = CleanOptions::from_config(&ctx.cfg, RiskLevel::Force, false, &format!("hook:{}", agent));
-    let res = clean::clean(&items, &ctx.cat, &opts);
+    let (res, warning) = clean::clean_recorded(&items, &ctx.cat, &opts, None, clean::RunContext::default())
+        .map_err(|message| {
+            log(&format!("{} {}: {}", agent, tilde(&wt), message));
+            anyhow!(message)
+        })?;
+    if let Some(message) = &warning {
+        log(&format!("{} {}: {}", agent, tilde(&wt), message));
+    }
     let label = wt.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     log(&format!("{} {}: freed {} ({} cleaned, {} skipped)", agent, tilde(&wt), bytes(res.freed_bytes), res.cleaned, res.skipped));
     if let Some(mut cached) = crate::scan::load_report() {
@@ -393,6 +400,9 @@ pub fn agent_done(agent: &str, cwd: Option<String>, detached: bool) -> Result<()
     if ctx.cfg.hooks.notify && res.freed_bytes > 0 {
         let why = if landed { format!("its work is in {}", default.trim_start_matches("origin/")) } else { "the agent session ended".to_string() };
         crate::schedule::notify("poo", &format!("Freed {} of build output in {} ({}).", bytes(res.freed_bytes), label, why));
+    }
+    if let Some(message) = warning {
+        return Err(anyhow!(message));
     }
     Ok(())
 }
