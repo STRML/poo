@@ -73,6 +73,13 @@ ditto "$SWIFT_BIN/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework
 install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP/Contents/MacOS/Poo"
 cp "$OUT/poo" "$APP/Contents/Resources/bin/poo"
 "$ROOT/scripts/build-icon.sh" "$APP/Contents/Resources"
+# Translations: each string catalog compiles to <lang>.lproj/<catalog>.strings. SwiftUI looks up
+# Text("...") in the main bundle's Localizable table and bucket and plan names in Core, so they go
+# straight into Contents/Resources.
+for catalog in "$ROOT"/app/Resources/*.xcstrings; do
+  xcrun xcstringstool compile "$catalog" --output-directory "$APP/Contents/Resources"
+done
+LOCALIZATIONS="$(cd "$APP/Contents/Resources" && ls -d *.lproj | sed 's/\.lproj$//' | sed 's|.*|    <string>&</string>|')"
 SPARKLE_KEYS=""
 if [ -n "$SPARKLE_PUBLIC_KEY" ]; then
   SPARKLE_KEYS="  <key>SUFeedURL</key><string>$SPARKLE_FEED_URL</string>
@@ -97,6 +104,11 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIconName</key><string>AppIcon</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+$LOCALIZATIONS
+  </array>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSUIElement</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>

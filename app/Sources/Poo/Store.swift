@@ -490,15 +490,15 @@ final class Store {
 
     func pruneBackups(ids: [String]) async {
         guard !ids.isEmpty else { return }
-        await backupCommand(["backups", "prune"] + ids + ["--yes"], done: "Pruned \(ids.count) backup\(ids.count == 1 ? "" : "s")")
+        await backupCommand(["backups", "prune"] + ids + ["--yes"], done: String(localized: "Pruned \(ids.count) backups"))
     }
 
     func pruneBackups(olderThanDays days: Int) async {
-        await backupCommand(["backups", "prune", "--older-than", "\(days)d", "--yes"], done: "Pruned backups older than \(days) days")
+        await backupCommand(["backups", "prune", "--older-than", "\(days)d", "--yes"], done: String(localized: "Pruned backups older than \(days) days"))
     }
 
     func restoreBackup(_ id: String) async {
-        await backupCommand(["backups", "restore", id, "--yes"], done: "Restored backup \(id)")
+        await backupCommand(["backups", "restore", id, "--yes"], done: String(localized: "Restored backup \(id)"))
     }
 
     private func backupCommand(_ args: [String], done: String) async {
@@ -610,7 +610,7 @@ final class Store {
 
     /// "Couldn't save that setting: <what the CLI said>".
     static func saveFailure(_ e: Error) -> String {
-        "Couldn't save that setting: \(e.localizedDescription)"
+        String(localized: "Couldn't save that setting: \(e.localizedDescription)")
     }
 
     /// One rescan after a burst of edits (stepper clicks), to re-tier items.
@@ -700,8 +700,8 @@ final class Store {
         } catch let f as PooCLI.Failure where f.kind == "not_found" || f.kind == "usage" {
             // An older CLI that doesn't know this target: hand over a prompt built here.
             copy(localPrompt(target))
-            let name = launchers?.launchers.first { $0.id == launcher }?.name ?? "your agent"
-            flash("Prompt copied. Paste it into \(name).")
+            let name = launchers?.launchers.first { $0.id == launcher }?.name ?? String(localized: "your agent")
+            flash(String(localized: "Prompt copied. Paste it into \(name)."))
         } catch {
             self.error = error.localizedDescription
         }
@@ -710,7 +710,7 @@ final class Store {
     func copyPrompt(_ target: String) async {
         let text = (try? await PooCLI.json(AgentPrompt.self, ["prompt", target]))?.prompt ?? localPrompt(target)
         copy(text)
-        flash("Prompt copied. Paste it into your agent.")
+        flash(String(localized: "Prompt copied. Paste it into your agent."))
     }
 
     private func copy(_ s: String) {
@@ -723,7 +723,7 @@ final class Store {
         guard let r = report else { return "Help me review my disk use with poo (run `poo overview`)." }
         let outro = "\n\nUse `poo show <id>` for details and look at the folders yourself. Tell me what each one really is and what's safe to clean. Don't delete anything; I'll clean through Poo after reviewing."
         func line(_ i: Item) -> String {
-            "- \(Fmt.bytes(i.total_bytes)) \(i.name) [\(i.tier.label.lowercased())] \(Fmt.tilde(i.path)): \(i.reasons.joined(separator: "; ")) (poo id \(i.id))"
+            "- \(Fmt.bytes(i.total_bytes)) \(i.name) [\(i.tier.cliWord)] \(Fmt.tilde(i.path)): \(i.reasons.joined(separator: "; ")) (poo id \(i.id))"
         }
         if target.hasPrefix("items:") {
             let ids = Set(target.dropFirst(6).split(separator: ",").map(String.init))
@@ -733,7 +733,7 @@ final class Store {
         if target == "projects" {
             let ps = r.projects.sorted { $0.artifact_bytes > $1.artifact_bytes }.prefix(60)
             return "poo, my disk-space tool, found these projects with build output and caches. Help me decide which I still need.\n\n" + ps.map { p in
-                "- \(Fmt.bytes(p.artifact_bytes)) \(p.name) (\(Fmt.tilde(p.path))) \(p.kind), \(p.status), last active \(Fmt.ago(p.last_activity.map { Date(timeIntervalSince1970: TimeInterval($0)) })), stacks: \(p.stacks.joined(separator: ", "))"
+                "- \(Fmt.bytes(p.artifact_bytes)) \(p.name) (\(Fmt.tilde(p.path))) \(p.kind), \(p.status), last active \(Fmt.agoEnglish(p.last_activity.map { Date(timeIntervalSince1970: TimeInterval($0)) })), stacks: \(p.stacks.joined(separator: ", "))"
             }.joined(separator: "\n") + outro
         }
         if target == "worktrees" {
@@ -770,7 +770,7 @@ final class Store {
     }
 
     func setHook(_ id: String, installed: Bool) async {
-        await configure(["hooks", installed ? "install" : "uninstall", id], failure: installed ? "Couldn't install the hook" : "Couldn't remove the hook")
+        await configure(["hooks", installed ? "install" : "uninstall", id], failure: installed ? String(localized: "Couldn't install the hook") : String(localized: "Couldn't remove the hook"))
         await loadHooks()
     }
 
@@ -793,7 +793,7 @@ final class Store {
 
     /// Runs a command that changes configuration, then reloads what Settings shows. `rescan`
     /// rescans once a burst of changes settles. `failure` starts the message if it fails.
-    func configure(_ args: [String], rescan: Bool = false, failure: String = "Couldn't save that setting") async {
+    func configure(_ args: [String], rescan: Bool = false, failure: String = String(localized: "Couldn't save that setting")) async {
         if let e = await writeConfig(args) {
             self.error = "\(failure): \(e.localizedDescription)"
             return

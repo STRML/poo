@@ -68,6 +68,8 @@ jobs:
         run: cargo run --quiet -- mods validate --text
       - run: swift build --package-path app
       - run: swift test --package-path app
+      - name: every UI string is in the catalog, translated, with its placeholders
+        run: scripts/sync-strings.sh && git diff --exit-code app/Resources/Localizable.xcstrings
       - name: release scripts parse
         run: for f in scripts/*.sh; do bash -n "$f"; done && sh -n install.sh
 
@@ -94,6 +96,9 @@ jobs:
           codesign --verify --deep --strict "$A"
           test -f "$A/Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle"
           test -f "$A/Contents/Resources/AppIcon.icns"
+          for l in de es fr it ja ko pt-BR ru zh-Hans zh-Hant; do
+            plutil -lint -s "$A/Contents/Resources/$l.lproj/Localizable.strings" "$A/Contents/Resources/$l.lproj/Core.strings"
+          done
           "$A/Contents/Resources/bin/poo" --version
           # dyld must find Sparkle; give it a few seconds, then stop it.
           POO_NO_WATCH=1 "$A/Contents/MacOS/Poo" > launch.log 2>&1 & pid=$!

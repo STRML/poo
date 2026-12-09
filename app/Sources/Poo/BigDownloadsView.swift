@@ -119,19 +119,19 @@ struct BigDownloadsView: View {
     }
 
     private func summary(_ i: Item) -> String {
-        let used = i.lastUsedDate.map { "used \(Fmt.ago($0))" } ?? "never used"
+        let used = i.lastUsedDate.map { String(localized: "used \(Fmt.ago($0))") } ?? String(localized: "never used")
         return ([used] + i.reasons.prefix(1)).joined(separator: " · ")
     }
 
     private func detail(_ i: Item) -> some View {
         let rule = store.catalog?.rules.first { $0.id == i.rule }
         return Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 4) {
-            if let d = rule?.description, !d.isEmpty { line("What it is", d) }
-            if let r = rule?.recommend { line("Tip", r) }
-            line("Get it back", i.rebuild ?? "Download it again from the tool that installed it")
-            line("Last used", Fmt.ago(i.lastUsedDate))
-            if i.reasons.count > 1 { line("Notes", i.reasons.joined(separator: "; ")) }
-            if !i.isVirtual { line("Where", Fmt.tilde(i.path)) }
+            if let d = rule?.description, !d.isEmpty { line(String(localized: "What it is"), d) }
+            if let r = rule?.recommend { line(String(localized: "Tip"), r) }
+            line(String(localized: "Get it back"), i.rebuild ?? String(localized: "Download it again from the tool that installed it"))
+            line(String(localized: "Last used"), Fmt.ago(i.lastUsedDate))
+            if i.reasons.count > 1 { line(String(localized: "Notes"), i.reasons.joined(separator: "; ")) }
+            if !i.isVirtual { line(String(localized: "Where"), Fmt.tilde(i.path)) }
         }
         .textStyle(.caption)
         .textSelection(.enabled)

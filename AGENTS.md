@@ -16,4 +16,12 @@
   `poo scan --root <sandbox>`: it walks only that folder (no global caches, no providers).
   Clean sandbox items by id; never `clean --plan`, which works from the whole report.
 - `cargo test`, `cargo run -- mods validate --text`, `swift build --package-path app`.
+- App text is localized (de, es, fr, it, ja, ko, pt-BR, ru, zh-Hans, zh-Hant). Write UI text as
+  `Text("...")`, or `String(localized: "...")` when it is built as a `String`. Counts get one
+  plural key (`"\(n) items"`), never `item\(n == 1 ? "" : "s")`. After changing text, run
+  `scripts/sync-strings.sh` and translate the new entries in `app/Resources/Localizable.xcstrings`;
+  `scripts/check-strings.py` (in CI) fails on a missing translation or placeholder, and CI fails
+  when the catalog is out of sync with the code. Bucket and plan names and descriptions from
+  `rules/core/*.toml` are translated by hand in `app/Resources/Core.xcstrings`, keyed by their
+  English text (show them with `displayName` / `displayDescription`); change one there too.
 - Commit messages are lowercase and scoped: `rules: ...`, `cli: ...`, `app: ...`.

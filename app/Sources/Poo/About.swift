@@ -15,7 +15,7 @@ enum AboutPanel {
         center.alignment = .center
         let small = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
         let credits = NSMutableAttributedString(
-            string: "Frees disk space on developer Macs, safely.\n",
+            string: String(localized: "Frees disk space on developer Macs, safely.") + "\n",
             attributes: [.font: small, .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: center]
         )
         for (i, (title, url)) in [("poo.morajabi.com", site), ("GitHub", github)].enumerated() {
@@ -26,7 +26,7 @@ enum AboutPanel {
         }
         NSApp.activate(ignoringOtherApps: true)
         NSApp.orderFrontStandardAboutPanel(options: [
-            .applicationVersion: "Version \(version)",
+            .applicationVersion: String(localized: "Version \(version)"),
             // The build number is the same as the version: don't show it twice.
             .version: "",
             .credits: credits,

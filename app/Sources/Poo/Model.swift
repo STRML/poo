@@ -7,15 +7,28 @@ enum Tier: String, Codable, CaseIterable, Identifiable {
     case junk, cold, idle, warm, hot, review, protected
     var id: String { rawValue }
 
+    /// The CLI's status word (`poo ls --tier`), for agent prompts, which stay English.
+    var cliWord: String {
+        switch self {
+        case .junk: return "junk"
+        case .cold: return "unused"
+        case .idle: return "idle"
+        case .warm: return "in-use"
+        case .hot: return "active-now"
+        case .review: return "check-first"
+        case .protected: return "kept"
+        }
+    }
+
     var label: String {
         switch self {
-        case .junk: return "Junk"
-        case .cold: return "Unused"
-        case .idle: return "Idle"
-        case .warm: return "In use"
-        case .hot: return "Active now"
-        case .review: return "Check first"
-        case .protected: return "Kept"
+        case .junk: return String(localized: "Junk")
+        case .cold: return String(localized: "Unused")
+        case .idle: return String(localized: "Idle")
+        case .warm: return String(localized: "In use")
+        case .hot: return String(localized: "Active now")
+        case .review: return String(localized: "Check first")
+        case .protected: return String(localized: "Kept")
         }
     }
 
@@ -40,13 +53,13 @@ enum Tier: String, Codable, CaseIterable, Identifiable {
 
     var explanation: String {
         switch self {
-        case .junk: return "Leftovers nothing needs. Nothing to rebuild."
-        case .cold: return "Unused for days, orphaned, or its work already landed. Safe to clean."
-        case .idle: return "Nothing is using it right now. Costs a rebuild if you come back."
-        case .warm: return "You are working with this. Poo leaves it alone unless you include items in use."
-        case .hot: return "A build or app is using this right now. Poo leaves it alone."
-        case .review: return "Poo isn't sure about this one. Take a look before cleaning."
-        case .protected: return "Kept on purpose. Poo never cleans it on its own."
+        case .junk: return String(localized: "Leftovers nothing needs. Nothing to rebuild.")
+        case .cold: return String(localized: "Unused for days, orphaned, or its work already landed. Safe to clean.")
+        case .idle: return String(localized: "Nothing is using it right now. Costs a rebuild if you come back.")
+        case .warm: return String(localized: "You are working with this. Poo leaves it alone unless you include items in use.")
+        case .hot: return String(localized: "A build or app is using this right now. Poo leaves it alone.")
+        case .review: return String(localized: "Poo isn't sure about this one. Take a look before cleaning.")
+        case .protected: return String(localized: "Kept on purpose. Poo never cleans it on its own.")
         }
     }
 
@@ -68,9 +81,9 @@ enum ItemStatus: String, CaseIterable, Identifiable, Hashable {
 
     var label: String {
         switch self {
-        case .notInUse: return "Not in use"
-        case .inUse: return "In use"
-        case .needsLook: return "Check first"
+        case .notInUse: return String(localized: "Not in use")
+        case .inUse: return String(localized: "In use")
+        case .needsLook: return String(localized: "Check first")
         }
     }
 
@@ -99,6 +112,13 @@ struct GroupSummary: Codable, Hashable, Identifiable {
     var id: String { name }
 }
 
+/// Bucket and plan names and descriptions from the built-in mod (rules/core/*.toml), translated
+/// at display time from app/Resources/Core.xcstrings, keyed by the English text the CLI reports.
+/// A renamed bucket, a mod's own text or wording newer than the catalog shows as the CLI gave it.
+func localizedCoreText(_ text: String, bundle: Bundle = .main) -> String {
+    bundle.localizedString(forKey: text, value: text, table: "Core")
+}
+
 struct BucketSummary: Codable, Hashable, Identifiable {
     var id: String
     var name: String
@@ -112,6 +132,8 @@ struct BucketSummary: Codable, Hashable, Identifiable {
     var tiers: [String: UInt64]
     var groups: [GroupSummary]
 
+    var displayName: String { localizedCoreText(name) }
+    var displayDescription: String { localizedCoreText(description) }
     var swiftColor: Color { Color(hex: color) }
     func bytes(for tier: Tier) -> UInt64 { tiers[tier.rawValue] ?? 0 }
     func bytes(for status: ItemStatus) -> UInt64 { status.tiers.reduce(0) { $0 + bytes(for: $1) } }
@@ -125,6 +147,9 @@ struct PlanSummary: Codable, Hashable, Identifiable {
     var bytes: UInt64
     var count: Int
     var target_bytes: UInt64?
+
+    var displayName: String { localizedCoreText(name) }
+    var displayDescription: String { localizedCoreText(description) }
 }
 
 struct ItemAction: Codable, Hashable {
@@ -160,17 +185,17 @@ enum CleanMode: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .safe: return "Only safe items"
-        case .inUse: return "Include items in use"
-        case .dangerous: return "Also include kept items, running builds and data"
+        case .safe: return String(localized: "Only safe items")
+        case .inUse: return String(localized: "Include items in use")
+        case .dangerous: return String(localized: "Also include kept items, running builds and data")
         }
     }
 
     var help: String {
         switch self {
-        case .safe: return "Cleans only what nothing is using. Anything with a warning is skipped."
-        case .inUse: return "Also cleans recently used items and checkouts an agent has open; uncommitted work is stashed first."
-        case .dangerous: return "Also cleans what you keep, data Poo can't recreate, and folders a running build or app is using. Detached commits are saved to a poo/ branch first."
+        case .safe: return String(localized: "Cleans only what nothing is using. Anything with a warning is skipped.")
+        case .inUse: return String(localized: "Also cleans recently used items and checkouts an agent has open; uncommitted work is stashed first.")
+        case .dangerous: return String(localized: "Also cleans what you keep, data Poo can't recreate, and folders a running build or app is using. Detached commits are saved to a poo/ branch first.")
         }
     }
 
@@ -243,18 +268,18 @@ struct Item: Codable, Hashable, Identifiable {
 
     /// How a clean comes back, the top question about cleaners: answered from cost, tier and rebuild.
     var comesBack: String {
-        if isReportOnly { return "Managed by its app" }
-        if isWorktree { return "Branch and commits stay" }
-        if group.localizedCaseInsensitiveContains("device support") { return "Until you reconnect a device" }
+        if isReportOnly { return String(localized: "Managed by its app") }
+        if isWorktree { return String(localized: "Branch and commits stay") }
+        if group.localizedCaseInsensitiveContains("device support") { return String(localized: "Until you reconnect a device") }
         switch cost {
-        case "none": return "Nothing to rebuild"
-        case "data": return "Holds data, can't come back"
+        case "none": return String(localized: "Nothing to rebuild")
+        case "data": return String(localized: "Holds data, can't come back")
         case "redownload":
-            if bucket == "deps" { return "Until the next install" }
+            if bucket == "deps" { return String(localized: "Until the next install") }
             // Caches you use regrow on their own; cold ones wait until you need them.
-            return tier == .warm || tier == .hot || tier == .idle ? "Regrows within days" : "Until you need it again"
+            return tier == .warm || tier == .hot || tier == .idle ? String(localized: "Regrows within days") : String(localized: "Until you need it again")
         default:
-            return tier == .junk ? "Nothing to rebuild" : "Until you rebuild"
+            return tier == .junk ? String(localized: "Nothing to rebuild") : String(localized: "Until you rebuild")
         }
     }
 
@@ -391,6 +416,9 @@ struct PlanResult: Codable {
     var count: Int
     var target_bytes: UInt64?
     var items: [Item]
+
+    var displayName: String { localizedCoreText(name) }
+    var displayDescription: String { localizedCoreText(description) }
 }
 
 struct CatalogBucket: Codable, Identifiable, Hashable {
@@ -402,6 +430,8 @@ struct CatalogBucket: Codable, Identifiable, Hashable {
     var description: String
     var hidden: Bool
     var source: String
+
+    var displayName: String { localizedCoreText(name) }
 }
 
 struct CatalogRule: Codable, Identifiable, Hashable {
@@ -550,9 +580,9 @@ struct Backup: Codable, Identifiable, Hashable {
 
     var kindLabel: String {
         switch kind {
-        case "files": return "Config files"
-        case "stash": return "Stash"
-        case "branch": return "Branch"
+        case "files": return String(localized: "Config files")
+        case "stash": return String(localized: "Stash")
+        case "branch": return String(localized: "Branch")
         default: return kind.capitalized
         }
     }
@@ -615,17 +645,17 @@ enum SafetyList: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .keep: return "Always keep"
-        case .checkFirst: return "Check first"
-        case .disposable: return "Disposable"
+        case .keep: return String(localized: "Always keep")
+        case .checkFirst: return String(localized: "Check first")
+        case .disposable: return String(localized: "Disposable")
         }
     }
 
     var menuTitle: String {
         switch self {
-        case .keep: return "Always Keep"
-        case .checkFirst: return "Check First"
-        case .disposable: return "Disposable"
+        case .keep: return String(localized: "Always Keep")
+        case .checkFirst: return String(localized: "Check First")
+        case .disposable: return String(localized: "Disposable")
         }
     }
 
@@ -639,9 +669,9 @@ enum SafetyList: String, CaseIterable, Identifiable {
 
     var detail: String {
         switch self {
-        case .keep: return "Never cleaned, not even when you include items in use."
-        case .checkFirst: return "Cleaned only when you pick it. Schedules, the low-disk guard and agents leave it alone."
-        case .disposable: return "Unused as soon as nothing is using it, without waiting for days. Data and kept items stay safe."
+        case .keep: return String(localized: "Never cleaned, not even when you include items in use.")
+        case .checkFirst: return String(localized: "Cleaned only when you pick it. Schedules, the low-disk guard and agents leave it alone.")
+        case .disposable: return String(localized: "Unused as soon as nothing is using it, without waiting for days. Data and kept items stay safe.")
         }
     }
 }
@@ -714,6 +744,14 @@ enum Fmt {
         return f
     }()
 
+    /// English "3 days ago", for agent prompts.
+    static func agoEnglish(_ date: Date?) -> String {
+        guard let date else { return "unknown" }
+        let f = RelativeDateTimeFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f.localizedString(for: date, relativeTo: Date())
+    }
+
     static func ago(_ date: Date?) -> String {
         guard let date else { return "–" }
         return relativeFormatter.localizedString(for: date, relativeTo: Date())
@@ -725,10 +763,11 @@ enum Fmt {
         path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
     }
 
-    /// "1 item", "3 items".
-    static func count(_ n: Int, _ noun: String, plural: String? = nil) -> String {
-        "\(n) \(n == 1 ? noun : plural ?? noun + "s")"
-    }
+    /// "1 item", "3 items". Plural forms live in the string catalog.
+    static func items(_ n: Int) -> String { String(localized: "\(n) items") }
+    static func projects(_ n: Int) -> String { String(localized: "\(n) projects") }
+    static func checkouts(_ n: Int) -> String { String(localized: "\(n) checkouts") }
+    static func worktrees(_ n: Int) -> String { String(localized: "\(n) worktrees") }
 }
 
 extension Color {

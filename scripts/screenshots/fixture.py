@@ -21,7 +21,7 @@ add("build","Rust","atlas-api/target",P("atlas-api/target"),6.8,"cold","rebuild"
 add("build","Swift","orbit-ios/.build",P("orbit-ios/.build"),3.9,"idle","rebuild",4,["last used 4d ago, nobody working there"],"swift build",P("orbit-ios"))
 add("build","Next.js","web-dash/.next",P("web-dash/.next"),1.2,"cold","rebuild",23,["last used 23d ago (cold after 14d)"],"next build",P("web-dash"))
 add("xcode","DerivedData","Orbit",f"{H}/Library/Developer/Xcode/DerivedData/Orbit-gxkqbzt",8.4,"cold","rebuild",17,["project last built 17d ago"],"Build in Xcode or xcodebuild",P("orbit-ios"))
-add("xcode","Simulators","iPhone 15 (iOS 17.5)","sim://4F1C",3.1,"cold","rebuild",61,["not booted in 2 months"],"Create a new simulator")
+add("xcode","Simulators","iPhone 15 (iOS 17.5)","sim://4F1C",3.1,"cold","rebuild",61,["not booted in 2 months"],"a new device from Xcode or simctl create; its apps and data do not come back")
 add("deps","Node","web-dash/node_modules",P("web-dash/node_modules"),0.94,"idle","redownload",23,["nobody working there"],"npm install",P("web-dash"))
 add("caches","Rust","cargo registry",f"{H}/.cargo/registry",2.2,"idle","redownload",5,["no cargo build in 5d"],"cargo fetch")
 add("worktrees","Worktrees","atlas-api-search",P("atlas-api-search"),1.4,"cold","rebuild",9,["work landed in main 9d ago"],"git worktree add",P("atlas-api-search"),kind="worktree-remove",agent="claude",repo=P("atlas-api"))

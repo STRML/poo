@@ -105,7 +105,7 @@ struct GeneralSettings: View {
                         Button("Open System Settings") { LoginItem.openSettings() }
                     }
                 }
-                Button("Run Setup Again…") { AppDelegate.shared?.show("onboarding", title: "Set Up Poo") }
+                Button("Run Setup Again…") { AppDelegate.shared?.show("onboarding", title: String(localized: "Set Up Poo")) }
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 login = LoginItem.state
@@ -142,7 +142,7 @@ struct GeneralSettings: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = true
-        panel.prompt = "Add"
+        panel.prompt = String(localized: "Add")
         if panel.runModal() == .OK {
             Task {
                 for url in panel.urls { await store.configure(["roots", "add", url.path]) }
@@ -208,7 +208,7 @@ struct BucketRow: View {
                 .focused($editing)
                 .onSubmit(rename)
                 .onChange(of: editing) { _, now in if !now { rename() } }
-                .accessibilityLabel("Name of \(bucket.name)")
+                .accessibilityLabel("Name of \(bucket.displayName)")
             Spacer(minLength: 8)
             ColorPicker("", selection: $color, supportsOpacity: false)
                 .labelsHidden()
@@ -314,7 +314,7 @@ struct RuleSettings: View {
                     Picker("Bucket", selection: Binding(get: { r.bucket }, set: { b in
                         Task { await store.editRules(["rules", "set", r.id, "bucket=\"\(b)\""], where: { $0.id == r.id }) { $0.bucket = b } }
                     })) {
-                        ForEach(store.catalog?.buckets ?? []) { b in Text(b.name).tag(b.id) }
+                        ForEach(store.catalog?.buckets ?? []) { b in Text(b.displayName).tag(b.id) }
                     }
                     .labelsHidden()
                     .scaledControlSize(.small)
@@ -335,7 +335,7 @@ struct RuleSettings: View {
                     .help("Unused this many days counts as unused. Default follows scan.warm_days.")
                 }
                 .contextMenu {
-                    SafetyPicker(entry: "rule:\(r.id)", title: "Every “\(r.name)” Item")
+                    SafetyPicker(entry: "rule:\(r.id)", title: String(localized: "Every “\(r.name)” Item"))
                     Divider()
                     Button("Copy Rule ID") { Pasteboard.copy(r.id) }
                 }
@@ -397,7 +397,7 @@ struct AutomationSettings: View {
                     ForEach(custom) { e in
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("\(e.schedule.id) · \(e.schedule.plan) every \(e.schedule.every)\(e.schedule.at.map { " at \($0)" } ?? "")")
+                                (e.schedule.at.map { Text("\(e.schedule.id) · \(e.schedule.plan) every \(e.schedule.every) at \($0)") } ?? Text("\(e.schedule.id) · \(e.schedule.plan) every \(e.schedule.every)"))
                                 Text(detail(e)).textStyle(.caption).foregroundStyle(.secondary)
                             }
                             Spacer()
@@ -427,7 +427,7 @@ struct AutomationSettings: View {
     private func scheduleMenu(_ e: ScheduleEntry) -> some View {
         Button("Run Now") {
             Task {
-                await store.configure(["schedule", "run", e.id], failure: "Couldn't run that schedule")
+                await store.configure(["schedule", "run", e.id], failure: String(localized: "Couldn't run that schedule"))
                 await store.loadSchedules()
                 await store.reloadCachedReport()
             }
@@ -442,16 +442,16 @@ struct AutomationSettings: View {
 
     private func detail(_ e: ScheduleEntry) -> String {
         var parts: [String] = []
-        if let c = e.schedule.when_free_below { parts.append("when free < \(c)") }
-        if let t = e.schedule.target_free { parts.append("free up to \(t)") }
+        if let c = e.schedule.when_free_below { parts.append(String(localized: "when free < \(c)")) }
+        if let t = e.schedule.target_free { parts.append(String(localized: "free up to \(t)")) }
         if let l = e.last_run {
-            let what = l.status == "ran" ? "freed \(Fmt.bytes(l.freed_bytes))" : l.status
-            parts.append("Last ran \(Fmt.ago(Date(timeIntervalSince1970: TimeInterval(l.at)))), \(what)")
+            let what = l.status == "ran" ? String(localized: "freed \(Fmt.bytes(l.freed_bytes))") : l.status
+            parts.append(String(localized: "Last ran \(Fmt.ago(Date(timeIntervalSince1970: TimeInterval(l.at)))), \(what)"))
         } else {
-            parts.append("Hasn't run yet")
+            parts.append(String(localized: "Hasn't run yet"))
         }
         if e.schedule.enabled, let n = e.next_run {
-            parts.append("next \(Fmt.ago(Date(timeIntervalSince1970: TimeInterval(n))))")
+            parts.append(String(localized: "next \(Fmt.ago(Date(timeIntervalSince1970: TimeInterval(n))))"))
         }
         return parts.joined(separator: " · ")
     }
@@ -475,12 +475,12 @@ struct AgentSettings: View {
                         Label(t.mcp_registered ? "MCP" : "No MCP", systemImage: t.mcp_registered ? "checkmark.circle.fill" : "circle")
                             .foregroundStyle(t.mcp_registered ? .green : .secondary)
                         Button(t.skill_current && t.mcp_registered ? "Reinstall" : "Install") {
-                            Task { await store.configure(["integration", "install", t.id], failure: "Couldn't install it") }
+                            Task { await store.configure(["integration", "install", t.id], failure: String(localized: "Couldn't install it")) }
                         }
                     }
                     .textStyle(.callout)
                 }
-                Button("Install for All Agents") { Task { await store.configure(["integration", "install", "all"], failure: "Couldn't install it") } }
+                Button(String(localized: "Install for All Agents")) { Task { await store.configure(["integration", "install", "all"], failure: String(localized: "Couldn't install it")) } }
             }
             HooksSection()
             Section("Let your agent configure Poo") {
@@ -626,7 +626,7 @@ struct SafetySettings: View {
         Task { await store.setBackup(key, value) }
     }
 
-    private func toggle(_ key: String, _ on: Bool, _ title: String, _ detail: String) -> some View {
+    private func toggle(_ key: String, _ on: Bool, _ title: LocalizedStringKey, _ detail: LocalizedStringKey) -> some View {
         Toggle(isOn: Binding(get: { on }, set: { set(key, $0 ? "true" : "false") })) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
@@ -672,7 +672,7 @@ struct GuardSection: View {
             }
             .disabled(entry?.schedule.enabled != true)
             if let l = entry?.last_run {
-                Text("Last ran \(Fmt.ago(Date(timeIntervalSince1970: TimeInterval(l.at)))), \(l.status == "ran" ? "freed \(Fmt.bytes(l.freed_bytes))" : l.status)")
+                Text("Last ran \(Fmt.ago(Date(timeIntervalSince1970: TimeInterval(l.at)))), \(l.status == "ran" ? String(localized: "freed \(Fmt.bytes(l.freed_bytes))") : l.status)")
                     .textStyle(.caption).foregroundStyle(.secondary)
             }
         } header: {

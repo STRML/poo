@@ -119,7 +119,7 @@ struct MenuBarView: View {
             Button("Copy Free Space") {
                 guard let r = store.report else { return }
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString("\(Fmt.bytes(r.disk.free)) free of \(Fmt.bytes(r.disk.total))", forType: .string)
+                NSPasteboard.general.setString(String(localized: "\(Fmt.bytes(r.disk.free)) free of \(Fmt.bytes(r.disk.total))"), forType: .string)
             }
         }
     }
@@ -205,7 +205,7 @@ struct MenuBarView: View {
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
-                    .help("Next run of “\(next.0.id)”\(next.0.last_run.map { ". Last run freed \(Fmt.bytes($0.freed_bytes))." } ?? "")")
+                    .help(next.0.last_run.map { Text("Next run of “\(next.0.id)”. Last run freed \(Fmt.bytes($0.freed_bytes)).") } ?? Text("Next run of “\(next.0.id)”"))
             }
         }
     }
@@ -365,9 +365,9 @@ struct MenuBucketRow: View {
                         .foregroundStyle(bucket.swiftColor)
                         .frame(width: 20)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(bucket.name)
+                        Text(bucket.displayName)
                             .fixedSize(horizontal: false, vertical: true)
-                        Text(unused > 0 && onClean == nil ? "\(Fmt.bytes(bucket.bytes)) · \(Fmt.bytes(unused)) not in use" : Fmt.bytes(bucket.bytes))
+                        Text(unused > 0 && onClean == nil ? String(localized: "\(Fmt.bytes(bucket.bytes)) · \(Fmt.bytes(unused)) not in use") : Fmt.bytes(bucket.bytes))
                             .textStyle(.caption)
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
@@ -382,7 +382,7 @@ struct MenuBucketRow: View {
                 Button("Clean \(Fmt.bytes(unused))", action: onClean)
                     .scaledControlSize(.small)
                     .fixedSize()
-                    .help("Clean what's not in use in \(bucket.name) now")
+                    .help("Clean what's not in use in \(bucket.displayName) now")
             }
         }
         .padding(.horizontal, 9)
@@ -435,9 +435,9 @@ struct MenuCleaningView: View {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).textStyle(.title2)
                         .symbolEffect(.bounce, options: .nonRepeating, value: celebrate)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("\(session.dryRun ? "Would free" : "Freed") \(Fmt.bytes(r?.freed_bytes ?? 0))")
+                        Text(session.dryRun ? "Would free \(Fmt.bytes(r?.freed_bytes ?? 0))" : "Freed \(Fmt.bytes(r?.freed_bytes ?? 0))")
                             .textStyle(.title3, weight: .semibold).monospacedDigit()
-                        Text([r.map { "\($0.cleaned) cleaned" }, (r?.skipped ?? 0) > 0 ? "\(r!.skipped) skipped" : nil].compactMap { $0 }.joined(separator: " · "))
+                        Text([r.map { String(localized: "\($0.cleaned) cleaned") }, (r?.skipped ?? 0) > 0 ? String(localized: "\(r!.skipped) skipped") : nil].compactMap { $0 }.joined(separator: " · "))
                             .textStyle(.caption).foregroundStyle(.secondary)
                         if session.erasingBytes > 0 {
                             Text("\(Fmt.bytes(session.erasingBytes)) still erasing")

@@ -72,8 +72,8 @@ enum ProblemReport {
     @MainActor
     private static func present(_ body: String) {
         let alert = NSAlert()
-        alert.messageText = "Report a Problem"
-        alert.informativeText = "Edit anything you'd rather not share. Poo copies the text and opens a blank issue on GitHub: paste it there. Nothing is sent until you submit it."
+        alert.messageText = String(localized: "Report a Problem")
+        alert.informativeText = String(localized: "Edit anything you'd rather not share. Poo copies the text and opens a blank issue on GitHub: paste it there. Nothing is sent until you submit it.")
         let scroll = NSTextView.scrollableTextView()
         scroll.frame = NSRect(x: 0, y: 0, width: 520, height: 260)
         if let tv = scroll.documentView as? NSTextView {
@@ -83,9 +83,9 @@ enum ProblemReport {
             tv.textContainerInset = NSSize(width: 4, height: 6)
         }
         alert.accessoryView = scroll
-        alert.addButton(withTitle: "Copy and Open GitHub")
-        alert.addButton(withTitle: "Copy")
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: String(localized: "Copy and Open GitHub"))
+        alert.addButton(withTitle: String(localized: "Copy"))
+        alert.addButton(withTitle: String(localized: "Cancel"))
         NSApp.activate()
         let response = alert.runModal()
         let text = (scroll.documentView as? NSTextView)?.string ?? body

@@ -24,18 +24,18 @@ struct AreaSummary: Identifiable, Hashable {
 
     static func title(bucket: String, group: String) -> String {
         switch bucket {
-        case "build": return "\(group) build output"
-        case "deps": return "\(group) packages"
-        case "caches": return group.lowercased().hasSuffix("cache") ? group : "\(group) cache"
+        case "build": return String(localized: "\(group) build output")
+        case "deps": return String(localized: "\(group) packages")
+        case "caches": return group.lowercased().hasSuffix("cache") ? group : String(localized: "\(group) cache")
         default: return group
         }
     }
 
     /// "2 folders in orbit-ios and web-dash · last used 2w ago"
     var detail: String {
-        let what = "\(count) \(count == 1 ? "folder" : "folders")"
+        let what = String(localized: "\(count) folders")
         let place = Self.place(items).map { " " + $0 } ?? ""
-        let last = items.compactMap(\.lastUsedDate).max().map { " · last used \(Fmt.ago($0))" } ?? ""
+        let last = items.compactMap(\.lastUsedDate).max().map { " · " + String(localized: "last used \(Fmt.ago($0))") } ?? ""
         return what + place + last
     }
 
@@ -74,21 +74,21 @@ struct AreaSummary: Identifiable, Hashable {
     static func note(for items: [Item]) -> String {
         let tiers = Set(items.map(\.tier))
         let why: String
-        if tiers == [.junk] { why = "Leftovers nothing needs" }
-        else if !tiers.contains(.idle) { why = "Unused for a while" }
-        else { why = "Not used lately" }
+        if tiers == [.junk] { why = String(localized: "Leftovers nothing needs") }
+        else if !tiers.contains(.idle) { why = String(localized: "Unused for a while") }
+        else { why = String(localized: "Not used lately") }
 
         let place = place(items)
 
         let back: String
         if items.allSatisfy(\.isWorktree) {
-            back = "branches and commits stay"
+            back = String(localized: "branches and commits stay")
         } else if tiers == [.junk] {
-            back = "nothing to rebuild"
+            back = String(localized: "nothing to rebuild")
         } else if let cmd = commonRebuild(items) {
-            back = "comes back with \(cmd)"
+            back = String(localized: "comes back with \(cmd)")
         } else {
-            back = "comes back when needed"
+            back = String(localized: "comes back when needed")
         }
         return [why + (place.map { " " + $0 } ?? ""), back].joined(separator: " · ")
     }
@@ -96,10 +96,10 @@ struct AreaSummary: Identifiable, Hashable {
     /// "web-dash · used 2w ago"
     static func shortNote(_ items: [Item]) -> String {
         let projects = Set(items.compactMap { $0.project.map { URL(fileURLWithPath: $0).lastPathComponent } })
-        let where_: String? = projects.count == 1 ? projects.first : projects.count > 1 ? "\(projects.count) projects" : nil
-        let when = items.compactMap(\.lastUsedDate).max().map { "used \(Fmt.ago($0))" }
+        let where_: String? = projects.count == 1 ? projects.first : projects.count > 1 ? String(localized: "\(projects.count) projects") : nil
+        let when = items.compactMap(\.lastUsedDate).max().map { String(localized: "used \(Fmt.ago($0))") }
         let parts = [where_, when].compactMap { $0 }
-        return parts.isEmpty ? "\(items.count) \(items.count == 1 ? "item" : "items")" : parts.joined(separator: " · ")
+        return parts.isEmpty ? Fmt.items(items.count) : parts.joined(separator: " · ")
     }
 
     /// "in orbit-ios", "in a and b", "in 4 projects"
@@ -107,9 +107,9 @@ struct AreaSummary: Identifiable, Hashable {
         let projects = Array(Set(items.compactMap { $0.project.map { URL(fileURLWithPath: $0).lastPathComponent } })).sorted()
         switch projects.count {
         case 0: return nil
-        case 1: return "in \(projects[0])"
-        case 2: return "in \(projects[0]) and \(projects[1])"
-        default: return "in \(projects.count) projects"
+        case 1: return String(localized: "in \(projects[0])")
+        case 2: return String(localized: "in \(projects[0]) and \(projects[1])")
+        default: return String(localized: "in \(projects.count) projects")
         }
     }
 
@@ -133,21 +133,21 @@ enum AreaCost: Int, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .nothing: return "Nothing to redo"
-        case .rebuild: return "Rebuilds next time you build"
-        case .redownload: return "Downloads again when needed"
-        case .worktree: return "Worktrees you're done with"
-        case .data: return "Check before cleaning"
+        case .nothing: return String(localized: "Nothing to redo")
+        case .rebuild: return String(localized: "Rebuilds next time you build")
+        case .redownload: return String(localized: "Downloads again when needed")
+        case .worktree: return String(localized: "Worktrees you're done with")
+        case .data: return String(localized: "Check before cleaning")
         }
     }
 
     var subtitle: String {
         switch self {
-        case .nothing: return "Logs, temp files and leftovers nothing needs."
-        case .rebuild: return "Build output of projects you haven't built lately. Your code isn't touched."
-        case .redownload: return "Installed packages and caches. They come back on the next install."
-        case .worktree: return "Extra checkouts whose work landed or went quiet. Branches and commits stay."
-        case .data: return "These may hold data you made. Review each one."
+        case .nothing: return String(localized: "Logs, temp files and leftovers nothing needs.")
+        case .rebuild: return String(localized: "Build output of projects you haven't built lately. Your code isn't touched.")
+        case .redownload: return String(localized: "Installed packages and caches. They come back on the next install.")
+        case .worktree: return String(localized: "Extra checkouts whose work landed or went quiet. Branches and commits stay.")
+        case .data: return String(localized: "These may hold data you made. Review each one.")
         }
     }
 
@@ -299,7 +299,7 @@ struct AreaRankList: View {
                 Divider().padding(.leading, 38)
                 Button(action: onMore) {
                     HStack {
-                        Text("\(rest.count) more area\(rest.count == 1 ? "" : "s")")
+                        Text("\(rest.count) more areas")
                         Spacer()
                         Text(Fmt.bytes(rest.reduce(0) { $0 + $1.reclaim })).monospacedDigit()
                         Image(systemName: "chevron.right").textStyle(.caption2).foregroundStyle(.tertiary)
@@ -334,7 +334,7 @@ struct AreaRankRow: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(area.group).fontWeight(.medium).lineLimit(1)
-                        Text(area.bucket.name).foregroundStyle(.secondary).lineLimit(1)
+                        Text(area.bucket.displayName).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Text(area.note)
                         .textStyle(.caption)
@@ -351,7 +351,7 @@ struct AreaRankRow: View {
                         .fontWeight(.medium)
                         .monospacedDigit()
                         .contentTransition(.numericText())
-                    Text("\(area.count) item\(area.count == 1 ? "" : "s")")
+                    Text("\(area.count) items")
                         .textStyle(.caption)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
@@ -446,7 +446,7 @@ struct AreaPicker: View {
                         }
                         if !rest.isEmpty {
                             row(id: Self.restKey, symbol: "ellipsis.circle", color: .secondary,
-                                title: "\(rest.count) more",
+                                title: String(localized: "\(rest.count) more"),
                                 detail: rest.prefix(3).map(\.group).joined(separator: ", "), bytes: restBytes,
                                 share: Double(restBytes) / Double(all))
                             .contextMenu { menu(ids: Set(rest.map(\.id)), items: rest.flatMap(\.items), open: onOpenAll) }
@@ -471,7 +471,7 @@ struct AreaPicker: View {
                         .textStyle(.caption2, weight: .semibold)
                         .rotationEffect(.degrees(expanded ? 90 : 0))
                         .frame(width: 10)
-                    Text(excluded > 0 ? "\(areas.count - excluded) of \(areas.count) areas" : "\(areas.count) area\(areas.count == 1 ? "" : "s")")
+                    Text(excluded > 0 ? "\(areas.count - excluded) of \(areas.count) areas" : "\(areas.count) areas")
                     if !expanded {
                         Text(areas.prefix(3).map(\.group).joined(separator: ", "))
                             .foregroundStyle(.tertiary)
@@ -556,7 +556,6 @@ struct AreaPicker: View {
 /// "Updated 12s ago", with a small spinner while a scan or a watched change is picked up.
 struct FreshnessLabel: View {
     @Environment(Store.self) private var store
-    var prefix = "Updated"
 
     var body: some View {
         HStack(spacing: 5) {
@@ -566,7 +565,7 @@ struct FreshnessLabel: View {
             }
             if let r = store.report {
                 TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                    Text(store.refreshing ? (prefix == "updated" ? "updating…" : "Updating…") : "\(prefix) \(Self.age(r.scannedAt, now: ctx.date))")
+                    Text(store.refreshing ? "Updating…" : "Updated \(Self.age(r.scannedAt, now: ctx.date))")
                         .monospacedDigit()
                 }
             }
@@ -578,11 +577,11 @@ struct FreshnessLabel: View {
     static func age(_ d: Date, now: Date) -> String {
         let s = max(0, Int(now.timeIntervalSince(d)))
         switch s {
-        case ..<5: return "just now"
-        case ..<60: return "\(s)s ago"
-        case ..<3600: return "\(s / 60)m ago"
-        case ..<86_400: return "\(s / 3600)h ago"
-        default: return "\(s / 86_400)d ago"
+        case ..<5: return String(localized: "just now")
+        case ..<60: return String(localized: "\(s)s ago")
+        case ..<3600: return String(localized: "\(s / 60)m ago")
+        case ..<86_400: return String(localized: "\(s / 3600)h ago")
+        default: return String(localized: "\(s / 86_400)d ago")
         }
     }
 }

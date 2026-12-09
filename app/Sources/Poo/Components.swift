@@ -65,7 +65,7 @@ struct DiskBar: View {
         }
     }
 
-    private func legend(_ c: Color, _ s: String) -> some View {
+    private func legend(_ c: Color, _ s: LocalizedStringKey) -> some View {
         HStack(spacing: 5) {
             Circle().fill(c).frame(width: 7, height: 7)
             Text(s).foregroundStyle(.secondary)

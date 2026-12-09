@@ -39,7 +39,7 @@ struct BackupsView: View {
             await store.loadBackups()
             await store.loadBackupConfig()
         }
-        .confirmationDialog("Prune \(confirmPrune?.count ?? 0) backup\(confirmPrune?.count == 1 ? "" : "s")?", isPresented: Binding(get: { confirmPrune != nil }, set: { if !$0 { confirmPrune = nil } })) {
+        .confirmationDialog("Prune \(confirmPrune?.count ?? 0) backups?", isPresented: Binding(get: { confirmPrune != nil }, set: { if !$0 { confirmPrune = nil } })) {
             Button("Prune", role: .destructive) {
                 let ids = confirmPrune ?? []
                 Task { await store.pruneBackups(ids: ids); selection.subtract(ids) }
@@ -55,7 +55,7 @@ struct BackupsView: View {
         .confirmationDialog("Restore \(confirmRestore?.title ?? "")?", isPresented: Binding(get: { confirmRestore != nil }, set: { if !$0 { confirmRestore = nil } }), presenting: confirmRestore) { b in
             Button("Restore") { Task { await store.restoreBackup(b.id) } }
         } message: { b in
-            Text("Copies \(b.files.map { "\($0) files" } ?? "the files") back to \(b.source.map(Fmt.tilde) ?? "where they came from"). Files already there are never overwritten.")
+            restoreNote(b)
         }
     }
 
@@ -98,9 +98,9 @@ struct BackupsView: View {
 
     private func keepSentence(days: Int?, git: Bool) -> String {
         if let d = days, d > 0 {
-            return "Kept \(d) days\(git ? "" : ", stashes and branches until you prune them")"
+            return git ? String(localized: "Kept \(d) days") : String(localized: "Kept \(d) days, stashes and branches until you prune them")
         }
-        return "Kept until you prune them"
+        return String(localized: "Kept until you prune them")
     }
 
     @ViewBuilder
@@ -140,7 +140,7 @@ struct BackupsView: View {
             Button("Restore…") { confirmRestore = b }.disabled(b.exists == false)
         }
         if let ref = b.ref {
-            Button("Copy \(b.kind == "stash" ? "Stash Message" : "Branch Name")") {
+            Button(b.kind == "stash" ? "Copy Stash Message" : "Copy Branch Name") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(ref, forType: .string)
             }
@@ -181,7 +181,7 @@ struct BackupRow: View {
                 Text(Fmt.ago(b.date)).textStyle(.callout).foregroundStyle(.secondary)
                     .help(b.date.formatted(date: .abbreviated, time: .shortened))
                 if b.kind == "files" {
-                    Text([b.files.map { "\($0) file\($0 == 1 ? "" : "s")" }, b.bytes.map(Fmt.bytes)].compactMap { $0 }.joined(separator: " · "))
+                    Text([b.files.map { String(localized: "\($0) files") }, b.bytes.map(Fmt.bytes)].compactMap { $0 }.joined(separator: " · "))
                         .textStyle(.caption).monospacedDigit().foregroundStyle(.secondary)
                 }
             }
@@ -200,17 +200,28 @@ struct BackupRow: View {
         .confirmationDialog("Restore \(b.title)?", isPresented: $confirmRestore) {
             Button("Restore") { Task { await store.restoreBackup(b.id) } }
         } message: {
-            Text("Copies \(b.files.map { "\($0) files" } ?? "the files") back to \(b.source.map(Fmt.tilde) ?? "where they came from"). Files already there are never overwritten.")
+            restoreNote(b)
         }
     }
 
     private func detail(_ b: Backup) -> String {
         var parts: [String] = []
-        if let s = b.source { parts.append("from \(Fmt.tilde(s))") }
+        if let s = b.source { parts.append(String(localized: "from \(Fmt.tilde(s))")) }
         if b.kind != "files" {
-            if let r = b.repo { parts.append("in \(Fmt.tilde(r))") }
+            if let r = b.repo { parts.append(String(localized: "in \(Fmt.tilde(r))")) }
             if let ref = b.ref { parts.append(ref) }
         }
         return parts.joined(separator: " · ")
+    }
+}
+
+/// The restore dialog's message: how many files go back, and where.
+@MainActor
+func restoreNote(_ b: Backup) -> Text {
+    switch (b.files, b.source.map(Fmt.tilde)) {
+    case let (n?, d?): return Text("Copies \(n) files back to \(d). Files already there are never overwritten.")
+    case let (n?, nil): return Text("Copies \(n) files back to where they came from. Files already there are never overwritten.")
+    case let (nil, d?): return Text("Copies the files back to \(d). Files already there are never overwritten.")
+    case (nil, nil): return Text("Copies the files back to where they came from. Files already there are never overwritten.")
     }
 }
