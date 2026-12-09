@@ -489,6 +489,24 @@ pub fn explain(v: &serde_json::Value, cat: &crate::catalog::Catalog) {
     if v["git_ignored"].as_bool() == Some(true) {
         println!("{}", st.dim("git ignores it"));
     }
+    let a = &v["hints"]["artifact"];
+    if a.is_object() {
+        let say = |k: &str| a[k].as_str().map(|s| format!(" {}: {}", k, s)).unwrap_or_default();
+        let line = format!("hint ({}):{}{}{}{}", a["source"].as_str().unwrap_or(""), say("owner"), say("kind"), say("by"), say("rebuild"));
+        for l in wrap(&line, w, 2) {
+            println!("{}", st.dim(&l));
+        }
+    }
+    let c = &v["hints"]["checkout"];
+    if c.is_object() {
+        let line = format!(
+            "checkout hint: {}{}{}",
+            c["status"].as_str().unwrap_or("no status"),
+            c["by"].as_str().map(|s| format!(", by {}", s)).unwrap_or_default(),
+            c["outputs"].as_array().map(|o| format!(", {} declared output(s)", o.len())).unwrap_or_default()
+        );
+        println!("{}", st.dim(&line));
+    }
 }
 
 /// `poo rules show <id> --text`.

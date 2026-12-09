@@ -464,6 +464,11 @@ fn still_matches(item: &Item, cat: &Catalog) -> Result<(), String> {
     if !rule.enabled {
         return Err(format!("rule `{}` is disabled", item.rule));
     }
+    // Known only from a hint: still declared, still untracked, still no checkout inside.
+    if rule.provider.as_deref() == Some("hints") {
+        crate::hints::still_declared(Path::new(&item.path), item.project.as_deref().map(Path::new))
+            .map_err(|e| format!("its hint no longer holds: {}", e))?;
+    }
     if rule.kind == RuleKind::Artifact {
         let p = Path::new(&item.path);
         let parent = p.parent().ok_or("no parent")?;
@@ -504,6 +509,12 @@ fn run_guards(item: &Item, cat: &Catalog, procs_list: &[Proc]) -> Result<(), Str
     });
     if let Some(p) = build {
         return Err(format!("{} (pid {}) is building in {}", p.tool, p.pid, tilde(scope)));
+    }
+    // A process the folder's own hint says uses it, still running under that name.
+    if let Some(h) = crate::hints::artifact_hint(path, &crate::hints::registry()) {
+        if let Some(p) = h.pid.and_then(|pid| crate::hints::alive(procs_list, pid, h.process.as_deref())) {
+            return Err(format!("{} (pid {}) is using it, says its hint", p.name, p.pid));
+        }
     }
     for g in &cat.guards {
         match g.kind.as_str() {

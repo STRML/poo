@@ -793,6 +793,25 @@ mod tests {
     }
 
     #[test]
+    fn derived_data_build_keeps_only_its_own_folder_in_a_shared_cache() {
+        // `bun run check` in the main checkout builds into one folder of a cache that holds
+        // a DerivedData folder per worktree and platform.
+        let cache = "/h/.cache/inline-check/derived-data";
+        let p = proc_("xcodebuild", "/r/apple", &["xcodebuild", "-project", "Inline.xcodeproj", "-derivedDataPath", "/h/.cache/inline-check/derived-data/8a558d94-ios", "build"]);
+        let own = format!("{}/8a558d94-ios", cache);
+        let gone_worktree = format!("{}/3f2e1d0c-ios", cache);
+        let other_platform = format!("{}/8a558d94-macos", cache);
+        let busy = |item: &str| builds_inside(std::slice::from_ref(&p), Path::new(item), &[]).len() == 1;
+        assert!(busy(&own));
+        assert!(!busy(&gone_worktree) && !busy(&other_platform));
+        // The cache folder holds the running build: cleaning it would remove that too.
+        assert!(busy("/h/.cache/inline-check"));
+        // Linked to its checkout, a sibling stays free: the build said where its DerivedData goes.
+        assert!(!touches(&p, &other_platform, Some(&dd())));
+        assert!(touches(&p, &own, Some(&dd())));
+    }
+
+    #[test]
     fn env_target_dir_pins_cargo() {
         let env = vec![("CARGO_TARGET_DIR".to_string(), "/shared/target".to_string())];
         let p = Proc::with_args(1, "cargo", Path::new("/r"), &s(&["cargo", "build"]), &env);

@@ -97,6 +97,11 @@ action = "delete"          # delete | trash | command
   location outside your home folder.
   An exact path in one rule beats the same path produced by another rule's `each`, and a
   path claimed by a more specific rule is subtracted from its parent's size.
+  `params.artifacts_below = 3` on an `each` rule looks up to that many levels below each
+  child for folders an artifact rule recognises (DerivedData a tool keeps per worktree in
+  `~/.cache/<tool>`): each becomes its own item, with its own tier and running-build check,
+  and the child keeps the rest. A child that is itself an artifact takes that rule. Checkouts
+  are not searched.
 - `provider` asks a provider for items. Built-in providers: `git-worktrees`,
   `git-ignored`, `xcode-derived-data`, `simulator-devices`, `simulator-runtimes`,
   `docker`, `homebrew`, `versions`, `exec`. Providers take parameters under `params`.
@@ -107,6 +112,10 @@ Matching extras for any kind:
 
 - `ignored = true` (artifact rules) only matches when git ignores the folder, so
   generic names like `dist` or `build` never hit committed folders.
+- `params.workspace = "xcode"` (artifact rules) reads the project a DerivedData folder
+  was built from (`info.plist`, else the build system's PIF cache), links the item to that
+  checkout, and marks it orphaned, so cold, once the project is gone.
+- Hints from agents and tools are read on every scan; see [Hints](#hints).
 - `running_apps = ["Google Chrome"]` makes items hot while one of those processes runs.
 - `tier = "review"` forces a tier (for example archives you should look at first).
 - `recommend` is advice shown to people and agents.
@@ -171,6 +180,39 @@ Every item carries `risks`. Each risk names the mode that may clean it anyway:
 
 Status labels people see: junk, unused (cold), idle, in use (warm), active now (hot), check
 first (review), kept (protected).
+
+## Hints
+
+Agents and scripts can tell poo what they made. A hint informs; it never decides alone.
+poo re-checks what it can on every scan and again before cleaning. A hint that asks for more
+care is taken as is. One that allows less only shortens a wait: running builds, recent use,
+an open agent or editor, uncommitted or unpushed work, `[safety]` and the floor still decide.
+
+| where | what |
+| --- | --- |
+| `.poo.json` in a folder | that folder is build output (rule `hint.folder` when no specific rule knows it) |
+| `~/.config/poo/hints/*.json` | the same with a `path`, one object or an array, for places poo does not walk (rule `hint.declared`) |
+| `poo.json` in a checkout's git dir | the agent working there, its task's status, and untracked `outputs` |
+
+Artifact fields: `owner` (absolute path of the project or worktree; gone means orphaned
+unless `"delete_with_owner": false`), `kind`, `by`, `session`, `rebuild` (shown instead of the
+rule's), `cost` (`rebuild`, `redownload` or `data`; only ever raises the rule's), `pid` and
+`process` (hot while that process runs under that name), `expires` (ISO 8601 or unix seconds:
+cold after), `idle_hours` (cold once unused that long), `keep_until` (warm until), `keep`
+(review first). A registry entry whose path is gone is ignored; a checkout is never taken.
+
+Checkout fields: `by`, `session`, `task`, `pr`, `pid` and `process` (an agent present while it
+runs), `status` (`active`: an agent is present, ignored after 72 hours without a rewrite or
+once its `pid` is gone; `done` or `abandoned`: skips `landed_idle_hours` and
+`worktree_idle_hours`, cancelled by any commit or edit after it; `keep`: review), `outputs`
+(paths inside the checkout; each becomes an item, and is not uncommitted work, only while it
+exists, is not a symlink, holds no checkout and git tracks nothing in it; a string or
+`{"path", "kind", "rebuild", "cost"}`), `keep_paths` (untracked paths that hold work; the
+checkout goes to review while one exists).
+
+`poo hint <folder> --owner <checkout> --rebuild "<command>"` writes a `.poo.json` (`--registry`
+for the registry), and `poo hint --checkout --status done` the checkout hint; both merge into
+what is there. `poo rules explain <path>` shows the hints poo read for a path.
 
 ## Backups
 

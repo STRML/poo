@@ -60,8 +60,10 @@ children_none = [".git", "*.xcodeproj", "*.xcworkspace", "Package.swift"]
 cost = "rebuild"
 rebuild = "xcodebuild -derivedDataPath <path>"
 warm_days = 14
-description = "DerivedData created with -derivedDataPath inside a project or worktree (build/DerivedData, .dd, build/dd...)."
+description = "DerivedData created with -derivedDataPath: inside a project or worktree (build/DerivedData, .dd, build/dd...), in a tool cache under ~/.cache, or in $TMPDIR."
 recommend = "Ask agents to keep every -derivedDataPath under one build/ folder per worktree so cleanup is one path."
+# info.plist (or the PIF cache) names the project it was built from: orphaned once that is gone.
+params.workspace = "xcode"
 
 [[rule]]
 id = "xcode.module-cache"

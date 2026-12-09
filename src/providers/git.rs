@@ -327,7 +327,7 @@ impl Landed {
     pub fn describe(&self, default: &str) -> String {
         match self {
             Landed::Ancestor => format!("its commits are already in {}", default),
-            Landed::Tree | Landed::Patch => format!("its changes are already in {} (squash or rebase merge)", default),
+            Landed::Tree | Landed::Patch => format!("its committed changes are already in {} (squash or rebase merge)", default),
             Landed::Pr { number, extra: Some(0) } => format!("its pull request #{} merged into {}", number, default),
             Landed::Pr { number, extra: Some(n) } => format!(
                 "its pull request #{} merged; {} local commit{} made after it never landed",

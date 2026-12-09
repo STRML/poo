@@ -322,9 +322,17 @@ pub fn explain(ctx: &Ctx, r: Option<&Report>, raw: &str) -> Value {
             .map(|s| s.success())
             .unwrap_or(false)
     });
+    // What hints say about it: its own or a registry entry, and its checkout's.
+    let checkout = p.ancestors().find(|a| a.join(".git").exists());
+    let hints = json!({
+        "artifact": crate::hints::artifact_hint(&p, &crate::hints::registry()),
+        "checkout": checkout.and_then(crate::hints::checkout_hint),
+        "checkout_path": checkout,
+    });
     json!({
         "path": p, "exists": exists, "git_ignored": ignored,
         "matching_rules": matches,
+        "hints": hints,
         "first_match_wins": "artifact rules are tried in catalog order; for path rules an exact path beats an `each` expansion",
         "in_report_as": item,
     })

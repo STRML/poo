@@ -13,6 +13,7 @@ pub mod delete;
 pub mod fsevents;
 pub mod fsutil;
 pub mod growth;
+pub mod hints;
 pub mod hooks;
 pub mod ignored;
 pub mod mcp;

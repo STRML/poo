@@ -37,6 +37,7 @@ pub const PROVIDERS: &[(&str, &str)] = &[
     ("app-leftovers", "Caches, logs and support folders of apps that are no longer installed"),
     ("snapshots", "Purgeable space and local APFS snapshots (Time Machine and other apps); report first"),
     ("exec", "Any executable in a mod that prints {\"items\": [...]} as JSON"),
+    ("hints", "Build output agents declared: the hint registry and outputs in checkout hints (poo.json)"),
 ];
 
 #[derive(Debug, Clone, Serialize)]

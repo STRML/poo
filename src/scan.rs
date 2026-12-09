@@ -382,8 +382,91 @@ fn path_candidates(cat: &Catalog) -> Vec<(PathBuf, &Rule, bool)> {
     let rules: Vec<&Rule> = cat.enabled_rules().filter(|r| r.kind == RuleKind::Path).collect();
     // Rules expand in parallel; collecting keeps catalog order, which the dedupe below relies on.
     let per_rule: Vec<Vec<(PathBuf, &Rule, bool)>> = rules.par_iter().map(|rule| rule_candidates(rule)).collect();
-    let found: Vec<(PathBuf, &Rule, bool)> = per_rule.into_iter().flatten().collect();
+    let mut found: Vec<(PathBuf, &Rule, bool)> = per_rule.into_iter().flatten().collect();
+    // Children of `each` rules that opt in: what an artifact rule recognises below one becomes
+    // its own item, and the child keeps the rest (a tool cache holding DerivedData per worktree).
+    // A child that is itself one (an agent's `-derivedDataPath $TMPDIR/x`) takes that rule.
+    let artifacts: Vec<&Rule> = cat.enabled_rules().filter(|r| r.kind == RuleKind::Artifact && !r.ignored).collect();
+    // Output agents registered in the hint registry, wherever it is: the artifact rule that
+    // recognises it, else the hint rule. Checkouts are never taken.
+    if let Some(declared) = rule_with_provider(cat, "hints").into_iter().next() {
+        for (p, _) in crate::hints::registry() {
+            let children = names(&read_entries_lite(&p));
+            if children.iter().any(|n| n == ".git") {
+                continue;
+            }
+            let parent = p.parent().map(|d| names(&read_entries_lite(d))).unwrap_or_default();
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let rule = artifacts.iter().find(|a| a.matches_artifact(&name, &p, &parent, &children)).copied().unwrap_or(declared);
+            found.push((p, rule, false));
+        }
+    }
+    let depth_of = |r: &Rule| r.param_u64("artifacts_below").unwrap_or(0).min(MAX_ARTIFACTS_BELOW);
+    let opted: Vec<usize> = (0..found.len()).filter(|&i| found[i].2 && depth_of(found[i].1) > 0).collect();
+    if opted.is_empty() || artifacts.is_empty() {
+        return dedupe_candidates(found);
+    }
+    let parents: HashSet<PathBuf> = opted.iter().filter_map(|&i| found[i].0.parent().map(Path::to_path_buf)).collect();
+    let parent_names: HashMap<PathBuf, Vec<String>> = parents.into_par_iter().map(|p| {
+        let n = names(&read_entries_lite(&p));
+        (p, n)
+    }).collect();
+    let looked: Vec<(usize, Option<&Rule>, Vec<(PathBuf, &Rule, bool)>)> = opted
+        .par_iter()
+        .map(|&i| {
+            let (p, r, _) = &found[i];
+            let Some(dev) = std::fs::symlink_metadata(p).ok().filter(|m| m.is_dir()).map(|m| std::os::unix::fs::MetadataExt::dev(&m)) else {
+                return (i, None, vec![]);
+            };
+            let entries = read_entries_lite(p);
+            let here = names(&entries);
+            if here.iter().any(|n| n == ".git") {
+                return (i, None, vec![]);
+            }
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let siblings = p.parent().and_then(|d| parent_names.get(d)).map(Vec::as_slice).unwrap_or(&[]);
+            if let Some(own) = artifacts.iter().find(|a| a.matches_artifact(&name, p, siblings, &here)) {
+                return (i, Some(*own), vec![]);
+            }
+            (i, None, artifacts_below(&entries, &artifacts, depth_of(r), dev))
+        })
+        .collect();
+    for (i, own, below) in looked {
+        if let Some(own) = own {
+            found[i].1 = own;
+        }
+        found.extend(below);
+    }
     dedupe_candidates(found)
+}
+
+/// How deep `params.artifacts_below` may look: each level is a directory read per folder.
+const MAX_ARTIFACTS_BELOW: u64 = 4;
+
+/// Folders below an `each` child (whose entries are `entries`) that an artifact rule matches,
+/// looking `depth` levels down. A match ends the descent; checkouts and other volumes are left
+/// alone, as the walk of dev roots does.
+fn artifacts_below<'a>(entries: &[Entry], rules: &[&'a Rule], depth: u64, dev: u64) -> Vec<(PathBuf, &'a Rule, bool)> {
+    let mut out = vec![];
+    let here = names(entries);
+    if depth == 0 || here.iter().any(|n| n == ".git") {
+        return out;
+    }
+    for e in entries {
+        if !e.is_dir || e.is_symlink || e.dev != dev || e.name == ".git" {
+            continue;
+        }
+        let child = read_entries_lite(&e.path);
+        let child_names = names(&child);
+        if child_names.iter().any(|n| n == ".git") {
+            continue;
+        }
+        match rules.iter().find(|r| r.matches_artifact(&e.name, &e.path, &here, &child_names)) {
+            Some(r) => out.push((e.path.clone(), *r, false)),
+            None => out.extend(artifacts_below(&child, rules, depth - 1, dev)),
+        }
+    }
+    out
 }
 
 fn rule_candidates(rule: &Rule) -> Vec<(PathBuf, &Rule, bool)> {
@@ -676,6 +759,7 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
         }).collect::<Vec<_>>());
         found_projects = walker.projects.into_inner().unwrap();
 
+        add_declared_outputs(cat, &found_projects, &mut raws, &ctx, &HashMap::new());
         // Whole worktrees.
         *phase.lock().unwrap() = "checking worktrees".into();
         if let Some(rule) = rule_with_provider(cat, "git-worktrees").into_iter().next() {
@@ -722,6 +806,80 @@ fn path_label(path: &Path, rule: &Rule) -> String {
     } else {
         tilde(path)
     }
+}
+
+/// Untracked build output that checkout hints declare (`outputs` in the git dir's poo.json),
+/// checked before poo believes it. An item poo already has at that path keeps its rule, except
+/// an unexplained git-ignored folder, which the declaration explains. Sizes of declared items
+/// from the last scan are reused (`old`); changed ones were re-measured before this.
+fn add_declared_outputs(cat: &Catalog, projects: &[FoundProject], raws: &mut Vec<Raw>, ctx: &SizeCtx, old: &HashMap<PathBuf, Raw>) {
+    let Some(declared) = rule_with_provider(cat, "hints").into_iter().next() else { return };
+    let found: Vec<(crate::hints::Output, &FoundProject)> = projects
+        .par_iter()
+        .filter(|p| p.kind == "repo" || p.kind == "worktree")
+        .flat_map_iter(|p| {
+            let outs = crate::hints::checkout_hint(&p.path).map(|h| h.outputs).unwrap_or_default();
+            outs.into_iter().filter(|o| crate::hints::verify_output(&p.path, o).is_ok()).map(move |o| (o, p)).collect::<Vec<_>>()
+        })
+        .collect();
+    if found.is_empty() {
+        return;
+    }
+    let at: HashMap<PathBuf, (String, bool)> = raws
+        .iter()
+        .filter(|r| !r.is_virtual)
+        .map(|r| (r.path.clone(), (r.origin.clone(), r.action == Some(ActionKind::WorktreeRemove))))
+        .collect();
+    let mut replace: HashSet<PathBuf> = HashSet::new();
+    let mut take: Vec<(crate::hints::Output, &FoundProject)> = vec![];
+    for (o, p) in found {
+        match at.get(&o.path) {
+            Some((origin, _)) if origin == "ignored" => {
+                replace.insert(o.path.clone());
+            }
+            Some(_) => continue,
+            None => {}
+        }
+        // Already counted in a folder around it (other than its checkout).
+        if o.path.ancestors().skip(1).any(|a| at.get(a).map_or(false, |(_, wt)| !wt)) || take.iter().any(|(t, _)| t.path == o.path) {
+            continue;
+        }
+        take.push((o, p));
+    }
+    raws.retain(|r| !(r.origin == "ignored" && replace.contains(&r.path)));
+    let artifacts: Vec<&Rule> = cat.enabled_rules().filter(|r| r.kind == RuleKind::Artifact && !r.ignored).collect();
+    let mut all: Vec<&Path> = raws.iter().filter(|r| !r.is_virtual).map(|r| r.path.as_path()).collect();
+    all.extend(take.iter().map(|(o, _)| o.path.as_path()));
+    let index = PathIndex::new(all);
+    let items: Vec<Raw> = take
+        .par_iter()
+        .filter_map(|(o, p)| {
+            let sized = match old.get(&o.path).and_then(|r| r.sized.clone()) {
+                Some(s) => s,
+                None => {
+                    let below: HashSet<PathBuf> = index.below(&o.path).map(Path::to_path_buf).collect();
+                    ctx.size_path(&o.path, &below)?
+                }
+            };
+            let name = o.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let parent = o.path.parent().map(|d| names(&read_entries_lite(d))).unwrap_or_default();
+            let children = names(&read_entries_lite(&o.path));
+            let rule = artifacts.iter().find(|a| a.matches_artifact(&name, &o.path, &parent, &children)).copied().unwrap_or(declared);
+            let pname = p.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let rel = o.path.strip_prefix(&p.path).unwrap_or(&o.path).display().to_string();
+            Some(Raw {
+                path: o.path.clone(),
+                name: format!("{}/{}", pname, rel),
+                rule: rule.id.clone(),
+                sized: Some(sized),
+                project: Some(p.path.clone()),
+                disjoint: true,
+                origin: "hint".into(),
+                ..Default::default()
+            })
+        })
+        .collect();
+    raws.extend(items);
 }
 
 fn worktree_items(rule: &Rule, cat: &Catalog, projects: &[FoundProject], raws: &[Raw], ctx: &SizeCtx, cfg: &Config) -> Vec<Raw> {
@@ -957,12 +1115,109 @@ struct CheckoutInfo<'a> {
     /// Build tools running in this checkout (its innermost one).
     builds: Vec<&'a Proc>,
     path: PathBuf,
+    /// Who says the task here is done (its checkout hint, not contradicted by later work).
+    done: Option<String>,
 }
 
 impl Default for ProjectPolicy {
     fn default() -> Self {
         ProjectPolicy::Auto
     }
+}
+
+/// Where a hint came from, as a reason says it.
+fn hint_source(h: &crate::hints::ArtifactHint) -> &'static str {
+    match h.source.as_str() {
+        "registry" => "its entry in poo's hint registry",
+        "checkout" => "its checkout's poo.json",
+        _ => "its .poo.json",
+    }
+}
+
+/// What a folder's hint changes before classifying: cost only upwards, review when it asks to
+/// be kept, and the owner (orphaned once gone, otherwise its checkout).
+fn apply_hint(raw: &mut Raw, h: crate::hints::ArtifactHint, rule_cost: Cost) {
+    raw.meta.insert("hint".into(), serde_json::to_value(&h).unwrap_or_default());
+    let rank = |c: Cost| match c {
+        Cost::None => 0,
+        Cost::Rebuild => 1,
+        Cost::Redownload => 2,
+        Cost::Data => 3,
+    };
+    if let Some(c) = h.cost.filter(|c| rank(*c) > rank(raw.cost.unwrap_or(rule_cost))) {
+        raw.cost = Some(c);
+    }
+    if h.keep && raw.tier.map_or(true, |t| t.rank() < Tier::Review.rank()) {
+        raw.tier = Some(Tier::Review);
+        raw.reasons.push(format!("{} asks to keep it", hint_source(&h)));
+    }
+    if let Some(owner) = &h.owner {
+        if providers::gone(owner) {
+            if h.delete_with_owner {
+                raw.orphan = true;
+                raw.reasons.push(format!("its owner {} no longer exists ({})", tilde(owner), hint_source(&h).trim_start_matches("its ")));
+            }
+        } else if raw.project.is_none() {
+            raw.project = Some(owner.clone());
+        }
+    }
+    raw.hint = Some(h);
+}
+
+/// A checkout hint on the worktree item itself: keep requests and paths that hold work.
+fn apply_checkout_hint(raw: &mut Raw, h: &crate::hints::CheckoutHint) {
+    raw.meta.insert("hint".into(), serde_json::to_value(h).unwrap_or_default());
+    let review = |raw: &mut Raw, why: String, risk: Option<String>| {
+        if raw.tier.map_or(true, |t| t.rank() < Tier::Review.rank()) {
+            raw.tier = Some(Tier::Review);
+        }
+        raw.reasons.push(why);
+        if let Some(r) = risk {
+            raw.risks.push(Risk::new("kept-by-hint", RiskLevel::Force, r));
+        }
+    };
+    if h.status == Some(crate::hints::Status::Keep) {
+        review(raw, format!("{} asks to keep this checkout (its poo.json)", h.by.as_deref().unwrap_or("its agent")), None);
+    }
+    let held: Vec<String> = h.keep_paths.iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).map(|p| p.strip_prefix(&raw.path).unwrap_or(p).display().to_string()).collect();
+    if !held.is_empty() {
+        let list = held.join(", ");
+        review(raw, format!("its poo.json says {} holds work", list), Some(format!("removing the checkout loses {}, which its poo.json says holds work", list)));
+    }
+}
+
+/// What a checkout hint adds to what poo sees: agents present (a live pid, or "active"
+/// written recently), who says the task is done, and a note when the hint is stale.
+fn read_checkout_hint(h: &crate::hints::CheckoutHint, last_activity: Option<i64>, procs: &[Proc]) -> (Vec<String>, Option<String>, Option<String>) {
+    use crate::hints::Status;
+    let who = h.by.clone().unwrap_or_else(|| "an agent".into());
+    let mut present = vec![];
+    let live = h.pid.and_then(|pid| crate::hints::alive(procs, pid, h.process.as_deref()));
+    if let Some(p) = live {
+        present.push(format!("{} (pid {})", p.name, p.pid));
+    }
+    let age = now() - h.written;
+    let mut note = None;
+    let mut done = None;
+    match h.status {
+        Some(Status::Active) if live.is_none() => {
+            if h.pid.is_none() && age < crate::hints::ACTIVE_STALE_SECS {
+                present.push(format!("{} (its poo.json says active)", who));
+            } else {
+                note = Some(format!("its poo.json says {} is active, but {}", who, if h.pid.is_some() { "that process is gone".to_string() } else { format!("it was written {}", crate::util::age(h.written)) }));
+            }
+        }
+        Some(Status::Done) | Some(Status::Abandoned) => {
+            // Work after the hint means the task went on: the hint is stale.
+            if last_activity.map_or(true, |a| a <= h.written + 120) {
+                done = Some(who);
+            } else {
+                note = Some(format!("its poo.json says the task is done, but work continued after ({})", crate::util::age(last_activity.unwrap_or(0))));
+            }
+        }
+        _ => {}
+    }
+    (present, done, note)
 }
 
 struct Verdict {
@@ -1021,6 +1276,12 @@ fn classify(raw: &Raw, rule: &Rule, cat: &Catalog, cfg: &Config, safety: &crate:
     if let Some(b) = builds.first() {
         v.reasons.push(format!("{} is building here right now", b));
         v.risks.push(Risk::new("build-running", RiskLevel::Danger, format!("{} is running in this checkout; cleaning now can break that build", b)));
+        return finish(v, Tier::Hot);
+    }
+    // A process its hint names, still running under that name.
+    if let Some((h, p)) = raw.hint.as_ref().and_then(|h| Some((h, crate::hints::alive(procs_list, h.pid?, h.process.as_deref())?))) {
+        v.reasons.push(format!("{} (pid {}) is using it, says {}", p.name, p.pid, hint_source(h)));
+        v.risks.push(Risk::new("app-running", RiskLevel::Danger, format!("{} (pid {}) is using it", p.name, p.pid)));
         return finish(v, Tier::Hot);
     }
     // The user's own lists ([safety] in config.toml).
@@ -1090,6 +1351,26 @@ fn classify(raw: &Raw, rule: &Rule, cat: &Catalog, cfg: &Config, safety: &crate:
         v.reasons.push("project marked active".into());
         return finish(v, Tier::Warm);
     }
+    // What its maker said about when it may go: only ever after the checks above.
+    if let Some(h) = &raw.hint {
+        let date = |s: i64| crate::util::iso8601(s).get(..10).unwrap_or_default().to_string();
+        if let Some(until) = h.keep_until.filter(|u| *u > t) {
+            v.reasons.push(format!("{} keeps it until {}", hint_source(h), date(until)));
+            return finish(v, Tier::Warm);
+        }
+        if presence.is_empty() {
+            if let Some(exp) = h.expires.filter(|e| *e <= t) {
+                v.reasons.push(format!("{} said it could go after {}", hint_source(h), date(exp)));
+                return finish(v, Tier::Cold);
+            }
+            if let (Some(hours), Some(age)) = (h.idle_hours, item_age) {
+                if age >= hours as i64 * 3600 {
+                    v.reasons.push(format!("unused for {}; {} says it can go after {}h idle", crate::util::span(age), hint_source(h), hours));
+                    return finish(v, Tier::Cold);
+                }
+            }
+        }
+    }
     let sc = &cfg.scan;
     let idle_hours = sc.window(sc.idle_hours as i64 * 3600);
     let proj_t = info.and_then(|i| i.last_activity);
@@ -1100,8 +1381,11 @@ fn classify(raw: &Raw, rule: &Rule, cat: &Catalog, cfg: &Config, safety: &crate:
         // The worktree item already says how its work landed.
         let own = raw.path == i.path;
         if let Some((what, leftover)) = &i.landed {
-            if presence.is_empty() && since >= sc.window(sc.landed_idle_hours as i64 * 3600) {
-                let quiet = format!("quiet since {}", crate::util::age(t - since));
+            if presence.is_empty() && (since >= sc.window(sc.landed_idle_hours as i64 * 3600) || i.done.is_some()) {
+                let quiet = match &i.done {
+                    Some(who) => format!("{} marked the task done", who),
+                    None => format!("quiet since {}", crate::util::age(t - since)),
+                };
                 let say = if own { quiet } else { format!("{}; {}", what, quiet) };
                 if *leftover {
                     v.reasons.push(format!("{}; leftover edits or commits remain", say));
@@ -1113,9 +1397,12 @@ fn classify(raw: &Raw, rule: &Rule, cat: &Catalog, cfg: &Config, safety: &crate:
         }
         // Agents make a worktree per task: once nobody has it open for a few hours, the
         // task is usually done, and its build is only worth a rebuild if they come back.
-        if let Some(agent) = &i.agent_worktree {
-            if presence.is_empty() && since >= sc.window(sc.worktree_idle_hours as i64 * 3600) {
-                v.reasons.push(format!("{} worktree nobody has open; last touched {}", agent, crate::util::age(t - since)));
+        if let Some(agent) = i.agent_worktree.as_ref().or(i.done.as_ref()) {
+            if presence.is_empty() && (since >= sc.window(sc.worktree_idle_hours as i64 * 3600) || i.done.is_some()) {
+                match &i.done {
+                    Some(who) => v.reasons.push(format!("{} marked the task done; nobody has it open", who)),
+                    None => v.reasons.push(format!("{} worktree nobody has open; last touched {}", agent, crate::util::age(t - since))),
+                }
                 return finish(v, Tier::Idle);
             }
         }
@@ -1199,6 +1486,65 @@ fn build_report(
         kept.push(r);
     }
 
+    // What the makers of build output and the agents in each checkout said (`hints`). Read
+    // fresh for every report: hints change without anything in the folder changing.
+    let registry = crate::hints::registry();
+    let checkout_hints: HashMap<PathBuf, crate::hints::CheckoutHint> = found
+        .par_iter()
+        .filter(|f| f.kind == "repo" || f.kind == "worktree")
+        .filter_map(|f| crate::hints::checkout_hint(&f.path).map(|h| (f.path.clone(), h)))
+        .collect();
+    let outputs: HashMap<&Path, (&Path, &crate::hints::CheckoutHint, &crate::hints::Output)> = checkout_hints
+        .iter()
+        .flat_map(|(k, h)| h.outputs.iter().map(move |o| (o.path.as_path(), (k.as_path(), h, o))))
+        .collect();
+    // Build output that records the project it was built from (`params.workspace`): link it to
+    // that checkout, or call it orphaned when the project is gone. Checked on every report, as
+    // removing a worktree changes nothing inside the folder. A hint says the same, and wins.
+    kept.par_iter_mut().for_each(|raw| {
+        if raw.is_virtual {
+            return;
+        }
+        if raw.action == Some(ActionKind::WorktreeRemove) {
+            if let Some(h) = checkout_hints.get(&raw.path) {
+                apply_checkout_hint(raw, h);
+            }
+            return;
+        }
+        let Some(rule) = cat.rule(&raw.rule) else { return };
+        if rule.kind == RuleKind::Provider && rule.provider.as_deref() != Some("hints") {
+            return;
+        }
+        let hint = crate::hints::artifact_hint(&raw.path, &registry).or_else(|| {
+            outputs.get(raw.path.as_path()).map(|(k, h, o)| crate::hints::ArtifactHint {
+                owner: Some(k.to_path_buf()),
+                kind: o.kind.clone(),
+                by: h.by.clone(),
+                session: h.session.clone(),
+                rebuild: o.rebuild.clone(),
+                cost: o.cost,
+                delete_with_owner: true,
+                source: "checkout".into(),
+                written: h.written,
+                ..Default::default()
+            })
+        });
+        if let Some(h) = hint {
+            let owned = h.owner.is_some();
+            apply_hint(raw, h, rule.cost);
+            if owned {
+                return;
+            }
+        }
+        if rule.param_str("workspace").as_deref() != Some("xcode") {
+            return;
+        }
+        let Some(ws) = providers::xcode_workspace(&raw.path) else { return };
+        providers::note_workspace(raw, &ws);
+        if raw.project.is_none() && !raw.orphan {
+            raw.project = ws.parent().map(Path::to_path_buf);
+        }
+    });
     // Normalize each item's checkout to the project root that holds it.
     for raw in kept.iter_mut() {
         let base = raw.project.clone().or_else(|| (!raw.is_virtual).then(|| raw.path.clone()));
@@ -1317,7 +1663,19 @@ fn build_report(
                 presence: presence.get(p).cloned().unwrap_or_default(),
                 builds: builds.get(p).cloned().unwrap_or_default(),
                 path: p.clone(),
+                done: None,
             }
+        });
+        let info = info.map(|mut i| {
+            if let Some(h) = checkout_hints.get(&i.path) {
+                let (present, done, note) = read_checkout_hint(h, fp.and_then(|f| f.last_activity), procs_list);
+                i.presence.extend(present);
+                i.done = done;
+                if let (Some(n), true) = (note, raw.action == Some(ActionKind::WorktreeRemove)) {
+                    raw.reasons.push(n);
+                }
+            }
+            i
         });
         if raw.last_used.is_none() && sized.newest > 0 {
             raw.last_used = Some(sized.newest);
@@ -1396,7 +1754,7 @@ fn build_report(
             tier,
             cost,
             reasons,
-            rebuild: rule.rebuild.clone(),
+            rebuild: raw.hint.as_ref().and_then(|h| h.rebuild.clone()).or_else(|| rule.rebuild.clone()),
             project: proj_key,
             repo: raw.repo.as_ref().map(|r| r.to_string_lossy().to_string()),
             agent: raw.agent.clone(),
@@ -2375,12 +2733,14 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     let globals: Vec<Raw> = candidates
         .par_iter()
         .filter_map(|(path, rule, _)| {
+            // Reuse the old size unless an item appeared inside it since: that one is counted
+            // on its own now (a new DerivedData folder in a tool's cache).
+            let excl: HashSet<PathBuf> = all_claimed.below(path).map(|p| p.to_path_buf()).collect();
             if let Some(old) = old_global.get(path) {
-                if old.rule == rule.id {
+                if old.rule == rule.id && excl.iter().all(|p| known.contains(p)) {
                     return Some(old.clone());
                 }
             }
-            let excl: HashSet<PathBuf> = all_claimed.below(path).map(|p| p.to_path_buf()).collect();
             let (s, children) = ctx.size_path(path, &excl)?;
             Some(Raw { path: path.clone(), name: path_label(path, rule), rule: rule.id.clone(), sized: Some((s, children)), disjoint: true, origin: "global".into(), ..Default::default() })
         })
@@ -2402,6 +2762,10 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
 
 
     trace(&started, "globals");
+    // Declared outputs: hints change without the folders changing, so ask again every time.
+    let old_declared: HashMap<PathBuf, Raw> = raws.iter().filter(|r| r.origin == "hint").map(|r| (r.path.clone(), r.clone())).collect();
+    raws.retain(|r| r.origin != "hint");
+    add_declared_outputs(cat, &projects, &mut raws, &ctx, &old_declared);
     // Worktrees: recompute the ones with changes inside, refresh nested sizes of the rest.
     let wt_rule = rule_with_provider(cat, "git-worktrees").into_iter().next();
     let existing_wt: HashSet<PathBuf> = raws.iter().filter(|r| r.origin == "worktree").map(|r| r.path.clone()).collect();
