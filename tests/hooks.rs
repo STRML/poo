@@ -89,15 +89,34 @@ fn antigravity_reinstall_refreshes_existing_commands_in_place() {
 }
 
 #[test]
-fn antigravity_install_reenables_a_disabled_entry() {
+fn antigravity_install_isolates_a_disabled_group_with_other_handlers() {
     let home = hook_home("enable");
     let file = home.join(".gemini/config/hooks.json");
-    std::fs::write(&file, r#"{"poo":{"enabled":false,"Stop":[{"type":"command","command":"other"}]}}"#).unwrap();
-    assert!(!antigravity_installed(&home));
+    let other = json!({"type": "command", "command": "other"});
+    for event in ["Stop", "SessionStart"] {
+        let mut disabled = json!({"enabled": false});
+        disabled[event] = json!([other]);
+        let original = json!({"poo": disabled, "poo-2": {"Stop": [other]}});
+        std::fs::write(&file, original.to_string()).unwrap();
+        assert!(!antigravity_installed(&home));
 
-    let out = poo(&home).args(["hooks", "install", "antigravity", "--yes"]).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(antigravity_installed(&home), "install succeeded but status still reports it as disabled");
+        for _ in 0..2 {
+            let out = poo(&home).args(["hooks", "install", "antigravity", "--yes"]).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(saved["poo"], original["poo"], "{event} must stay disabled");
+            assert_eq!(saved["poo-2"], original["poo-2"]);
+            assert_eq!(saved.as_object().unwrap().len(), 3, "{saved}");
+            assert_eq!(saved["poo-3"]["enabled"], true);
+            assert_eq!(saved["poo-3"]["Stop"].as_array().unwrap().len(), 1);
+            assert!(antigravity_installed(&home));
+        }
+
+        let out = poo(&home).args(["hooks", "uninstall", "antigravity"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved, original);
+    }
     std::fs::remove_dir_all(home).unwrap();
 }
 

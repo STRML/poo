@@ -38,7 +38,7 @@ fn antigravity_hooks() -> PathBuf {
     home().join(".gemini/config/hooks.json")
 }
 
-/// The named hook poo owns in Antigravity's hooks.json.
+/// The default group for poo's handler in Antigravity's hooks.json.
 const AG_NAME: &str = "poo";
 
 fn is_ours(h: &Value) -> bool {
@@ -57,21 +57,21 @@ fn ag_has_ours(v: &Value, event: &str) -> bool {
 }
 
 /// Takes poo's handlers out of every named hook (someone may have moved them), and drops
-/// poo's own entry once it holds no events. Other hooks are left as they are.
+/// poo's own groups once they hold no events. Other hooks are left as they are.
 fn ag_remove_ours(v: &mut Value, event: &str) {
     let Some(root) = v.as_object_mut() else { return };
-    for hook in root.values_mut() {
-        let Some(obj) = hook.as_object_mut() else { continue };
-        if let Some(hs) = obj.get_mut(event).and_then(|e| e.as_array_mut()) {
-            hs.retain(|h| !is_ours(h));
-            if hs.is_empty() {
-                obj.remove(event);
-            }
+    root.retain(|name, hook| {
+        let Some(obj) = hook.as_object_mut() else { return true };
+        let Some(handlers) = obj.get_mut(event).and_then(Value::as_array_mut) else { return true };
+        let before = handlers.len();
+        handlers.retain(|h| !is_ours(h));
+        if handlers.len() == before || !handlers.is_empty() {
+            return true;
         }
-    }
-    if root.get(AG_NAME).and_then(|h| h.as_object()).is_some_and(|o| o.keys().all(|k| k == "enabled")) {
-        root.remove(AG_NAME);
-    }
+        obj.remove(event);
+        let ours = name == AG_NAME || name.starts_with("poo-");
+        !ours || obj.keys().any(|k| k != "enabled")
+    });
 }
 
 fn ag_add_ours(v: &mut Value, event: &str, command: String) -> Result<()> {
@@ -87,7 +87,17 @@ fn ag_add_ours(v: &mut Value, event: &str, command: String) -> Result<()> {
     if installed {
         return Ok(());
     }
-    let hook = root.entry(AG_NAME).or_insert_with(|| json!({})).as_object_mut()
+    let disabled_and_shared = root.get(AG_NAME).and_then(Value::as_object).is_some_and(|hook| {
+        hook.get("enabled") == Some(&Value::Bool(false)) && hook.iter().any(|(key, value)| {
+            key != "enabled" && (key != event || !value.as_array().is_some_and(|hs| hs.iter().all(is_ours)))
+        })
+    });
+    let name = if disabled_and_shared {
+        (2..).map(|n| format!("{AG_NAME}-{n}")).find(|name| !root.contains_key(name)).unwrap()
+    } else {
+        AG_NAME.into()
+    };
+    let hook = root.entry(name).or_insert_with(|| json!({})).as_object_mut()
         .ok_or_else(|| anyhow!("Antigravity's hooks.json has a `{}` entry poo did not write; rename it first", AG_NAME))?;
     let handlers = hook.entry(event).or_insert_with(|| json!([])).as_array_mut()
         .ok_or_else(|| anyhow!("Antigravity's hooks.json needs an array at `{}.{event}`", AG_NAME))?;
