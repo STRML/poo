@@ -391,6 +391,9 @@ fn rule_candidates(rule: &Rule) -> Vec<(PathBuf, &Rule, bool)> {
     {
         for p in &rule.paths {
             let pattern = expand(p);
+            if isolated() && !pattern.starts_with(home()) {
+                continue;
+            }
             // The deepest fixed folder of the pattern must answer before poo reads below it.
             let fixed: PathBuf = pattern.components().take_while(|c| !has_glob(&c.as_os_str().to_string_lossy())).collect();
             let base = if has_glob(&pattern.to_string_lossy()) { fixed } else { fixed.parent().map(|p| p.to_path_buf()).unwrap_or(fixed) };
@@ -461,9 +464,21 @@ fn dedupe_candidates<'a>(found: Vec<(PathBuf, &'a Rule, bool)>) -> Vec<(PathBuf,
 }
 
 fn rule_with_provider<'a>(cat: &'a Catalog, provider: &str) -> Vec<&'a Rule> {
+    // Isolated scans keep only the git providers, which look at the folders being walked.
+    if isolated() && !matches!(provider, "git-ignored" | "git-worktrees") {
+        return vec![];
+    }
     cat.enabled_rules()
         .filter(|r| r.kind == RuleKind::Provider && r.provider.as_deref() == Some(provider))
         .collect()
+}
+
+/// `POO_ISOLATED=1`, for tests: a scan runs no tools. Providers other than git find nothing,
+/// and neither do path rules outside `$HOME`, so tests do not depend on (or wait for) what
+/// the machine has installed. Configured roots and worktree homes are still walked. It only
+/// narrows what a scan finds; nothing about cleaning changes, and its index is kept apart.
+pub fn isolated() -> bool {
+    std::env::var_os("POO_ISOLATED").is_some()
 }
 
 pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
@@ -1819,6 +1834,9 @@ impl SlowRun {
 /// What `brew cleanup -n` reports depends on: the versions of formulae and casks installed.
 /// Empty when Homebrew is not found.
 fn brew_signature() -> String {
+    if isolated() {
+        return String::new();
+    }
     let Some(brew) = crate::util::which("brew") else { return String::new() };
     let Some(prefix) = brew.parent().and_then(|b| b.parent()) else { return String::new() };
     use std::os::unix::fs::MetadataExt;
@@ -1940,6 +1958,8 @@ fn fingerprint_parts(cfg: &Config, cat: &Catalog, roots: &[PathBuf]) -> std::col
         ("depth", serde_json::json!(cfg.scan.max_depth)),
         ("exclude", serde_json::json!(cfg.scan.exclude)),
         ("backup", serde_json::json!(cfg.backup.config_files)),
+        // An isolated scan finds less; it must not seed a normal scan's index, or the reverse.
+        ("isolated", serde_json::json!(isolated())),
     ];
     parts.into_iter().map(|(k, v)| (k.to_string(), crate::util::short_hash(&v.to_string()))).collect()
 }
