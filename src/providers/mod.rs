@@ -737,7 +737,7 @@ mod docker_tests {
         }))
         .unwrap();
         let cat = crate::catalog::Catalog::default();
-        let e = crate::clean::admit_static(&item, &cat, crate::model::RiskLevel::Danger, None).unwrap_err();
+        let e = crate::clean::admit_static(&item, &cat, crate::model::RiskLevel::Danger, None, &[]).unwrap_err();
         assert!(e.contains("Docker target missing"), "{}", e);
         let target = inspected_target("default", "unix:///var/run/docker.sock").unwrap();
         item.meta.insert("docker_target".into(), serde_json::json!(target));
