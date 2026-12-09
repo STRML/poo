@@ -151,6 +151,53 @@ fn failed_remote_reachability_check_needs_review() {
     reason(item, "could not verify");
 }
 
+#[test]
+fn failed_clean_time_remote_reachability_check_refuses_worktree() {
+    let s = Sandbox::new("clean-git-error");
+    s.init_repo(true);
+    let wt = s.worktree();
+    s.scan();
+    let item = s.item(&wt);
+    assert_eq!(item["tier"], "cold");
+    let head = s.commit(&wt, "published.txt");
+    s.remote_ref("feature", &head);
+
+    let git = s.root.join("bin/git");
+    let called = s.root.join("failed-rev-list");
+    fs::write(&git, "#!/bin/sh\nfor arg do\n  if [ \"$arg\" = --remotes ]; then\n    touch \"$POO_TEST_FAILED_REV_LIST\"\n    exit 128\n  fi\ndone\nexec /usr/bin/git \"$@\"\n").unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = s.cmd()
+        .env("POO_TEST_FAILED_REV_LIST", &called)
+        .args(["clean", item["id"].as_str().unwrap(), "--yes", "--json"])
+        .output().unwrap();
+    let clean = output_json(&out);
+    assert!(called.exists());
+    assert_eq!(clean["freed_bytes"], 0, "{clean}");
+    assert!(wt.exists());
+    assert!(clean["results"][0]["reason"].as_str().unwrap().contains("could not verify"), "{clean}");
+    let rows = s.history();
+    assert_eq!(rows[0]["status"], "refused");
+}
+
+#[test]
+fn active_worktrees_keep_their_tier_and_unpushed_risk() {
+    for (tier, minutes) in [("warm", 0), ("hot", 60)] {
+        let s = Sandbox::new(tier);
+        let config = s.root.join("poo/config/config.toml");
+        let cfg = fs::read_to_string(&config).unwrap()
+            .replace("worktree_idle_hours = 0", "worktree_idle_hours = 24")
+            .replace("hot_minutes = 0", &format!("hot_minutes = {minutes}"));
+        fs::write(config, cfg).unwrap();
+        s.init_repo(true);
+        let wt = s.worktree();
+        s.commit(&wt, "active.txt");
+        s.scan();
+        let item = s.item(&wt);
+        assert_eq!(item["tier"], tier, "{item}");
+        assert!(item["risks"].as_array().unwrap().iter().any(|r| r["tag"] == "unpushed"), "{item}");
+    }
+}
+
 fn without_remote(name: &str, change: bool) -> (Sandbox, Value) {
     let s = Sandbox::new(name);
     s.init_repo(false);
