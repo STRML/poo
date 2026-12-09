@@ -568,11 +568,93 @@ pub fn simulator_runtimes(rule: &Rule, devices: Option<&Value>) -> Vec<Raw> {
 // Docker
 // ---------------------------------------------------------------------------
 
-pub fn docker(rule: &Rule) -> Vec<Raw> {
-    if which("docker").is_none() {
-        return vec![];
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DockerTarget {
+    context: String,
+    endpoint: String,
+}
+
+impl DockerTarget {
+    fn from_inspect(out: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(out).ok()?;
+        let context = value.get("Name")?.as_str()?;
+        let endpoint = value.pointer("/Endpoints/docker/Host")?.as_str()?;
+        let (scheme, address) = endpoint.split_once("://")?;
+        let authority = address.split('/').next()?;
+        // An SSH login is useful to Docker. Other URL user info can contain credentials.
+        if context.is_empty() || context.chars().any(char::is_control)
+            || scheme.is_empty() || address.is_empty() || endpoint.chars().any(char::is_control)
+            || address.contains(['?', '#'])
+            || authority.rsplit_once('@').is_some_and(|(login, _)| scheme != "ssh" || login.contains([':', '%', '@']))
+        {
+            return None;
+        }
+        Some(Self { context: context.into(), endpoint: endpoint.into() })
     }
-    let Some(out) = run_capture(&["docker", "system", "df", "--format", "{{json .}}"], 15) else { return vec![] };
+
+    /// Picks this daemon whatever context is current when the command starts. A named context
+    /// keeps its own TLS settings. The built-in `default` context cannot be rewritten: it is the
+    /// standard socket or DOCKER_HOST, and poo's environment does not change while it runs. So
+    /// `--context default` stays on the endpoint that was checked, and commands shown in
+    /// previews carry no socket path.
+    pub(crate) fn selector(&self) -> [&str; 2] {
+        ["--context", &self.context]
+    }
+
+    fn key(&self) -> String {
+        crate::util::short_hash(&format!("{}\0{}", self.context, self.endpoint))
+    }
+
+    /// Where the daemon runs, for item names: None for a socket on this Mac, the endpoint
+    /// (without an SSH login) for anything else.
+    fn remote_label(&self) -> Option<String> {
+        if self.endpoint.starts_with("unix://") {
+            return None;
+        }
+        if let Some(address) = self.endpoint.strip_prefix("ssh://") {
+            if let Some((login, _)) = address.split('/').next().and_then(|authority| authority.rsplit_once('@')) {
+                return Some(format!("ssh://{}", &address[login.len() + 1..]));
+            }
+        }
+        Some(self.endpoint.clone())
+    }
+
+    /// The docker command pinned to this target: `docker --context <name> ...`.
+    pub(crate) fn command(&self, args: &[&str]) -> Vec<String> {
+        ["docker"].into_iter().chain(self.selector()).chain(args.iter().copied()).map(String::from).collect()
+    }
+}
+
+fn docker_target() -> Option<DockerTarget> {
+    // With no name specified, inspect follows the CLI's effective context and host overrides.
+    DockerTarget::from_inspect(&run_capture(&["docker", "context", "inspect", "--format", "{{json .}}"], 5)?)
+}
+
+pub(crate) fn saved_docker_target(item: &crate::model::Item) -> Result<DockerTarget, String> {
+    item.meta.get("docker_target").and_then(|v| serde_json::from_value(v.clone()).ok())
+        .ok_or_else(|| "Docker target missing from this scan. Run a full scan and review the new preview.".into())
+}
+
+fn check_docker_target(reviewed: DockerTarget, current: Option<DockerTarget>) -> Result<DockerTarget, String> {
+    match current {
+        Some(current) if current == reviewed => Ok(reviewed),
+        Some(_) => Err("Docker target changed. Run a full scan and review the new preview.".into()),
+        None => Err("Could not confirm the Docker target. Run a full scan and review the new preview.".into()),
+    }
+}
+
+pub(crate) fn checked_docker_target(item: &crate::model::Item) -> Result<DockerTarget, String> {
+    check_docker_target(saved_docker_target(item)?, docker_target())
+}
+
+pub fn docker(rule: &Rule) -> Vec<Raw> {
+    // The daemon the docker CLI points at now. Items record it, their commands are pinned to it,
+    // and clean checks it again before the probe and the prune.
+    let Some(target) = docker_target() else { return vec![] };
+    let [selector, value] = target.selector();
+    let Some(out) = run_capture(&["docker", selector, value, "system", "df", "--format", "{{json .}}"], 15) else { return vec![] };
+    let target_key = target.key();
+    let on = target.remote_label().map(|l| format!(" on {}", l)).unwrap_or_default();
     let mut list = vec![];
     for line in out.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
@@ -580,9 +662,9 @@ pub fn docker(rule: &Rule) -> Vec<Raw> {
         let reclaim = parse_docker_size(v.get("Reclaimable").and_then(|v| v.as_str()).unwrap_or("0B"));
         let total = parse_docker_size(v.get("Size").and_then(|v| v.as_str()).unwrap_or("0B"));
         let (name, tier, cost, cmd): (&str, Tier, Cost, Vec<&str>) = match ty {
-            "Build Cache" => ("Docker build cache", Tier::Cold, Cost::Rebuild, vec!["docker", "builder", "prune", "-f", "--filter", "until=168h"]),
-            "Images" => ("Unused Docker images", Tier::Warm, Cost::Redownload, vec!["docker", "image", "prune", "-a", "-f"]),
-            "Containers" => ("Stopped Docker containers", Tier::Review, Cost::Data, vec!["docker", "container", "prune", "-f"]),
+            "Build Cache" => ("Docker build cache", Tier::Cold, Cost::Rebuild, vec!["builder", "prune", "-f", "--filter", "until=168h"]),
+            "Images" => ("Unused Docker images", Tier::Warm, Cost::Redownload, vec!["image", "prune", "-a", "-f"]),
+            "Containers" => ("Stopped Docker containers", Tier::Review, Cost::Data, vec!["container", "prune", "-f"]),
             "Local Volumes" => ("Unused Docker volumes", Tier::Protected, Cost::Data, vec![]),
             _ => continue,
         };
@@ -590,8 +672,8 @@ pub fn docker(rule: &Rule) -> Vec<Raw> {
             continue;
         }
         let mut raw = Raw {
-            path: PathBuf::from(format!("docker://{}", ty.to_lowercase().replace(' ', "-"))),
-            name: name.into(),
+            path: PathBuf::from(format!("docker://{}/{}", ty.to_lowercase().replace(' ', "-"), target_key)),
+            name: format!("{}{}", name, on),
             rule: rule.id.clone(),
             is_virtual: true,
             sized: Some((Sized::of(reclaim, 0, 0), vec![])),
@@ -608,11 +690,69 @@ pub fn docker(rule: &Rule) -> Vec<Raw> {
             raw.reasons.push("volumes hold data; remove them yourself with docker volume rm".into());
         } else {
             raw.action = Some(ActionKind::Command);
-            raw.command = Some(cmd.into_iter().map(String::from).collect());
+            raw.command = Some(target.command(&cmd));
+            raw.meta.insert("docker_target".into(), serde_json::json!(target));
         }
         list.push(raw);
     }
     list
+}
+
+#[cfg(test)]
+mod docker_tests {
+    use super::*;
+
+    fn inspected_target(context: &str, endpoint: &str) -> Option<DockerTarget> {
+        DockerTarget::from_inspect(&serde_json::json!({
+            "Name": context, "Endpoints": { "docker": { "Host": endpoint } },
+        }).to_string())
+    }
+
+    #[test]
+    fn docker_commands_pin_the_context() {
+        let local = inspected_target("default", "unix:///var/run/docker.sock").unwrap();
+        assert_eq!(local.command(&["image", "prune"]), ["docker", "--context", "default", "image", "prune"]);
+        let remote = inspected_target("other", "ssh://docker@build.example").unwrap();
+        assert_eq!(remote.command(&["builder", "prune"]), ["docker", "--context", "other", "builder", "prune"]);
+        assert!(inspected_target("other", "ssh://u:p@build.example").is_none());
+        assert!(inspected_target("other", "tcp://u:p@build.example:2376").is_none());
+    }
+
+    #[test]
+    fn docker_names_show_only_daemons_off_this_mac() {
+        // Sockets on this Mac (the default one, Docker Desktop, OrbStack, colima) add nothing.
+        assert_eq!(inspected_target("default", "unix:///var/run/docker.sock").unwrap().remote_label(), None);
+        assert_eq!(inspected_target("orbstack", "unix:///Users/me/.orbstack/run/docker.sock").unwrap().remote_label(), None);
+        // Anything else is named, without the SSH login.
+        assert_eq!(inspected_target("other", "ssh://docker@build.example").unwrap().remote_label().as_deref(), Some("ssh://build.example"));
+        assert_eq!(inspected_target("default", "tcp://10.0.0.5:2376").unwrap().remote_label().as_deref(), Some("tcp://10.0.0.5:2376"));
+    }
+
+    #[test]
+    fn docker_items_without_a_recorded_target_are_refused() {
+        let mut item: crate::model::Item = serde_json::from_value(serde_json::json!({
+            "id": "x", "path": "docker://images", "name": "Unused Docker images", "rule": "docker.engine",
+            "bucket": "containers", "group": "G", "bytes": 1, "total_bytes": 1, "files": 0, "tier": "warm",
+            "cost": "redownload", "reasons": [], "action": {"kind": "command", "command": ["docker", "image", "prune", "-a", "-f"]},
+        }))
+        .unwrap();
+        let cat = crate::catalog::Catalog::default();
+        let e = crate::clean::admit_static(&item, &cat, crate::model::RiskLevel::Danger, None).unwrap_err();
+        assert!(e.contains("Docker target missing"), "{}", e);
+        let target = inspected_target("default", "unix:///var/run/docker.sock").unwrap();
+        item.meta.insert("docker_target".into(), serde_json::json!(target));
+        assert_eq!(saved_docker_target(&item).unwrap(), target);
+    }
+
+    #[test]
+    fn docker_rejects_changed_or_unknown_targets() {
+        let original = || inspected_target("work", "tcp://first.example:2376").unwrap();
+        let moved = inspected_target("work", "tcp://other.example:2376").unwrap();
+        assert_ne!(original().key(), moved.key());
+        assert_eq!(check_docker_target(original(), Some(original())).unwrap(), original());
+        assert!(check_docker_target(original(), Some(moved)).unwrap_err().contains("target changed"));
+        assert!(check_docker_target(original(), None).unwrap_err().contains("Could not confirm"));
+    }
 }
 
 // ---------------------------------------------------------------------------
