@@ -8,17 +8,19 @@ fn hook_refuses_nested_linked_worktree_with_unpushed_commits() {
     let outer = hook_worktree(&s);
     let nested = outer.join("nested");
     s.git(&s.repo, &["worktree", "add", "-qb", "nested", nested.to_str().unwrap(), "main"]);
-    let head = s.commit(&nested, "unpushed.txt");
+    let cache = outer.join("hook-cache");
+    install_commit_and_clean(&s, &cache);
 
-    let out = done_hook(&s, &outer).output().unwrap();
+    let out = done_hook(&s, &outer).env("POO_TEST_WORKTREE", &nested).output().unwrap();
     assert!(out.status.success(), "{}", audit_support::describe(&out));
+    assert!(!cache.exists());
     let runs = s.snapshots();
     let items = runs[0].1["items"].as_array().unwrap();
     let item = items.iter().find(|item| item["path"] == serde_json::json!(nested))
         .unwrap_or_else(|| panic!("nested worktree missing from hook selection: {items:?}"));
     assert_eq!(item["outcome"], "refused", "{item}");
     assert!(item["reason"].as_str().unwrap().contains("1 commits on no remote"), "{item}");
-    assert_eq!(s.git(&nested, &["rev-parse", "HEAD"]), head);
+    assert_eq!(s.git(&nested, &["log", "-1", "--format=%s"]), "late commit");
 }
 
 #[test]
