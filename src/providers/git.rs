@@ -405,6 +405,49 @@ pub fn landed_on(repo: &Path, head: &str, targets: &[String], branch: Option<&st
     (!upstream.is_empty() && state.contains("gone")).then_some(Landed::Gone)
 }
 
+/// A linked worktree's landing status and, for a merged PR, the head that landed.
+pub(crate) struct WorktreeLanding {
+    pub landed: Option<Landed>,
+    pub merged_head: Option<String>,
+}
+
+pub(crate) fn worktree_landing(
+    repo: &Path, head: &str, targets: &[String], branch: Option<&str>, prs: &super::prs::PrCache,
+) -> WorktreeLanding {
+    let landed = landed_on(repo, head, targets, branch);
+    if !landed.as_ref().is_some_and(Landed::complete) {
+        if let Some((number, merged_head)) = branch.and_then(|b| prs.merged(repo, b)) {
+            let extra = commits_after(repo, &merged_head, head);
+            return WorktreeLanding {
+                landed: Some(Landed::Pr { number, extra }),
+                merged_head: extra.map(|_| merged_head),
+            };
+        }
+    }
+    WorktreeLanding { landed, merged_head: None }
+}
+
+/// Why a worktree with unlanded commits needs someone to pick it explicitly.
+pub(crate) fn unpushed_reason(repo: &Path, head: &str, landing: &WorktreeLanding) -> Option<String> {
+    if landing.landed.as_ref().is_some_and(Landed::complete) {
+        return None;
+    }
+    let unknown = || "could not verify that the worktree's commits are on a remote".to_string();
+    match git(repo, &["remote"], 5) {
+        Some(remotes) if remotes.trim().is_empty() => return Some("repo has no remote".into()),
+        None => return Some(unknown()),
+        _ => {}
+    }
+    let range = landing.merged_head.as_ref().map_or_else(|| head.to_string(), |base| format!("{base}..{head}"));
+    match git(repo, &["rev-list", "--count", &range, "--not", "--remotes"], 10)
+        .and_then(|out| out.trim().parse::<u64>().ok())
+    {
+        Some(0) => None,
+        Some(count) => Some(format!("{count} commits on no remote")),
+        None => Some(unknown()),
+    }
+}
+
 /// A merged pull request for `branch`, through the GitHub CLI: (number, merged head sha).
 /// Outer None: gh could not answer (not installed, signed out, offline, not on GitHub).
 pub fn merged_pr(repo: &Path, branch: &str) -> Option<Option<(u64, String)>> {

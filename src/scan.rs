@@ -955,7 +955,7 @@ fn worktree_items_with(rule: &Rule, cat: &Catalog, projects: &[FoundProject], ra
                 raw.reasons.push("could not find its repository".into());
                 return Some(raw);
             }
-            let WorktreeGit { default, landed, config_files, data, dirty, reachable, nested } = git.unwrap_or_default();
+            let WorktreeGit { default, landed, config_files, data, dirty, reachable, nested, unpushed } = git.unwrap_or_default();
             let merged = landed.as_ref().map_or(false, |l| l.complete());
             raw.meta.insert("merged".into(), Value::Bool(merged));
             if let Some(l) = &landed {
@@ -966,6 +966,10 @@ fn worktree_items_with(rule: &Rule, cat: &Catalog, projects: &[FoundProject], ra
             }
             if let Some(d) = &default {
                 raw.meta.insert("default_branch".into(), Value::String(d.trim_start_matches("origin/").to_string()));
+            }
+            if let Some(reason) = unpushed {
+                raw.reasons.push(reason.clone());
+                raw.risks.push(Risk::new("unpushed", RiskLevel::Force, reason));
             }
             if wt_info.as_ref().map_or(false, |w| w.locked) {
                 raw.tier = Some(Tier::Protected);
@@ -1055,6 +1059,7 @@ struct WorktreeGit {
     data: Option<crate::ignored::IgnoredData>,
     dirty: Option<git::DirtyState>,
     reachable: bool,
+    unpushed: Option<String>,
     /// Checkouts inside it (None: not looked, Err: too much to look through).
     nested: Option<Result<Vec<git::Nested>, String>>,
 }
@@ -1072,18 +1077,16 @@ fn worktree_git(p: &FoundProject, explainer: &crate::ignored::Explainer, default
     let cell = defaults.lock().unwrap().entry(repo.clone()).or_default().clone();
     let resolved = cell.get_or_init(|| git::default_branch(&repo).map(|d| (d.clone(), git::default_targets(&repo, &d))));
     let default = resolved.as_ref().map(|(d, _)| d.clone());
-    let head_ref = p.branch.clone().or_else(|| p.head.clone()).unwrap_or_else(|| "HEAD".into());
-    let mut landed = resolved.as_ref().and_then(|(_, targets)| git::landed_on(&repo, &head_ref, targets, p.branch.as_deref()));
-    // Squash merges of a branch that moved on after merging only show up in the PR.
-    if !landed.as_ref().map_or(false, |l| l.complete()) {
-        if let Some(b) = &p.branch {
-            if let Some((number, merged_head)) = prs.merged(&repo, b) {
-                let extra = git::commits_after(&repo, &merged_head, &head_ref);
-                landed = Some(git::Landed::Pr { number, extra });
-            }
-        }
-    }
-    let merged = landed.as_ref().map_or(false, |l| l.complete());
+    let head = p.head.clone().or_else(|| git::git(&p.path, &["rev-parse", "--verify", "HEAD"], 5).map(|h| h.trim().to_string()));
+    let targets = resolved.as_ref().map_or(&[][..], |(_, targets)| targets.as_slice());
+    let (landed, unpushed) = if let Some(head) = &head {
+        let landing = git::worktree_landing(&repo, head, targets, p.branch.as_deref(), prs);
+        let unpushed = git::unpushed_reason(&repo, head, &landing);
+        (landing.landed, unpushed)
+    } else {
+        (None, Some("could not verify that the worktree's commits are on a remote".into()))
+    };
+    let merged = landed.as_ref().is_some_and(git::Landed::complete);
     let b = &cfg.backup;
     // Same count the clean makes. Only walked when backup.ignored_data needs the size;
     // otherwise the data is only named, for the note on what removal erases.
@@ -1094,8 +1097,8 @@ fn worktree_git(p: &FoundProject, explainer: &crate::ignored::Explainer, default
     let dirty = git::dirty_state(&p.path, artifacts);
     let nested = Some(git::nested_checkouts(&p.path, artifacts));
     // Only asked when it decides something: not merged and not on a branch.
-    let reachable = !merged && p.branch.is_none() && git::reachable(&repo, &head_ref);
-    Some(WorktreeGit { default, landed, config_files, data, dirty, reachable, nested })
+    let reachable = !merged && p.branch.is_none() && head.is_some_and(|h| git::reachable(&repo, &h));
+    Some(WorktreeGit { default, landed, config_files, data, dirty, reachable, nested, unpushed })
 }
 
 /// What poo knows about the checkout an item belongs to.
@@ -1693,6 +1696,9 @@ fn build_report(
         let (mut tier, mut reasons, mut risks) = (verdict.tier, verdict.reasons, verdict.risks);
         if let Some(k) = tool_kept.get(raw.path.to_string_lossy().as_ref()) {
             tool_keeps(k, sized.bytes, now(), &mut tier, &mut reasons, &mut risks);
+        }
+        if tier.rank() < Tier::Review.rank() && risks.iter().any(|risk| risk.tag == "unpushed") {
+            tier = Tier::Review;
         }
         // Removing a whole checkout is more disruptive than deleting its build output:
         // only cold (landed or long unused) worktrees go without --force.
