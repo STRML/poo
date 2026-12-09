@@ -1510,7 +1510,7 @@ fn clean_ordered<'a>(
             let note = log_outcome(item, opts, evidence, &outcome, recorder.name())
                 .err()
                 .map(|e| {
-                    let note = format!("could not append clean history: {e}");
+                    let note = format!("{}: {e}", crate::runs::HISTORY_APPEND_ERROR);
                     eprintln!("warning: {}: {note}", item.path);
                     note
                 });

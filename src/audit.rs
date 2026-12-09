@@ -135,7 +135,7 @@ pub fn report(since: i64, all: bool) -> Result<Report> {
     if !malformed_history_lines.is_empty() {
         summary.counts.insert("malformed", malformed_history_lines.len());
     }
-    let exit_code = if ["interrupted", "LOST", "backup-missing", "malformed"].iter().any(|v| summary.counts.contains_key(v)) {
+    let exit_code = if ["interrupted", "LOST", "backup-missing", "malformed", "history-error"].iter().any(|v| summary.counts.contains_key(v)) {
         3
     } else {
         0
@@ -178,16 +178,16 @@ fn read_runs(since: i64) -> Result<Vec<AuditedRun>> {
         if snapshot.started_at < since {
             continue;
         }
-        let status = if snapshot.finished_at.is_some() {
-            "finished"
+        let status = if let Some(status) = finished_status(&snapshot) {
+            status
         } else if crate::schedule::snapshot_is_running(&run) {
             "running"
         } else {
             // The final atomic rename may have happened between our read and the lock check.
             let Some(final_snapshot) = read_snapshot(&path)? else { continue };
             snapshot = final_snapshot;
-            if snapshot.finished_at.is_some() {
-                "finished"
+            if let Some(status) = finished_status(&snapshot) {
+                status
             } else if snapshot.items.iter().any(|item| item.outcome == Outcome::Pending) {
                 "interrupted"
             } else {
@@ -203,6 +203,15 @@ fn read_runs(since: i64) -> Result<Vec<AuditedRun>> {
     }
     runs.sort_by(|a, b| (b.snapshot.started_at, &b.run).cmp(&(a.snapshot.started_at, &a.run)));
     Ok(runs)
+}
+
+fn finished_status(snapshot: &Snapshot) -> Option<&'static str> {
+    snapshot.finished_at?;
+    Some(if snapshot.items.iter().any(|item| item.history_error().is_some()) {
+        "history-error"
+    } else {
+        "finished"
+    })
 }
 
 fn read_snapshot(path: &Path) -> Result<Option<Snapshot>> {
@@ -399,6 +408,11 @@ impl Report {
         }
         for run in &self.runs {
             line(format!("{}  {}", run.status, run.run));
+            for item in &run.snapshot.items {
+                if let Some(note) = item.history_error() {
+                    line(format!("  {}  {note}", tilde(Path::new(&item.path))));
+                }
+            }
         }
         for (reason, count) in &self.summary.refusals_by_reason {
             line(format!("refused ×{count}  {reason}"));
