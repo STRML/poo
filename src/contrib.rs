@@ -98,6 +98,11 @@ pub fn lint_spec(spec: &RuleSpec, cat: &Catalog, new_rule: bool, contrib: bool) 
         if contrib && spec.rebuild.is_none() && matches!(spec.cost, Some(Cost::Rebuild) | Some(Cost::Redownload)) {
             out.push(f(Warn, id, "`rebuild` tells people how the folder comes back (`cargo build`, `npm install`)"));
         }
+        if spec.group.as_deref() == Some("Model weights")
+            && !matches!(spec.tier, Some(Tier::Review) | Some(Tier::Protected))
+        {
+            out.push(f(Error, id, "`Model weights` rules must set `tier = \"review\"` (or `protected`)"));
+        }
     }
     if contrib {
         let text = toml::to_string(spec).unwrap_or_default();

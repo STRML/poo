@@ -325,6 +325,19 @@ fn contrib_lint_and_scrub() {
     assert!(!errors(art(&["build"], Some(&["acme.json"]), None, None)).is_empty(), "marker but no proof");
     assert!(errors(art(&["build"], Some(&["acme.json"]), None, Some(true))).is_empty());
     assert!(errors(art(&[".acme-cache"], None, None, None)).is_empty(), "specific names need nothing else");
+    let model = |tier: Option<Tier>| RuleSpec {
+        id: "acme.models".into(),
+        bucket: Some("ai".into()),
+        group: Some("Model weights".into()),
+        paths: Some(vec!["~/.acme/models".into()]),
+        cost: Some(Cost::Redownload),
+        tier,
+        ..base()
+    };
+    assert!(!errors(model(None)).is_empty(), "Model weights without review tier must fail lint");
+    assert!(errors(model(Some(Tier::Review))).is_empty());
+    assert_eq!(cat.rule("ml.huggingface").unwrap().tier, Some(Tier::Review));
+    assert_eq!(cat.rule("ml.torch").unwrap().tier, Some(Tier::Review));
     assert_eq!(replace_word("Built by mo for inline-chat", "inline-chat", "<project>"), "Built by mo for <project>");
     assert_eq!(replace_word("inlined code", "inline", "<project>"), "inlined code");
 }
