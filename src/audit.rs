@@ -100,7 +100,8 @@ pub fn report(since: i64, all: bool) -> Result<Report> {
             None | Some("cleaned") => {
                 let freed = row["bytes"].as_u64().unwrap_or(0);
                 summary.freed_bytes = summary.freed_bytes.saturating_add(freed);
-                let mut clean_verdict = verdict.unwrap_or_else(|| audit_item(&mut row));
+                let item_verdict = audit_item(&mut row);
+                let mut clean_verdict = verdict.map_or(item_verdict, |v| worst(v, item_verdict));
                 if freed > 0 {
                     let rebuilt = measured
                         .entry(path.clone())
@@ -286,6 +287,13 @@ fn repo_exists(repo: &Path) -> bool {
     repo.is_absolute() && repo.is_dir() && git::git_dir(repo).is_some_and(|dir| dir.is_dir())
 }
 
+/// The more serious of two verdicts: a backup we can't verify never hides lost work.
+fn worst(a: &'static str, b: &'static str) -> &'static str {
+    const ORDER: [&str; 6] = ["LOST", "backup-missing", "repo-missing", "unverifiable", "rebuilt", "ok"];
+    let rank = |v: &str| ORDER.iter().position(|o| *o == v).unwrap_or(ORDER.len());
+    if rank(b) < rank(a) { b } else { a }
+}
+
 fn audit_backups(row: &mut Value) -> Option<&'static str> {
     let evidence = &row["evidence"];
     let notes = &row["notes"];
@@ -297,8 +305,9 @@ fn audit_backups(row: &mut Value) -> Option<&'static str> {
     };
     let rescue = evidence["rescue_branch"].as_str()
         .or_else(|| note("kept detached commits on branch ", " (backup "));
-    let stash = evidence["stash"].as_str();
-    let has_stash = stash.is_some() || evidence["stash_message"].is_string()
+    // Only rows written since stashes are captured by OID prove which stash is ours.
+    let stash = evidence["stash"].as_str().filter(|_| evidence["stash_verified"] == true);
+    let has_stash = evidence["stash"].is_string() || evidence["stash_message"].is_string()
         || note("stashed uncommitted work as \"", "\" in ").is_some();
     if rescue.is_none() && !has_stash {
         return None;
