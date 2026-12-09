@@ -314,14 +314,64 @@ fn audit_counts_history_errors_in_unfinished_runs() {
         snapshot.as_object_mut().unwrap().remove(key).unwrap();
     }
     fs::write(s.state.join("runs").join(&name), snapshot.to_string()).unwrap();
+    fs::remove_dir(&history).unwrap();
 
     let out = s.cmd().args(["audit", "--json"]).output().unwrap();
     let report = output_json(&out);
     assert_eq!(report["runs"][0]["status"], "unfinished");
     assert_eq!(report["summary"]["counts"]["unfinished"], 1);
     assert_eq!(report["summary"]["counts"]["history-error"], 1, "{report}");
-    assert!(report["history_read_error"].is_string(), "{report}");
+    assert_eq!(report["summary"]["counts"], json!({"unfinished": 1, "history-error": 1}), "{report}");
     assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
+}
+
+#[test]
+fn clean_notes_when_backup_retention_cannot_read_the_index() {
+    let s = Sandbox::new("clean-corrupt-index");
+    let build = s.build(&s.dev.join("app"));
+    s.scan();
+    let backups = s.state.join("backups");
+    fs::create_dir(&backups).unwrap();
+    fs::write(backups.join("index.jsonl"), "bad line\n").unwrap();
+
+    let result = s.clean(&s.item(&build), false);
+    assert_eq!(result["cleaned"], 1);
+    let (_, snapshot) = s.snapshots().remove(0);
+    for run in [result, snapshot] {
+        let notes = run["notes"].as_array().unwrap_or_else(|| panic!("missing run notes: {run}"));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = notes[0].as_str().unwrap();
+        assert!(note.contains("backup retention") && note.contains("index.jsonl line 1"), "{note}");
+    }
+}
+
+#[test]
+fn failed_stash_push_reports_its_error_and_the_index_write_error() {
+    let s = Sandbox::new("stash-and-index-fail");
+    s.init_repo(true);
+    let wt = s.worktree();
+    fs::write(wt.join("notes.txt"), "untracked work").unwrap();
+    s.scan();
+    let item = s.item(&wt);
+    s.wrap_git(r#"#!/bin/sh
+case " $* " in
+  *" stash push "*)
+    mkdir -p "$POO_HOME/state/backups/index.jsonl"
+    echo 'test stash push failed' >&2
+    exit 1
+    ;;
+esac
+exec /usr/bin/git "$@"
+"#);
+    let out = s.cmd()
+        .args(["clean", item["id"].as_str().unwrap(), "--yes", "--include-in-use", "--json"])
+        .output().unwrap();
+    assert_eq!(out.status.code(), Some(6), "{}", describe(&out));
+    assert!(wt.join("notes.txt").exists());
+    let (_, snapshot) = s.snapshots().remove(0);
+    let reason = snapshot["items"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("test stash push failed"), "{reason}");
+    assert!(reason.contains("could not record worktree stash"), "{reason}");
 }
 
 #[test]
@@ -615,4 +665,31 @@ fn next_manual_clean_prunes_run_snapshots_by_backup_retention() {
     assert!(runs
         .iter()
         .any(|(name, r)| r["items"][0]["path"] == json!(build) && s.history()[0]["run"] == *name));
+}
+
+#[test]
+fn snapshot_retention_keeps_recovery_without_matching_backup_index_record() {
+    for matching in [false, true] {
+        let s = Sandbox::new(if matching { "retention-indexed" } else { "retention-unindexed" });
+        s.init_repo(true);
+        let wt = s.worktree();
+        fs::write(wt.join("notes.txt"), "untracked work").unwrap();
+        s.scan();
+        assert_eq!(s.clean(&s.item(&wt), true)["cleaned"], 1);
+        let (name, snapshot) = s.snapshots().remove(0);
+        let saved = &snapshot["items"][0]["recovery"];
+        assert_eq!(saved["stash_verified"], true);
+        let path = s.state.join("runs").join(name);
+        age(&path, 3);
+        if !matching {
+            let index = s.state.join("backups/index.jsonl");
+            let mut backup: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+            backup["oid"] = json!("1111111111111111111111111111111111111111");
+            fs::write(index, format!("{backup}\n")).unwrap();
+        }
+        let build = s.build(&s.dev.join("app"));
+        s.scan();
+        assert_eq!(s.clean(&s.item(&build), false)["cleaned"], 1);
+        assert_eq!(path.exists(), !matching, "recovery: {saved}");
+    }
 }

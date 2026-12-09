@@ -55,6 +55,31 @@ impl Drop for Session {
 }
 
 #[test]
+fn mcp_forget_previews_then_removes_only_the_approved_index_record() {
+    let sandbox = Sandbox::new("mcp-backups-forget");
+    let dir = sandbox.state.join("backups");
+    let path = dir.join("saved");
+    std::fs::create_dir_all(&path).unwrap();
+    let file = path.join("config");
+    std::fs::write(&file, "saved work").unwrap();
+    let index = dir.join("index.jsonl");
+    let record = json!({"id":"saved", "at":0, "kind":"files", "label":"saved", "source":sandbox.dev, "path":path});
+    std::fs::write(&index, format!("{record}\n")).unwrap();
+    let mut s = Session::start(sandbox.cmd());
+    let preview = s.call("backups", json!({"action":"forget", "id":"saved"}));
+    assert_eq!(preview["structuredContent"]["would_forget"], "saved", "{preview}");
+    let gated = s.call("backups", json!({"action":"forget", "id":"saved", "dry_run":false}));
+    assert_eq!(gated["structuredContent"]["status"], "needs_approval", "{gated}");
+    assert!(!std::fs::read(&index).unwrap().is_empty());
+    let forgot = s.call("backups", json!({
+        "action":"forget", "id":"saved", "dry_run":false, "approved_by_user":true
+    }));
+    assert_eq!(forgot["structuredContent"]["forgotten"], "saved", "{forgot}");
+    assert!(std::fs::read(index).unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "saved work");
+}
+
+#[test]
 fn handshake_tools_and_cheap_calls() {
     let sandbox = Sandbox::new("mcp-handshake");
     let mut s = Session::start(sandbox.cmd());

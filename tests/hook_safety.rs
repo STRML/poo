@@ -3,6 +3,25 @@
 mod audit_support;
 
 #[test]
+fn hook_refuses_nested_linked_worktree_with_unpushed_commits() {
+    let s = audit_support::Sandbox::new("hook-nested-unpushed");
+    let outer = hook_worktree(&s);
+    let nested = outer.join("nested");
+    s.git(&s.repo, &["worktree", "add", "-qb", "nested", nested.to_str().unwrap(), "main"]);
+    let head = s.commit(&nested, "unpushed.txt");
+
+    let out = done_hook(&s, &outer).output().unwrap();
+    assert!(out.status.success(), "{}", audit_support::describe(&out));
+    let runs = s.snapshots();
+    let items = runs[0].1["items"].as_array().unwrap();
+    let item = items.iter().find(|item| item["path"] == serde_json::json!(nested))
+        .unwrap_or_else(|| panic!("nested worktree missing from hook selection: {items:?}"));
+    assert_eq!(item["outcome"], "refused", "{item}");
+    assert!(item["reason"].as_str().unwrap().contains("1 commits on no remote"), "{item}");
+    assert_eq!(s.git(&nested, &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
 fn hook_fails_closed_when_snapshot_is_blocked() {
     let s = audit_support::Sandbox::new("hook-unwritable");
     let wt = hook_worktree(&s);
