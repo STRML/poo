@@ -767,6 +767,18 @@ fn worktree_admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &
         }
         warnings.push(format!("agent-active: {}", e));
     }
+    if mode < RiskLevel::Force {
+        let repo = item.repo.as_deref().map(Path::new).ok_or("worktree has no repo")?;
+        let head = git::git(wt, &["rev-parse", "--verify", "HEAD"], 5)
+            .ok_or("could not verify that the worktree's commits are on a remote (could not read HEAD)")?;
+        let branch = git::git(wt, &["symbolic-ref", "--quiet", "--short", "HEAD"], 5);
+        let targets = git::default_branch(repo).map_or_else(Vec::new, |default| git::default_targets(repo, &default));
+        let prs = crate::providers::prs::PrCache::load(false);
+        let landing = git::worktree_landing(repo, head.trim(), &targets, branch.as_deref().map(str::trim), &prs);
+        if let Some(reason) = git::unpushed_reason(repo, head.trim(), &landing) {
+            return Err(format!("{reason} (needs --include-in-use)"));
+        }
+    }
     let hot_secs = opts.hot_minutes as i64 * 60;
     if let Some(t) = git::last_activity(wt).filter(|t| now() - t < hot_secs) {
         let e = format!("git activity here {}", crate::util::age(t));
