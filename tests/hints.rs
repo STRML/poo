@@ -88,7 +88,7 @@ fn hints_inform_but_never_decide_alone() {
     age(&admin("wt-stale"), 4);
     json(&admin("wt-redo"), serde_json::json!({"by": "claude", "status": "done"}));
     age(&admin("wt-redo"), 2);
-    json(&admin("wt-keep"), serde_json::json!({"by": "claude", "keep_paths": ["notes"]}));
+    json(&admin("wt-keep"), serde_json::json!({"by": "claude", "status": "keep", "keep_paths": ["notes"]}));
 
     // The registry: output where poo does not look, and output a live process uses.
     let scratch = home.join("scratch");
@@ -195,15 +195,20 @@ fn hints_inform_but_never_decide_alone() {
     for p in [dd, scratch.join("expired"), done.join("out")] {
         assert!(!quiet.items.iter().any(|i| Path::new(&i.path) == p), "hint still found {}", p.display());
     }
-    for checkout in [&active, &done, &keep] {
-        let i = quiet.items.iter().find(|i| Path::new(&i.path) == checkout).unwrap();
-        assert!(!i.meta.contains_key("hint"), "{i:?}");
-        assert!(!i.risks.iter().any(|r| ["agent-active", "kept-by-hint"].contains(&r.tag.as_str())), "{i:?}");
-        assert!(!i.reasons.iter().any(|reason| reason.contains("marked the task done")), "{i:?}");
-    }
+    let quiet_at = |p: &Path| quiet.items.iter().find(|i| Path::new(&i.path) == p).unwrap();
+    let a = quiet_at(&active);
+    assert!(a.risks.iter().any(|r| r.tag == "agent-active"), "{a:?}");
+    let k = quiet_at(&keep);
+    assert_eq!(k.tier, Tier::Review, "{k:?}");
+    assert!(k.risks.iter().any(|r| r.tag == "kept-by-hint"), "{k:?}");
+    assert!(k.reasons.iter().any(|r| r.contains("asks to keep this checkout")), "{k:?}");
+    let quiet_done = quiet_at(&done);
+    assert_ne!(quiet_done.tier, Tier::Cold, "{quiet_done:?}");
+    assert!(!quiet_done.reasons.iter().any(|r| r.contains("marked the task done")), "{quiet_done:?}");
+    assert!(quiet_done.meta["hint"]["outputs"].is_null(), "{quiet_done:?}");
     assert!(poo::clean::admit(&e, &disabled_cat, &danger, &procs).is_err());
     let warnings = poo::clean::admit(&d, &disabled_cat, &danger, &procs).unwrap();
-    assert!(!warnings.iter().any(|w| w.contains("says its hint")), "{warnings:?}");
+    assert!(warnings.iter().any(|w| w.contains("is using it, says its hint")), "{warnings:?}");
     std::fs::remove_file(live_hint).unwrap();
     std::fs::write(&config_path, enabled_config).unwrap();
 

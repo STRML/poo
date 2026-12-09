@@ -1188,7 +1188,7 @@ fn apply_checkout_hint(raw: &mut Raw, h: &crate::hints::CheckoutHint) {
 
 /// What a checkout hint adds to what poo sees: agents present (a live pid, or "active"
 /// written recently), who says the task is done, and a note when the hint is stale.
-fn read_checkout_hint(h: &crate::hints::CheckoutHint, last_activity: Option<i64>, procs: &[Proc]) -> (Vec<String>, Option<String>, Option<String>) {
+fn read_checkout_hint(h: &crate::hints::CheckoutHint, last_activity: Option<i64>, procs: &[Proc], allow_cleanup: bool) -> (Vec<String>, Option<String>, Option<String>) {
     use crate::hints::Status;
     let who = h.by.clone().unwrap_or_else(|| "an agent".into());
     let mut present = vec![];
@@ -1207,7 +1207,7 @@ fn read_checkout_hint(h: &crate::hints::CheckoutHint, last_activity: Option<i64>
                 note = Some(format!("its poo.json says {} is active, but {}", who, if h.pid.is_some() { "that process is gone".to_string() } else { format!("it was written {}", crate::util::age(h.written)) }));
             }
         }
-        Some(Status::Done) | Some(Status::Abandoned) => {
+        Some(Status::Done | Status::Abandoned) if allow_cleanup => {
             // Work after the hint means the task went on: the hint is stale.
             if last_activity.map_or(true, |a| a <= h.written + 120) {
                 done = Some(who);
@@ -1488,25 +1488,19 @@ fn build_report(
 
     // What the makers of build output and the agents in each checkout said (`hints`). Read
     // fresh for every report: hints change without anything in the folder changing.
-    let (registry, checkout_hints): (_, HashMap<_, _>) = if cfg.hints.enabled {
-        let checkouts = found.par_iter()
-            .filter(|f| f.kind == "repo" || f.kind == "worktree")
-            .filter_map(|f| crate::hints::checkout_hint(&f.path).map(|h| (f.path.clone(), h)))
-            .collect();
-        (crate::hints::registry(), checkouts)
-    } else {
-        (vec![], HashMap::new())
-    };
+    let allow_hint_cleanup = cfg.hints.allows_cleanup();
+    let registry = crate::hints::registry();
+    let checkout_hints: HashMap<_, _> = found.par_iter()
+        .filter(|f| f.kind == "repo" || f.kind == "worktree")
+        .filter_map(|f| crate::hints::checkout_hint(&f.path).map(|h| (f.path.clone(), h)))
+        .collect();
     let outputs: HashMap<&Path, (&Path, &crate::hints::CheckoutHint, &crate::hints::Output)> = checkout_hints
         .iter()
         .flat_map(|(k, h)| h.outputs.iter().map(move |o| (o.path.as_path(), (k.as_path(), h, o))))
         .collect();
     let artifact_hint = |path: &Path| {
-        if !cfg.hints.enabled {
-            return None;
-        }
-        crate::hints::artifact_hint(path, &registry).or_else(|| {
-            outputs.get(path).map(|(k, h, o)| crate::hints::ArtifactHint {
+        let hint = crate::hints::artifact_hint(path, &registry).or_else(|| {
+            outputs.get(path).filter(|(_, _, o)| allow_hint_cleanup || o.cost.is_some()).map(|(k, h, o)| crate::hints::ArtifactHint {
                 owner: Some(k.to_path_buf()),
                 kind: o.kind.clone(),
                 by: h.by.clone(),
@@ -1518,7 +1512,8 @@ fn build_report(
                 written: h.written,
                 ..Default::default()
             })
-        })
+        })?;
+        Some(if allow_hint_cleanup { hint } else { hint.without_cleanup() })
     };
     // Build output that records the project it was built from (`params.workspace`): link it to
     // that checkout, or call it orphaned when the project is gone. Checked on every report, as
@@ -1529,7 +1524,11 @@ fn build_report(
         }
         if raw.action == Some(ActionKind::WorktreeRemove) {
             if let Some(h) = checkout_hints.get(&raw.path) {
-                apply_checkout_hint(raw, h);
+                if allow_hint_cleanup {
+                    apply_checkout_hint(raw, h);
+                } else {
+                    apply_checkout_hint(raw, &h.clone().without_cleanup());
+                }
             }
             return;
         }
@@ -1676,7 +1675,7 @@ fn build_report(
         });
         let info = info.map(|mut i| {
             if let Some(h) = checkout_hints.get(&i.path) {
-                let (present, done, note) = read_checkout_hint(h, fp.and_then(|f| f.last_activity), procs_list);
+                let (present, done, note) = read_checkout_hint(h, fp.and_then(|f| f.last_activity), procs_list, allow_hint_cleanup);
                 i.presence.extend(present);
                 i.done = done;
                 if let (Some(n), true) = (note, raw.action == Some(ActionKind::WorktreeRemove)) {
@@ -1859,6 +1858,7 @@ fn build_report(
         version: env!("CARGO_PKG_VERSION").into(),
         scanned_at: now(),
         hints_enabled: cfg.hints.enabled,
+        hint_protections: true,
         duration_ms: started.elapsed().as_millis() as u64,
         disk,
         roots: roots.iter().map(|r| r.to_string_lossy().to_string()).collect(),
@@ -2025,7 +2025,7 @@ pub fn save_report(r: &Report) -> anyhow::Result<()> {
 pub fn load_report() -> Option<Report> {
     let data = std::fs::read(report_path()).ok()?;
     let r: Report = serde_json::from_slice(&data).ok()?;
-    (r.schema == SCHEMA).then_some(r)
+    (r.schema == SCHEMA && (r.hints_enabled || r.hint_protections)).then_some(r)
 }
 
 pub(crate) fn load_current_report(cfg: &Config) -> Option<Report> {

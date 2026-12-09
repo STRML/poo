@@ -234,13 +234,11 @@ pub fn loosens(old: &Config, new: &Config) -> Vec<String> {
 pub fn loosens_with(old: &Config, new: &Config, cat: &Catalog) -> Vec<String> {
     use crate::model::{Cost, ProjectPolicy, Tier};
     let mut out = loosens(old, new);
-    for (key, was_enabled, enabled) in [
-        ("safety.guard_escalate", old.safety.guard_escalate, new.safety.guard_escalate),
-        ("hints.enabled", old.hints.enabled, new.hints.enabled),
-    ] {
-        if !was_enabled && enabled {
-            out.push(format!("turns {} back on", key));
-        }
+    if !old.safety.guard_escalate && new.safety.guard_escalate {
+        out.push("turns safety.guard_escalate back on".into());
+    }
+    if !old.hints.allows_cleanup() && new.hints.allows_cleanup() {
+        out.push("turns hints.enabled back on".into());
     }
     let cost_rank = |c: Cost| match c {
         Cost::None => 0,

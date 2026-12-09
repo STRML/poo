@@ -157,6 +157,66 @@ fn mcp_requires_approval_to_reenable_hints() {
 }
 
 #[test]
+fn mcp_disabling_hints_preserves_protections_on_the_next_scan() {
+    let mut s = Session::start("hint-protections");
+    let home = s.home.clone();
+    let root = home.join("dev");
+    let config = home.join(".poo/config/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "roots = [\"~/dev\"]\n[scan]\nhot_minutes = 0\nmin_item_bytes = 1\n").unwrap();
+
+    let past = poo::util::now() - 60;
+    let future = past + 3_600;
+    let cases = [
+        ("data", json!({"cost": "data"}), "protected"),
+        ("keep", json!({"keep": true}), "review"),
+        ("until", json!({"keep_until": future, "idle_hours": 0}), "warm"),
+        ("live", json!({"pid": std::process::id(), "expires": past}), "hot"),
+        ("expires", json!({"expires": past}), "warm"),
+        ("idle", json!({"idle_hours": 0}), "warm"),
+        ("orphan", json!({"owner": root.join("missing")}), "warm"),
+    ];
+    for (name, hint, _) in &cases {
+        let project = root.join(name);
+        let item = project.join("node_modules");
+        std::fs::create_dir_all(&item).unwrap();
+        std::fs::write(project.join("package.json"), "{}").unwrap();
+        std::fs::write(item.join("blob"), vec![7u8; 300_000]).unwrap();
+        std::fs::write(item.join(".poo.json"), hint.to_string()).unwrap();
+    }
+    let args = json!({"action": "set", "key": "hints.enabled", "value": "false"});
+    let result = s.call("configure", args);
+    assert_eq!(result["structuredContent"]["ok"], true, "{result}");
+    let out = poo(&home).env("POO_ISOLATED", "1")
+        .args(["scan", "--root", root.to_str().unwrap(), "--json"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let result = s.call("list_items", json!({"bucket": "deps"}));
+    assert_eq!(result["isError"], false, "{result}");
+    let items = result["structuredContent"]["items"].as_array().unwrap();
+    let actual: Vec<_> = cases.iter().map(|(name, _, _)| {
+        let suffix = format!("/{name}/node_modules");
+        items.iter().find(|i| i["path"].as_str().unwrap().ends_with(&suffix)).unwrap()["tier"]
+            .as_str().unwrap()
+    }).collect();
+    assert_eq!(actual, cases.map(|(_, _, tier)| tier));
+    let until = items.iter().find(|i| i["path"].as_str().unwrap().ends_with("/until/node_modules")).unwrap();
+    assert!(until["reasons"].as_array().unwrap().iter().any(|r| r.as_str().unwrap().contains("keeps it until")), "{until}");
+
+    let report_path = home.join(".poo/state/report.json");
+    let mut legacy: Value = serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("hint_protections");
+    let data = legacy["items"].as_array_mut().unwrap().iter_mut()
+        .find(|i| i["path"].as_str().unwrap().ends_with("/data/node_modules")).unwrap();
+    data["tier"] = json!("warm");
+    data["risks"] = json!([]);
+    data["reasons"] = json!([]);
+    data["cost"] = json!("redownload");
+    std::fs::write(&report_path, legacy.to_string()).unwrap();
+    let result = s.call("list_items", json!({"bucket": "deps", "tier": "protected"}));
+    assert_eq!(result["structuredContent"]["count"], 1, "{result}");
+}
+
+#[test]
 fn setup_brief_and_skill_explain_guard_and_hint_switches() {
     let mut s = Session::start("setup-switches");
     let config = s.home.join(".poo/config/config.toml");
@@ -182,7 +242,7 @@ fn setup_brief_and_skill_explain_guard_and_hint_switches() {
 }
 
 #[test]
-fn cached_cli_and_mcp_answers_exclude_hints_after_disabling_them() {
+fn cached_cli_and_mcp_answers_keep_ordinary_items_after_disabling_hints() {
     let mut s = Session::start("cached-hints");
     let home = s.home.clone();
     let config = home.join(".poo/config/config.toml");
@@ -202,9 +262,11 @@ fn cached_cli_and_mcp_answers_exclude_hints_after_disabling_them() {
         std::fs::write(project.join("package.json"), "{}").unwrap();
     }
     std::fs::write(folder.join(".poo.json"), r#"{"kind":"folder"}"#).unwrap();
-    std::fs::write(repo.join(".git/poo.json"), r#"{"outputs":["declared-output","node_modules"]}"#).unwrap();
+    std::fs::write(checkout_output.join(".poo.json"), r#"{"expires":1}"#).unwrap();
+    std::fs::write(ordinary.join(".poo.json"), r#"{"cost":"data"}"#).unwrap();
+    std::fs::write(repo.join(".git/poo.json"), r#"{"status":"abandoned","outputs":["declared-output","node_modules"]}"#).unwrap();
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    let config_text = "roots = [\"~/dev\"]\n[scan]\nmin_item_bytes = 1\n";
+    let config_text = "roots = [\"~/dev\"]\n[scan]\nhot_minutes = 0\nmin_item_bytes = 1\n";
     std::fs::write(&config, config_text).unwrap();
 
     let cli = |args: &[&str]| -> Value {
@@ -229,10 +291,15 @@ fn cached_cli_and_mcp_answers_exclude_hints_after_disabling_them() {
         let item = cli_explain(path)["in_report_as"].clone();
         assert_eq!(item["rule"], rule, "{item}");
         assert_eq!(mcp_explain(path)["in_report_as"], item);
-        sizes[bucket] = json!(sizes[bucket].as_u64().unwrap() - item["bytes"].as_u64().unwrap());
+        if rule == "node.modules" {
+            assert_eq!(item["tier"], "cold", "{item}");
+        } else {
+            sizes[bucket] = json!(sizes[bucket].as_u64().unwrap() - item["bytes"].as_u64().unwrap());
+        }
     }
     let plain = cli_explain(&ordinary)["in_report_as"].clone();
     assert_eq!(plain["rule"], "node.modules");
+    assert_eq!(plain["tier"], "protected");
     let history = hinted.iter().map(|(path, rule, _)| {
         json!({"at": poo::util::now() - 60, "path": path.canonicalize().unwrap(), "rule": rule, "tier": "cold", "bytes": 1})
             .to_string() + "\n"
@@ -241,16 +308,22 @@ fn cached_cli_and_mcp_answers_exclude_hints_after_disabling_them() {
     assert_eq!(cli(&["history", "--rebuilt"])["rebuilt"].as_array().unwrap().len(), hinted.len());
     std::fs::write(&config, format!("{config_text}\n[hints]\nenabled = false\n")).unwrap();
 
-    let answers: Vec<_> = hinted.iter().map(|(path, _, _)| {
-        let cli = cli_explain(path);
-        let mcp = mcp_explain(path);
-        assert!(cli["hints"]["artifact"].is_null() && cli["hints"]["checkout"].is_null());
-        (cli["in_report_as"].clone(), mcp["in_report_as"].clone())
-    }).collect();
-    assert_eq!(
-        (answers, cli(&["buckets", "ls"])["sizes"].clone(), cli(&["history", "--rebuilt"])["rebuilt"].clone()),
-        (vec![(Value::Null, Value::Null); hinted.len()], sizes, json!([]))
-    );
+    let cached = cli_explain(&checkout_output);
+    assert_eq!(cached["in_report_as"]["rule"], "node.modules", "{cached}");
+    assert_ne!(cached["in_report_as"]["tier"], "cold", "{cached}");
+    assert!(cached["hints"]["artifact"]["expires"].is_null(), "{cached}");
+    assert!(cached["hints"]["checkout"]["outputs"].is_null(), "{cached}");
+    assert!(cached["hints"]["checkout"]["status"].is_null(), "{cached}");
+    assert_eq!(mcp_explain(&checkout_output), cached);
+    for path in [&folder, &declared] {
+        assert!(cli_explain(path)["in_report_as"].is_null());
+        assert!(mcp_explain(path)["in_report_as"].is_null());
+    }
+    assert_eq!(cli(&["buckets", "ls"])["sizes"], sizes);
+    let history = cli(&["history", "--rebuilt"]);
+    let rebuilt = history["rebuilt"].as_array().unwrap();
+    assert_eq!(rebuilt.len(), 1, "{history}");
+    assert_eq!(rebuilt[0]["path"], json!(checkout_output.canonicalize().unwrap()));
     assert_eq!(cli_explain(&ordinary)["in_report_as"], plain);
     assert_eq!(mcp_explain(&ordinary)["in_report_as"], plain);
 }

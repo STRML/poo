@@ -55,14 +55,10 @@ pub fn cached_report(ctx: &Ctx) -> Option<Report> {
     r.items.retain(|i| {
         let provider = ctx.cat.rule(&i.rule).and_then(|rule| rule.provider.as_deref());
         !crate::hints::is_hint_rule(&i.rule, provider)
-            && !i.meta.contains_key("hint")
-            && !i.reasons.iter().any(|reason| {
-                // Checkout status can affect classification without a per-item artifact hint.
-                reason.contains(" marked the task done")
-                    || reason.contains(" (its poo.json says active)")
-                    || (reason.contains(" (pid ") && reason.ends_with(" working in this checkout"))
-            })
     });
+    for i in &mut r.items {
+        discard_cached_cleanup_hints(i);
+    }
     scan::summarize_buckets(&mut r.buckets, &r.items);
     r.rule_hits = scan::rule_hits(&r.items);
     r.total_bytes = r.items.iter().filter(|i| !i.report_only).map(|i| i.bytes).sum();
@@ -85,6 +81,36 @@ pub fn cached_report(ctx: &Ctx) -> Option<Report> {
     r.growth = None;
     refresh_plans(ctx, &mut r);
     Some(r)
+}
+
+fn discard_cached_cleanup_hints(item: &mut Item) {
+    let mut stale = false;
+    item.reasons.retain(|reason| {
+        let used_cleanup_hint = reason.contains(" marked the task done")
+            || reason.contains(" said it could go after ")
+            || (reason.contains(" says it can go after ") && reason.ends_with("h idle"))
+            || (reason.starts_with("its owner ") && reason.contains(" no longer exists ("));
+        stale |= used_cleanup_hint;
+        !used_cleanup_hint && !reason.starts_with("its poo.json says the task is done, but ")
+    });
+    if let Some(hint) = item.meta.get_mut("hint").and_then(Value::as_object_mut) {
+        hint.remove("expires");
+        hint.remove("idle_hours");
+        if let Some(v) = hint.get_mut("delete_with_owner") {
+            *v = Value::Bool(false);
+        }
+        if matches!(hint.get("status").and_then(Value::as_str), Some("done" | "abandoned")) {
+            hint.remove("status");
+        }
+        if hint.remove("outputs").is_some() {
+            stale = true;
+            item.meta.remove("dirty");
+        }
+    }
+    if stale {
+        item.tier = item.tier.max(Tier::Review);
+        item.reasons.push("scan again to refresh this item after disabling cleanup hints".into());
+    }
 }
 
 /// The current report. Reads reuse a report from the last few seconds, otherwise update
@@ -378,9 +404,15 @@ pub fn explain(ctx: &Ctx, r: Option<&Report>, raw: &str) -> Value {
     });
     // What hints say about it: its own or a registry entry, and its checkout's.
     let checkout = p.ancestors().find(|a| a.join(".git").exists());
+    let mut artifact_hint = crate::hints::artifact_hint(&p, &crate::hints::registry());
+    let mut checkout_hint = checkout.and_then(crate::hints::checkout_hint);
+    if !ctx.cfg.hints.allows_cleanup() {
+        artifact_hint = artifact_hint.map(crate::hints::ArtifactHint::without_cleanup);
+        checkout_hint = checkout_hint.map(crate::hints::CheckoutHint::without_cleanup);
+    }
     let hints = json!({
-        "artifact": ctx.cfg.hints.enabled.then(|| crate::hints::artifact_hint(&p, &crate::hints::registry())).flatten(),
-        "checkout": checkout.filter(|_| ctx.cfg.hints.enabled).and_then(crate::hints::checkout_hint),
+        "artifact": artifact_hint,
+        "checkout": checkout_hint,
         "checkout_path": checkout,
     });
     json!({

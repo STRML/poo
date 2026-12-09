@@ -70,6 +70,15 @@ pub struct ArtifactHint {
     pub written: i64,
 }
 
+impl ArtifactHint {
+    pub(crate) fn without_cleanup(mut self) -> Self {
+        self.expires = None;
+        self.idle_hours = None;
+        self.delete_with_owner = false;
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
@@ -114,6 +123,16 @@ pub struct CheckoutHint {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub keep_paths: Vec<PathBuf>,
     pub written: i64,
+}
+
+impl CheckoutHint {
+    pub(crate) fn without_cleanup(mut self) -> Self {
+        if matches!(self.status, Some(Status::Done | Status::Abandoned)) {
+            self.status = None;
+        }
+        self.outputs.clear();
+        self
+    }
 }
 
 fn read_json(f: &Path) -> Option<(Value, i64)> {

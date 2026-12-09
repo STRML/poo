@@ -214,6 +214,12 @@ checkout goes to review while one exists).
 for the registry), and `poo hint --checkout --status done` the checkout hint; both merge into
 what is there. `poo rules explain <path>` shows the hints poo read for a path.
 
+Set `hints.enabled = false` to skip discovery through `hint.folder` and `hint.declared`
+and block `poo hint` writes. Poo ignores `expires`, `idle_hours`, orphaning via
+`delete_with_owner`, checkout status `done` or `abandoned`, and checkout `outputs`
+declarations. It still honors `keep`, `keep_until`, cost increases on recognized items,
+live `pid` and `process` hints, checkout status `active` or `keep`, and `keep_paths`.
+
 ## Backups
 
 Before removing a worktree poo copies small ignored files (`.env`, `Local.xcconfig`) into a

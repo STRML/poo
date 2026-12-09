@@ -511,11 +511,9 @@ fn run_guards(item: &Item, cat: &Catalog, procs_list: &[Proc]) -> Result<(), Str
         return Err(format!("{} (pid {}) is building in {}", p.tool, p.pid, tilde(scope)));
     }
     // A process the folder's own hint says uses it, still running under that name.
-    if !cat.hints_disabled {
-        let hint = crate::hints::artifact_hint(path, &crate::hints::registry());
-        if let Some(p) = hint.and_then(|h| crate::hints::alive(procs_list, h.pid?, h.process.as_deref())) {
-            return Err(format!("{} (pid {}) is using it, says its hint", p.name, p.pid));
-        }
+    let hint = crate::hints::artifact_hint(path, &crate::hints::registry());
+    if let Some(p) = hint.and_then(|h| crate::hints::alive(procs_list, h.pid?, h.process.as_deref())) {
+        return Err(format!("{} (pid {}) is using it, says its hint", p.name, p.pid));
     }
     for g in &cat.guards {
         match g.kind.as_str() {

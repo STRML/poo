@@ -275,6 +275,12 @@ pub struct HintsConfig {
     pub enabled: bool,
 }
 
+impl HintsConfig {
+    pub(crate) fn allows_cleanup(&self) -> bool {
+        self.enabled
+    }
+}
+
 impl Default for HintsConfig {
     fn default() -> Self {
         Self { enabled: true }
@@ -458,7 +464,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("hooks.on_agent_done", "After `poo hooks install`: landed (default) | always | off."),
     ("hooks.remove_landed_worktrees", "Also remove a landed, clean worktree from the hook (default off)."),
     ("hooks.notify", "Show a notification after a hook cleans something (default on)."),
-    ("hints.enabled", "Read and write folder, registry and checkout hints (default on). Turn off to ignore them during scans and cleans."),
+    ("hints.enabled", "Use hints to discover items or make them eligible for cleanup sooner, and allow poo hint writes (default on). Hint protections apply in either mode."),
     ("schedule", "Routine cleanups; manage with `poo schedule` (presets nightly, quick, guard, weekly)."),
     ("menubar.show", "Show Poo in the menu bar (default on). Off: Poo is a regular Dock app."),
     ("menubar.title", "What the menu bar shows: icon | free | not_in_use | percent_free, or a mix joined with + (default icon)."),

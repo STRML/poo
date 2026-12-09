@@ -224,8 +224,13 @@ poo cleans up after agents best when you say what you made. Hints are optional a
 stale: poo checks what it can on every scan and never deletes on a hint alone (running
 builds, recent use, uncommitted work and its safety floor still decide).
 
-`hints.enabled` defaults to true. When false, poo ignores folder, checkout and registry
-hints and refuses `poo hint` writes. Ask before turning hints back on.
+`hints.enabled` defaults to true. When false, poo skips discovery through `hint.folder`
+and `hint.declared`, including checkout `outputs`. It ignores `expires`, `idle_hours`,
+orphaning via `delete_with_owner`, and checkout status `done` or `abandoned`.
+Poo still honors `keep`, `keep_until`, cost increases (`rebuild` → `redownload` → `data`),
+live `pid` and `process` hints, checkout status `active` or `keep`, and `keep_paths`.
+Cost increases in checkout output entries still apply to items a regular rule finds.
+Turning hints off also blocks `poo hint` writes. Get approval before turning hints back on.
 
 `poo hint` writes these files for you (`poo hint --help`); the JSON below is what it writes.
 
