@@ -102,10 +102,15 @@ pub fn report(since: i64, all: bool) -> Result<Report> {
                 summary.freed_bytes = summary.freed_bytes.saturating_add(freed);
                 let item_verdict = audit_item(&mut row);
                 let mut clean_verdict = verdict.map_or(item_verdict, |v| worst(v, item_verdict));
-                if let Some(backup) = verdict.filter(|v| *v != clean_verdict) {
-                    // Both losses stay visible: the row keeps the worse verdict, the backup one is counted too.
+                if let Some(backup) = verdict {
+                    // Both checks stay visible: the row's verdict is the worse one, and a problem
+                    // found by the other check is recorded and counted too.
+                    row["head_verdict"] = json!(item_verdict);
                     row["backup_verdict"] = json!(backup);
-                    *summary.counts.entry(backup).or_default() += 1;
+                    let other = if backup == clean_verdict { item_verdict } else { backup };
+                    if other != clean_verdict && other != "ok" {
+                        *summary.counts.entry(other).or_default() += 1;
+                    }
                 }
                 if freed > 0 {
                     let rebuilt = measured
@@ -237,19 +242,21 @@ fn read_snapshot(path: &Path) -> Result<Option<Snapshot>> {
 
 fn audit_item(row: &mut Value) -> &'static str {
     let Some(evidence) = row.get("evidence").filter(|v| v.is_object()) else {
+        row["head_note"] = json!("no clean-time evidence recorded");
         return "unverifiable";
     };
     let Some(repo) = evidence["repo"].as_str().map(Path::new) else {
-        return if row["rule"] == "git.worktrees" {
-            "unverifiable"
-        } else {
-            "ok"
-        };
+        if row["rule"] != "git.worktrees" {
+            return "ok";
+        }
+        row["head_note"] = json!("no repository recorded for this worktree");
+        return "unverifiable";
     };
     if !repo_exists(repo) {
         return "repo-missing";
     }
     let Some(head) = evidence["head"].as_str().filter(|h| git::is_oid(h)) else {
+        row["head_note"] = json!("no head commit recorded");
         return "unverifiable";
     };
     let reached = ref_reachability(repo, head);
@@ -274,15 +281,18 @@ fn audit_item(row: &mut Value) -> &'static str {
             match (reached, landed) {
                 (true, _) => "ok",
                 (false, Some(true)) => {
-                    row["verdict_note"] = json!("landed, branch since deleted or moved");
+                    row["head_note"] = json!("landed, branch since deleted or moved");
                     "ok"
                 }
                 (false, Some(false)) => "LOST",
-                (false, None) => "unverifiable",
+                (false, None) => {
+                    row["head_note"] = json!("head unreachable and its landing was not recorded");
+                    "unverifiable"
+                }
             }
         }
         None => {
-            row["verdict_note"] = json!("could not check Git refs");
+            row["head_note"] = json!("could not check Git refs");
             "unverifiable"
         }
     }
@@ -419,11 +429,10 @@ impl Report {
                 .as_i64()
                 .map_or_else(String::new, |hours| format!(" after {hours}h"));
             line(format!("{verdict}{timing}  {path}"));
-            if let Some(note) = item["verdict_note"].as_str().or(item["reason"].as_str()) {
-                line(format!("  {note}"));
-            }
-            if let Some(note) = item["backup_note"].as_str() {
-                line(format!("  {note}"));
+            for (label, key) in [("head: ", "head_note"), ("backup: ", "backup_note"), ("", "reason")] {
+                if let Some(note) = item[key].as_str() {
+                    line(format!("  {label}{note}"));
+                }
             }
         }
         for run in &self.runs {
