@@ -120,6 +120,13 @@ pub fn git_dir(checkout: &Path) -> Option<PathBuf> {
     Some(if p.is_absolute() { p } else { checkout.join(p) })
 }
 
+pub(crate) fn linked_worktree_repo(checkout: &Path) -> Option<PathBuf> {
+    let git_dir = git_dir(checkout)?;
+    let common = std::fs::read_to_string(git_dir.join("commondir")).ok()?;
+    let common = std::fs::canonicalize(git_dir.join(common.trim())).ok()?;
+    common.parent().map(Path::to_path_buf)
+}
+
 /// Last commit, checkout, merge or rebase in the checkout. The index is not used: any tool
 /// running `git status` rewrites it, so it says nothing about real work.
 pub fn last_activity(checkout: &Path) -> Option<i64> {

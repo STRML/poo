@@ -20,8 +20,8 @@ exit code in the JSON report's `exit_code` field.
 | --- | --- |
 | `ok` | A recorded worktree head is reachable from a Git ref, or the evidence shows its work landed. Other cleaned items qualify when they have evidence and no rebuild. |
 | `LOST` | Git confirmed that the worktree head had not landed when poo cleaned it. No Git ref reaches it now. |
-| `repo-missing` | The recorded repository is gone. |
-| `backup-missing` | A verified stash OID is absent from the stash list, or the rescue branch is absent or no longer contains the recorded head. Audit checks backups from failed and refused cleans too. |
+| `repo-missing` | The recorded repository was not found at its saved path. The volume may be offline. |
+| `backup-missing` | A verified stash OID is absent from the stash list, or the rescue branch is absent or no longer contains its recorded rescue commit. Audit checks backups from failed and refused cleans too. |
 | `history-error` | An item in a run snapshot records an error appending to history. |
 | `history-unreadable` | Poo could not read the history file. Run snapshot findings remain in the report. |
 | `unverifiable` | The available evidence leaves the outcome uncertain. Examples include an unreadable repository or a stash record with only a label. |
@@ -35,8 +35,9 @@ exit code in the JSON report's `exit_code` field.
 
 Each JSON history row includes a `checks` array. A check has a `check` name,
 a `verdict`, and a `note` that is a string or `null`. Worktree checks are
-`head`, `stash`, and `rescue`. The array includes each applicable check,
-including successful ones. Other cleans can have an `item` check, and
+`repo`, `head`, `stash`, and `rescue`. The array includes each applicable check,
+including successful ones. If the repository is missing or unreadable, the
+`repo` check explains why audit skipped the other Git checks. Other cleans can have an `item` check, and
 `rebuild` records that a cleaned path grew back.
 
 The row's `verdict` is its most severe check. The summary counts every
@@ -45,8 +46,8 @@ failed clean keeps its original `status` and `reason`. When a row has
 no applicable checks, its array is empty and it has no `verdict`.
 
 Text shows the row verdict and path, followed by one labelled line for
-each check with a finding. If the heading and path exceed 80 terminal cells,
-the full path goes on its own line.
+each check with a finding. It prints paths, notes, and reasons in full. If a
+heading and path exceed 80 terminal cells, the path goes on its own line.
 
 ```text
 LOST  ~/dev/worktrees/feature
@@ -69,15 +70,20 @@ History rows in the state directory's `history.jsonl` include tier reasons, the
 last use time, and the rule's rebuild cost. Worktree rows also capture the live
 branch, head, and landing status. A refusal records its reason with zero freed
 bytes. If history cannot be written, poo warns on stderr and notes the error
-on the affected item in the run snapshot. Audit counts each such note across
-all run statuses. Audit counts refusals by reason and
+on the affected item in the run snapshot. `history-error` counts one per
+snapshot item with that note, including in running and interrupted runs. Run
+status counts such as `running` and `unfinished` are per snapshot. Audit counts refusals by reason and
 lists paths that failed in at least two recorded runs. Use `poo history --all` to include refusals in history
 or `poo history --status refused` to list only refusals.
 
-The run snapshot saves Git recovery details before poo updates the backup
-index or appends to history. Its item-level `recovery` object gives the
-repository, a recovery note, and the stash OID or message or the rescue branch.
-Stash records with only a label remain unverified and are kept during pruning.
+Before asking Git to save a stash, poo saves its unique message and any
+planned rescue branch name to the run snapshot. If the save fails, poo
+refuses to stash. The snapshot adds the stash OID and recovery note before
+poo updates the backup index or appends to history. A rescue branch record
+includes the commit it was created at. Audit text prints recovery details
+for each item in the displayed runs. Older stash or rescue records without
+a verified commit remain unverifiable. Backup pruning keeps Git records
+when the repository cannot be accessed.
 
 Scheduled, hook, command-line, MCP, and terminal UI cleans save their selected items in
 `runs/<timestamp>-<actor>.json` before deleting them. The run snapshot records

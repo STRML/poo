@@ -119,7 +119,7 @@ fn ignored_data_is_backed_up_or_keeps_the_worktree() {
     let notes = res.results[0].notes.join("\n");
     assert!(notes.contains("of ignored data") && notes.contains("runs/"), "{}", notes);
     assert!(!a.exists());
-    let backups = poo::backup::list();
+    let backups = poo::backup::list().unwrap();
     let saved = Path::new(backups[0].path.as_deref().unwrap());
     assert!(saved.join("runs/deep/trace.bin").is_file());
     assert_eq!(std::fs::read_to_string(saved.join("notes/tasks.md")).unwrap(), "todo\n");
@@ -148,11 +148,11 @@ fn ignored_data_is_backed_up_or_keeps_the_worktree() {
     assert!(!ic.risks.iter().any(|r| r.tag == "ignored-data"), "{:?}", ic.risks);
     assert!(!poo::config::BackupConfig::default().ignored_data, "opt-in");
     let off = CleanOptions { mode: RiskLevel::Force, ..Default::default() };
-    let before = poo::backup::list().len();
+    let before = poo::backup::list().unwrap().len();
     let res = clean(&[ic], &cat, &off);
     assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
     assert!(res.results[0].notes.iter().any(|n| n.starts_with("erased") && n.contains("notes/") && n.contains("backup.ignored_data")), "{:?}", res.results[0].notes);
-    assert_eq!(poo::backup::list().len(), before);
+    assert_eq!(poo::backup::list().unwrap().len(), before);
     assert!(!c.exists());
 
     let _ = std::fs::remove_dir_all(&base);

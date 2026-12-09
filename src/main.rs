@@ -1175,8 +1175,8 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
         let procs_list = poo::procs::list();
         let st = render::Style::new();
         let mut risky = 0;
-        for i in &items {
-            match clean::admit(i, &ctx.cat, &opts, &procs_list) {
+        for (i, admission) in items.iter().zip(clean::admit_items(&items, &ctx.cat, &opts, &procs_list)) {
+            match admission {
                 Ok(w) if !w.is_empty() => {
                     risky += 1;
                     eprintln!("{} {}", st.bold("⚠"), i.name);
@@ -2541,7 +2541,7 @@ fn backups_cmd(ctx: &Ctx, out: &Out, cmd: BackupsCmd) -> R {
     use poo::backup;
     match cmd {
         BackupsCmd::Ls => {
-            let list = backup::list();
+            let list = backup::list()?;
             let total = backup::total_bytes(&list);
             if out.json {
                 emit(out, &json!({"backups": list, "total_bytes": total, "dir": backup::dir(), "budget_bytes": ctx.cfg.backup.max_backup_bytes, "auto_prune_days": ctx.cfg.backup.auto_prune_days}));
@@ -2570,7 +2570,7 @@ fn backups_cmd(ctx: &Ctx, out: &Out, cmd: BackupsCmd) -> R {
             }
             let _lock = backup::lock_mutation(dry_run)
                 .map_err(|busy| CliError::new("busy", 9, busy.message()))?;
-            let r = backup::prune(&ids, days, false, dry_run);
+            let r = backup::prune(&ids, days, false, dry_run)?;
             if out.json {
                 emit(out, &serde_json::to_value(&r).unwrap_or_default());
             } else {
@@ -2583,7 +2583,7 @@ fn backups_cmd(ctx: &Ctx, out: &Out, cmd: BackupsCmd) -> R {
         }
         BackupsCmd::Restore { id, to, yes } => {
             // An unknown id fails before asking for --yes.
-            if !backup::list().iter().any(|b| b.id == id) {
+            if !backup::list()?.iter().any(|b| b.id == id) {
                 return Err(CliError::new("not_found", 3, format!("no backup `{}`", id)).hint("ids come from `poo backups`"));
             }
             if !yes && !is_tty(0) {
@@ -2600,7 +2600,7 @@ fn backups_cmd(ctx: &Ctx, out: &Out, cmd: BackupsCmd) -> R {
         BackupsCmd::Enforce => {
             let _lock = backup::lock_mutation(false)
                 .map_err(|busy| CliError::new("busy", 9, busy.message()))?;
-            let r = backup::enforce(&ctx.cfg.backup);
+            let r = backup::enforce(&ctx.cfg.backup)?;
             if out.json {
                 emit(out, &serde_json::to_value(&r).unwrap_or_default());
             } else {

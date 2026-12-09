@@ -837,7 +837,7 @@ fn audit_marks_an_unreadable_repository_unverifiable() {
     let report = output_json(&out);
     let item = &report["items"][0];
     assert_eq!(item["verdict"], "unverifiable", "{item}");
-    assert!(check(item, "head")["note"].is_string(), "{item}");
+    assert!(check(item, "repo")["note"].is_string(), "{item}");
     assert!(report["summary"]["counts"]["repo-missing"].is_null(), "{report}");
 }
 

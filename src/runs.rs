@@ -25,6 +25,8 @@ pub(crate) struct WorktreeRecovery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) rescue_branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rescue_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) stash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) stash_message: Option<String>,
@@ -33,11 +35,11 @@ pub(crate) struct WorktreeRecovery {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Recovery {
+pub(crate) struct Recovery {
     #[serde(flatten)]
     worktree: WorktreeRecovery,
-    repo: String,
-    note: String,
+    pub(crate) repo: String,
+    pub(crate) note: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -55,7 +57,7 @@ pub(crate) struct RunItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    recovery: Option<Recovery>,
+    pub(crate) recovery: Option<Recovery>,
 }
 
 impl RunItem {
@@ -113,8 +115,10 @@ pub(crate) struct ItemRecorder<'a> {
 }
 
 impl ItemRecorder<'_> {
-    pub(crate) fn save_recovery(&mut self, worktree: &WorktreeRecovery, repo: &str, note: &str) {
-        let Some((_, run)) = &mut self.recorder.run else { return };
+    pub(crate) fn save_recovery(&mut self, worktree: &WorktreeRecovery, repo: &str, note: &str) -> Result<(), String> {
+        let Some((_, run)) = &mut self.recorder.run else {
+            return self.recorder.warning.clone().map_or(Ok(()), Err);
+        };
         let item = &mut run.items[self.index];
         let recovery = item.recovery.get_or_insert_with(|| Recovery {
             worktree: WorktreeRecovery::default(),
@@ -126,7 +130,7 @@ impl ItemRecorder<'_> {
             recovery.note.push('\n');
         }
         recovery.note.push_str(note);
-        self.recorder.save(true);
+        self.recorder.save(true)
     }
 }
 
@@ -188,7 +192,7 @@ impl Recorder {
             match lock.map_or(Ok(()), |lock| lock.set_snapshot(&name)) {
                 Ok(()) => {
                     recorder.run = Some((name, snapshot));
-                    recorder.save(true);
+                    let _ = recorder.save(true);
                 }
                 Err(error) => {
                     recorder.warning = Some(format!("snapshot unwritable: could not write run lock note: {error}"));
@@ -227,7 +231,7 @@ impl Recorder {
             item.freed_bytes = Some(freed_bytes);
             item.note = note;
             if self.last_saved.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
-                self.save(false);
+                let _ = self.save(false);
             }
         }
     }
@@ -253,20 +257,23 @@ impl Recorder {
             run.finished_at = Some(crate::util::now());
             run.free_after = Some(free_after);
             run.totals = Some(totals);
-            self.save(true);
+            let _ = self.save(true);
         }
     }
 
-    fn save(&mut self, durable: bool) {
+    fn save(&mut self, durable: bool) -> Result<(), String> {
         if let Some((name, run)) = &self.run {
             match write(name, run, durable) {
                 Ok(()) => self.last_saved = Some(Instant::now()),
                 Err(error) => {
                     self.last_saved = None;
-                    self.warning = Some(format!("snapshot unwritable: {error}"));
+                    let warning = format!("snapshot unwritable: {error}");
+                    self.warning = Some(warning.clone());
+                    return Err(warning);
                 }
             }
         }
+        Ok(())
     }
 }
 

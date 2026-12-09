@@ -45,7 +45,7 @@ exec /usr/bin/git "$@"
     assert_eq!(s.git(&wt, &["log", "-1", "--format=%s"]), "late commit");
     let log = std::fs::read_to_string(s.state.join("hooks.log")).unwrap();
     assert!(log.contains("1 commits on no remote"), "{log}");
-    assert!(s.history().is_empty());
+    assert_hook_refused_artifact(&s, &build);
 }
 
 #[test]
@@ -62,7 +62,14 @@ fn always_hook_keeps_artifacts_inside_unpushed_worktrees() {
     let out = done_hook(&s, &wt).output().unwrap();
     assert!(out.status.success(), "{}", audit_support::describe(&out));
     assert!(build.exists(), "hook removed a build inside the unpushed worktree");
-    assert!(s.history().is_empty());
+    assert_hook_refused_artifact(&s, &build);
+}
+
+fn assert_hook_refused_artifact(s: &audit_support::Sandbox, path: &std::path::Path) {
+    let rows = s.history();
+    let row = rows.iter().find(|row| row["path"] == serde_json::json!(path)).unwrap();
+    assert_eq!(row["status"], "refused", "{row}");
+    assert!(row["reason"].as_str().unwrap().contains("commits on no remote"), "{row}");
 }
 
 #[test]

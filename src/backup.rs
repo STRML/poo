@@ -4,9 +4,9 @@
 
 use crate::config::state_dir;
 use crate::util::{now, short_hash, tilde};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,16 +82,16 @@ pub fn new_folder(label: &str) -> std::io::Result<PathBuf> {
 
 /// Applies the age limit and the size budget from config. Stashes and branches are only
 /// pruned by age, and only when `auto_prune_git` is on.
-pub fn enforce(cfg: &crate::config::BackupConfig) -> PruneResult {
+pub fn enforce(cfg: &crate::config::BackupConfig) -> Result<PruneResult> {
     let mut res = PruneResult { pruned: vec![], failed: vec![], freed_bytes: 0, dry_run: false };
     if cfg.auto_prune_days > 0 {
-        let r = prune(&[], Some(cfg.auto_prune_days), !cfg.auto_prune_git, false);
+        let r = prune(&[], Some(cfg.auto_prune_days), !cfg.auto_prune_git, false)?;
         res.pruned.extend(r.pruned);
         res.failed.extend(r.failed);
         res.freed_bytes += r.freed_bytes;
     }
     if cfg.max_backup_bytes > 0 {
-        let mut files: Vec<Backup> = read_all().into_iter().filter(|b| b.kind == "files").collect();
+        let mut files: Vec<Backup> = read_all()?.into_iter().filter(|b| b.kind == "files").collect();
         files.sort_by_key(|b| b.at);
         let mut total: u64 = files.iter().map(|b| b.bytes).sum();
         let mut drop = vec![];
@@ -103,13 +103,13 @@ pub fn enforce(cfg: &crate::config::BackupConfig) -> PruneResult {
             drop.push(b.id.clone());
         }
         if !drop.is_empty() {
-            let r = prune(&drop, None, true, false);
+            let r = prune(&drop, None, true, false)?;
             res.pruned.extend(r.pruned);
             res.failed.extend(r.failed);
             res.freed_bytes += r.freed_bytes;
         }
     }
-    res
+    Ok(res)
 }
 
 pub fn total_bytes(list: &[Backup]) -> u64 {
@@ -132,11 +132,17 @@ pub fn record(mut b: Backup) -> Result<Backup> {
     Ok(b)
 }
 
-fn read_all() -> Vec<Backup> {
-    std::fs::read_to_string(index_path())
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
+fn read_all() -> Result<Vec<Backup>> {
+    let index = index_path();
+    let text = match std::fs::read_to_string(&index) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+            && std::fs::symlink_metadata(&index).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => return Ok(vec![]),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", index.display())),
+    };
+    text.lines().enumerate().filter(|(_, line)| !line.trim().is_empty())
+        .map(|(n, line)| serde_json::from_str(line)
+            .with_context(|| format!("reading {} line {}", index.display(), n + 1)))
         .collect()
 }
 
@@ -159,26 +165,30 @@ fn git(dir: &str, args: &[&str]) -> Option<String> {
 }
 
 fn find_stash(b: &Backup) -> Option<Option<crate::providers::git::StashEntry>> {
-    crate::providers::git::stash_by_oid(Path::new(b.repo.as_deref()?), b.oid.as_deref()?)
+    crate::providers::git::stash_by_oid(available_repo(b)?, b.oid.as_deref()?)
 }
 
 fn rescue_presence(b: &Backup) -> Option<bool> {
+    crate::audit::rescue_presence(available_repo(b)?, b.r#ref.as_deref()?, b.oid.as_deref())
+}
+
+fn available_repo(b: &Backup) -> Option<&Path> {
     let repo = Path::new(b.repo.as_deref()?);
-    crate::audit::rescue_presence(repo, b.r#ref.as_deref()?, b.oid.as_deref())
+    matches!(crate::audit::repo_state(repo), crate::audit::Lookup::Present(())).then_some(repo)
 }
 
 fn exists(b: &Backup) -> Option<bool> {
-    Some(match b.kind.as_str() {
-        "files" => b.path.as_deref().map_or(false, |p| Path::new(p).exists()),
-        "stash" => find_stash(b)?.is_some(),
-        "branch" => rescue_presence(b)?,
-        _ => false,
-    })
+    match b.kind.as_str() {
+        "files" => Path::new(b.path.as_deref()?).try_exists().ok(),
+        "stash" => Some(find_stash(b)?.is_some()),
+        "branch" => rescue_presence(b),
+        _ => None,
+    }
 }
 
 /// Recorded backups that exist or could not be checked, newest first.
-pub fn list() -> Vec<Backup> {
-    let mut v: Vec<Backup> = read_all()
+pub fn list() -> Result<Vec<Backup>> {
+    let mut v: Vec<Backup> = read_all()?
         .into_iter()
         .map(|mut b| {
             let presence = exists(&b);
@@ -189,7 +199,7 @@ pub fn list() -> Vec<Backup> {
         .filter(|b| b.exists || b.unverified)
         .collect();
     v.sort_by(|a, b| b.at.cmp(&a.at));
-    v
+    Ok(v)
 }
 
 fn remove(b: &Backup) -> Result<()> {
@@ -241,12 +251,12 @@ pub struct PruneResult {
 
 /// Prunes backups by id, or every backup older than `older_than_days` (files kind only when
 /// `files_only`, which automatic pruning uses so stashes and branches stay until a person acts).
-pub fn prune(ids: &[String], older_than_days: Option<u32>, files_only: bool, dry_run: bool) -> PruneResult {
+pub fn prune(ids: &[String], older_than_days: Option<u32>, files_only: bool, dry_run: bool) -> Result<PruneResult> {
     let dry_run = dry_run || crate::clean::read_only();
-    let all = read_all();
+    let all = read_all()?;
     let cutoff = older_than_days.map(|d| now() - d as i64 * 86400);
     let selected = |b: &Backup| {
-        (ids.contains(&b.id) || cutoff.map_or(false, |c| b.at < c)) && (!files_only || b.kind == "files")
+        (ids.contains(&b.id) || cutoff.is_some_and(|c| b.at < c)) && (!files_only || b.kind == "files")
     };
     let mut res = PruneResult { pruned: vec![], failed: vec![], freed_bytes: 0, dry_run };
     let mut keep = vec![];
@@ -256,7 +266,7 @@ pub fn prune(ids: &[String], older_than_days: Option<u32>, files_only: bool, dry
             continue;
         }
         if dry_run {
-            if matches!(b.kind.as_str(), "stash" | "branch") && exists(&b).is_none() {
+            if exists(&b).is_none() {
                 res.failed.push((b.id.clone(), format!("could not verify {} backup identity", b.kind)));
                 keep.push(b);
                 continue;
@@ -282,16 +292,16 @@ pub fn prune(ids: &[String], older_than_days: Option<u32>, files_only: bool, dry
             }
         }
     }
-    if !dry_run {
-        let _ = write_all(&keep);
+    if !dry_run && !res.pruned.is_empty() {
+        write_all(&keep).with_context(|| format!("updating {}", index_path().display()))?;
     }
-    res
+    Ok(res)
 }
 
 /// Copies a files backup back into its source folder, or into `to` (an existing folder, such
 /// as the worktree recreated elsewhere), without overwriting anything.
 pub fn restore(id: &str, to: Option<&Path>) -> Result<(String, u64)> {
-    let b = read_all().into_iter().find(|b| b.id == id).ok_or_else(|| anyhow!("no backup `{}`", id))?;
+    let b = read_all()?.into_iter().find(|b| b.id == id).ok_or_else(|| anyhow!("no backup `{}`", id))?;
     if to.is_some() && b.kind != "files" {
         bail!("--to only applies to file backups; backup `{}` is a {}", id, b.kind);
     }

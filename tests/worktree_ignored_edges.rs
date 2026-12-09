@@ -127,7 +127,7 @@ fn ignored_data_edges_keep_or_back_up_the_data() {
     let res = clean(&[is], &cat, &force);
     assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
     assert!(!small.exists());
-    let backup = poo::backup::list().into_iter().find(|b| b.source == small.to_string_lossy()).expect("a backup of wt-small");
+    let backup = poo::backup::list().unwrap().into_iter().find(|b| b.source == small.to_string_lossy()).expect("a backup of wt-small");
     let saved = Path::new(backup.path.as_deref().unwrap());
     assert_eq!(std::fs::metadata(saved.join("game.sav")).unwrap().len(), 100_000);
 
@@ -164,7 +164,7 @@ fn ignored_data_edges_keep_or_back_up_the_data() {
     let res = clean(&[inn], &cat, &force);
     assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
     assert!(!nested.exists());
-    let backup = poo::backup::list().into_iter().find(|b| b.source == nested.to_string_lossy()).expect("a backup of wt-nested");
+    let backup = poo::backup::list().unwrap().into_iter().find(|b| b.source == nested.to_string_lossy()).expect("a backup of wt-nested");
     assert!(Path::new(backup.path.as_deref().unwrap()).join("vendor/lib/experiment/run.dat").is_file());
 
     // 4. Over the budget: the messages name every folder that goes, not only the first.
@@ -193,12 +193,12 @@ fn ignored_data_edges_keep_or_back_up_the_data() {
     assert!(!ip.risks.iter().any(|r| r.tag == "ignored-data"), "{:?}", ip.risks);
     let shown = ip.safeguards.iter().find(|s| s.starts_with("Erases")).unwrap_or_else(|| panic!("{:?}", ip.safeguards));
     assert!(shown.contains("notes/") && shown.contains("scratch/"), "{}", shown);
-    let before = poo::backup::list().len();
+    let before = poo::backup::list().unwrap().len();
     let res = clean(&[ip], &cat, &CleanOptions { mode: RiskLevel::Force, backup: off.backup.clone(), ..Default::default() });
     assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
     let note = res.results[0].notes.iter().find(|n| n.starts_with("erased")).unwrap_or_else(|| panic!("{:?}", res.results[0].notes));
     assert!(note.contains("notes/") && note.contains("backup.ignored_data"), "{}", note);
-    assert_eq!(poo::backup::list().len(), before);
+    assert_eq!(poo::backup::list().unwrap().len(), before);
     assert!(!plain.exists());
 
     let _ = std::fs::remove_dir_all(&base);
