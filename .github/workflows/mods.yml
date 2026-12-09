@@ -25,11 +25,17 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0  # as in ci.yml: part of the cache key
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
+      # ci's linux cache from main (same shared key and CARGO_* env); never saved from here.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux
+          save-if: false
       - name: core mod loads
         run: cargo run --quiet -- mods validate --text
       - name: safety lint and fixtures (new rules since the base branch)

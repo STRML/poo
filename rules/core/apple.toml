@@ -60,8 +60,10 @@ children_none = [".git", "*.xcodeproj", "*.xcworkspace", "Package.swift"]
 cost = "rebuild"
 rebuild = "xcodebuild -derivedDataPath <path>"
 warm_days = 14
-description = "DerivedData created with -derivedDataPath inside a project or worktree (build/DerivedData, .dd, build/dd...)."
+description = "DerivedData created with -derivedDataPath: inside a project or worktree (build/DerivedData, .dd, build/dd...), in a tool cache under ~/.cache, or in $TMPDIR."
 recommend = "Ask agents to keep every -derivedDataPath under one build/ folder per worktree so cleanup is one path."
+# info.plist (or the PIF cache) names the project it was built from: orphaned once that is gone.
+params.workspace = "xcode"
 
 [[rule]]
 id = "xcode.module-cache"
@@ -452,7 +454,7 @@ provider = "simulator-devices"
 tags = ["xcode", "simulator"]
 stacks = ["xcode"]
 cost = "rebuild"
-rebuild = "Create a new simulator; app data and installs in it are lost"
+rebuild = "a new device from Xcode or simctl create; its apps and data do not come back"
 warm_days = 30
 description = "Each simulator device with its installed apps and data. Unavailable ones (runtime removed) are junk."
 recommend = "Delete simulators for runtimes you no longer target and devices never booted."
@@ -468,7 +470,7 @@ tags = ["xcode", "simulator", "sdk"]
 stacks = ["xcode"]
 cost = "redownload"
 tier = "review"
-rebuild = "xcodebuild -downloadPlatform iOS"
+rebuild = "xcodebuild -downloadPlatform iOS, or Xcode > Settings > Components"
 description = "Installed simulator OS images (5-10 GB each). A long download to get back, so poo only removes the ones you pick."
 recommend = "Keep the runtime you test on; old betas and duplicate builds can go."
 

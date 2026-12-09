@@ -74,7 +74,7 @@ enum LoginItem {
         }
     }
 
-    static let approvalHint = "Allow Poo in System Settings › General › Login Items."
+    static let approvalHint = String(localized: "Allow Poo in System Settings › General › Login Items.")
 
     static func openSettings() { SMAppService.openSystemSettingsLoginItems() }
 
@@ -83,7 +83,7 @@ enum LoginItem {
 
     /// Turns it on or off, then writes `app.open_at_login` as macOS has it. Returns what went wrong.
     static func set(_ on: Bool) async -> String? {
-        guard Onboarding.isBundled else { return "Available when Poo runs from Applications." }
+        guard Onboarding.isBundled else { return String(localized: "Available when Poo runs from Applications.") }
         var failure: String?
         do {
             if on { try SMAppService.mainApp.register() } else { try await SMAppService.mainApp.unregister() }

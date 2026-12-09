@@ -17,10 +17,10 @@ struct MenubarSettings: Codable, Equatable {
         var id: String { rawValue }
         var label: String {
             switch self {
-            case .icon: return "Icon"
-            case .free: return "Free space"
-            case .not_in_use: return "Not in use"
-            case .percent_free: return "Percent free"
+            case .icon: return String(localized: "Icon")
+            case .free: return String(localized: "Free space")
+            case .not_in_use: return String(localized: "Not in use")
+            case .percent_free: return String(localized: "Percent free")
             }
         }
     }
@@ -30,12 +30,12 @@ struct MenubarSettings: Codable, Equatable {
         var id: String { rawValue }
         var label: String {
             switch self {
-            case .health: return "Growth today"
-            case .disk: return "Disk bar"
-            case .areas: return "Clean button and areas"
-            case .buckets: return "Buckets with Clean buttons"
-            case .freed: return "Freed this week"
-            case .schedules: return "Next auto-clean"
+            case .health: return String(localized: "Growth today")
+            case .disk: return String(localized: "Disk bar")
+            case .areas: return String(localized: "Clean button and areas")
+            case .buckets: return String(localized: "Buckets with Clean buttons")
+            case .freed: return String(localized: "Freed this week")
+            case .schedules: return String(localized: "Next auto-clean")
             }
         }
     }
@@ -94,7 +94,7 @@ struct MenubarSettings: Codable, Equatable {
             case .percent_free:
                 let pct = r.disk.total > 0 ? Double(r.disk.free) / Double(r.disk.total) * 100 : 0
                 out.append("\(Int(pct.rounded()))%")
-            case .not_in_use: out.append(r.notInUseBytes > 0 ? "\(Fmt.bytes(r.notInUseBytes)) to free" : "")
+            case .not_in_use: out.append(r.notInUseBytes > 0 ? String(localized: "\(Fmt.bytes(r.notInUseBytes)) to free") : "")
             }
         }
         return out.filter { !$0.isEmpty }.joined(separator: " · ")

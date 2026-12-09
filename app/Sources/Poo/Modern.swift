@@ -67,10 +67,10 @@ struct FreshSubtitle: ViewModifier {
     private var text: String {
         var parts = base.isEmpty ? [] : [base]
         if store.refreshing {
-            parts.append("Updating…")
+            parts.append(String(localized: "Updating…"))
         } else if let r = store.report {
             let s = max(0, Int(now.timeIntervalSince(r.scannedAt)))
-            parts.append(s < 60 ? "Updated just now" : "Updated \(FreshnessLabel.age(r.scannedAt, now: now))")
+            parts.append(s < 60 ? String(localized: "Updated just now") : String(localized: "Updated \(FreshnessLabel.age(r.scannedAt, now: now))"))
         }
         return parts.joined(separator: " · ")
     }

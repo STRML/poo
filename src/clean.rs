@@ -37,6 +37,8 @@ pub struct CleanOptions {
     pub unattended: bool,
     /// `scan.hot_minutes`: a worktree with git activity this recent is in use.
     pub hot_minutes: u64,
+    /// The user's configured roots on external volumes (`safe_configured_roots`).
+    pub allowed_roots: Vec<PathBuf>,
 }
 
 impl Default for CleanOptions {
@@ -52,6 +54,7 @@ impl Default for CleanOptions {
             safety: Default::default(),
             unattended: false,
             hot_minutes: 60,
+            allowed_roots: vec![],
         }
     }
 }
@@ -70,6 +73,7 @@ impl CleanOptions {
             safety: std::sync::Arc::new(crate::safety::Safety::new(&cfg.safety)),
             unattended: false,
             hot_minutes: cfg.scan.hot_minutes as u64,
+            allowed_roots: safe_configured_roots(&cfg.roots),
         }
     }
 }
@@ -273,17 +277,66 @@ pub fn report_only_message(item: &Item) -> String {
     }
 }
 
+/// Whether `canon`, a canonical path on device `dev`, lies inside a mounted volume other than
+/// the boot disk: `/Volumes/<name>/<folder>...` (exact case) on a device that is none of
+/// `boot_devs`. `/Volumes/Macintosh HD` links to `/`, so it canonicalizes away and fails here.
+pub fn on_external_volume(canon: &Path, dev: u64, boot_devs: &[u64]) -> bool {
+    use std::path::Component::{Normal, ParentDir, RootDir};
+    let c: Vec<_> = canon.components().collect();
+    c.len() >= 4
+        && c[0] == RootDir
+        && c[1] == Normal(OsStr::new("Volumes"))
+        && c[2..].iter().all(|x| matches!(x, Normal(_)))
+        && !c.contains(&ParentDir)
+        && !boot_devs.contains(&dev)
+}
+
+/// The user's own `config.roots` that sit on an external volume (see `on_external_volume`),
+/// canonicalized: the single place outside home and temp that standard mode cleans in. Only
+/// pass the config file's roots, never mod or detected ones. Computed once per scan, plan or
+/// clean, never per item. Other systems get none.
+pub fn safe_configured_roots(roots: &[String]) -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // The sealed system volume and its data volume both count as the boot disk.
+        let boot: Vec<u64> = ["/", "/System/Volumes/Data"].iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.dev()).collect();
+        if boot.is_empty() {
+            return vec![];
+        }
+        let lower = |x: &Path| PathBuf::from(x.to_string_lossy().to_lowercase());
+        let hl = lower(&home());
+        roots
+            .iter()
+            .filter_map(|raw| {
+                let canon = std::fs::canonicalize(expand(raw)).ok()?;
+                let md = std::fs::metadata(&canon).ok()?;
+                let cl = lower(&canon);
+                // A home on an external disk is governed by the home checks, not this.
+                let near_home = hl.starts_with(&cl) || cl.starts_with(&hl);
+                (md.is_dir() && !near_home && on_external_volume(&canon, md.dev(), &boot)).then_some(canon)
+            })
+            .collect()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = roots;
+        vec![]
+    }
+}
+
 /// The floor. In danger mode a few checks loosen; the rest always hold.
 pub fn floor_check(item: &Item, rule_kind: Option<RuleKind>, rule_system: bool, mode: RiskLevel) -> Result<Vec<String>, String> {
-    floor_check_inner(item, rule_kind, rule_system, false, mode)
+    floor_check_inner(item, rule_kind, rule_system, false, mode, &[])
 }
 
-/// The floor for an item and the rule that found it (what `clean` uses).
-pub fn floor_check_rule(item: &Item, rule: Option<&crate::catalog::Rule>, mode: RiskLevel) -> Result<Vec<String>, String> {
-    floor_check_inner(item, rule.map(|r| r.kind), rule.map_or(false, |r| r.system), bundle_exception(item, rule), mode)
+/// The floor for an item and the rule that found it (what `clean` uses). `allowed_roots` must
+/// come from `safe_configured_roots`.
+pub fn floor_check_rule(item: &Item, rule: Option<&crate::catalog::Rule>, mode: RiskLevel, allowed_roots: &[PathBuf]) -> Result<Vec<String>, String> {
+    floor_check_inner(item, rule.map(|r| r.kind), rule.map_or(false, |r| r.system), bundle_exception(item, rule), mode, allowed_roots)
 }
 
-fn floor_check_inner(item: &Item, rule_kind: Option<RuleKind>, rule_system: bool, in_bundle_ok: bool, mode: RiskLevel) -> Result<Vec<String>, String> {
+fn floor_check_inner(item: &Item, rule_kind: Option<RuleKind>, rule_system: bool, in_bundle_ok: bool, mode: RiskLevel, allowed_roots: &[PathBuf]) -> Result<Vec<String>, String> {
     let mut warnings = vec![];
     let only_under = clean_only_under().transpose()?;
     if only_under.is_some() && item.path.contains("://") {
@@ -333,7 +386,18 @@ fn floor_check_inner(item: &Item, rule_kind: Option<RuleKind>, rule_system: bool
     let user_cache = crate::util::darwin_user_cache_dir().and_then(|c| std::fs::canonicalize(c).ok());
     let inside_tmp = (p.starts_with(&tmp) && p != tmp) || user_cache.as_ref().map_or(false, |c| p.starts_with(c) && &p != c);
     if !(inside_home || inside_tmp || rule_system) {
-        if mode < RiskLevel::Danger {
+        // The one exception: inside a root the user configured on an external volume
+        // (`safe_configured_roots`), standard mode cleans as it does in home. Only an exact
+        // prefix allows; the depth refusal, like every refusal, compares lowercased.
+        let depth_under = |r: &PathBuf| pl.strip_prefix(lower(r)).ok().map(|rel| rel.components().count());
+        if allowed_roots.iter().any(|r| depth_under(r).map_or(false, |d| d < 2)) {
+            return Err("too close to a configured dev root".into());
+        }
+        let in_root = allowed_roots.iter().any(|r| p.starts_with(r));
+        if !in_root && mode < RiskLevel::Danger {
+            if p.starts_with("/Volumes") {
+                return Err("on an external volume, outside your roots (add the folder that holds it with `poo roots add`, or pass --dangerously-include-protected)".into());
+            }
             return Err("outside your home and temp folders (needs --dangerously-include-protected)".into());
         }
         let ps = p.to_string_lossy();
@@ -345,7 +409,9 @@ fn floor_check_inner(item: &Item, rule_kind: Option<RuleKind>, rule_system: bool
         {
             return Err("a system folder poo never deletes".into());
         }
-        warnings.push(format!("outside your home folder: {}", ps));
+        if !in_root {
+            warnings.push(format!("outside your home folder: {}", ps));
+        }
     }
     if inside_home || pl.starts_with(&hl) {
         let depth = pl.strip_prefix(&hl).map(|r| r.components().count()).unwrap_or(0);
@@ -391,12 +457,17 @@ fn floor_check_inner(item: &Item, rule_kind: Option<RuleKind>, rule_system: bool
 }
 
 /// Re-checks that an artifact still looks like what its rule describes.
-fn still_matches(item: &Item, cat: &Catalog, prechecked_ignored: Option<&std::collections::HashSet<String>>) -> Result<(), String> {
+fn still_matches(item: &Item, cat: &Catalog) -> Result<(), String> {
     let Some(rule) = cat.rule(&item.rule) else {
         return Err(format!("rule `{}` no longer exists", item.rule));
     };
     if !rule.enabled {
         return Err(format!("rule `{}` is disabled", item.rule));
+    }
+    // Known only from a hint: still declared, still untracked, still no checkout inside.
+    if rule.provider.as_deref() == Some("hints") {
+        crate::hints::still_declared(Path::new(&item.path), item.project.as_deref().map(Path::new))
+            .map_err(|e| format!("its hint no longer holds: {}", e))?;
     }
     if rule.kind == RuleKind::Artifact {
         let p = Path::new(&item.path);
@@ -408,14 +479,11 @@ fn still_matches(item: &Item, cat: &Catalog, prechecked_ignored: Option<&std::co
             return Err("no longer matches its rule".into());
         }
         if rule.ignored {
-            let ok = match prechecked_ignored {
-                Some(set) => set.contains(&item.path),
-                None => std::process::Command::new("git")
-                    .args(["--no-optional-locks", "-C", &parent.to_string_lossy(), "check-ignore", "-q", &item.path])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false),
-            };
+            let ok = std::process::Command::new("git")
+                .args(["--no-optional-locks", "-C", &parent.to_string_lossy(), "check-ignore", "-q", &item.path])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
             if !ok {
                 return Err("git no longer ignores it".into());
             }
@@ -441,6 +509,12 @@ fn run_guards(item: &Item, cat: &Catalog, procs_list: &[Proc]) -> Result<(), Str
     });
     if let Some(p) = build {
         return Err(format!("{} (pid {}) is building in {}", p.tool, p.pid, tilde(scope)));
+    }
+    // A process the folder's own hint says uses it, still running under that name.
+    if let Some(h) = crate::hints::artifact_hint(path, &crate::hints::registry()) {
+        if let Some(p) = h.pid.and_then(|pid| crate::hints::alive(procs_list, pid, h.process.as_deref())) {
+            return Err(format!("{} (pid {}) is using it, says its hint", p.name, p.pid));
+        }
     }
     for g in &cat.guards {
         match g.kind.as_str() {
@@ -679,7 +753,7 @@ fn unreachable_head(item: &Item) -> Result<Option<String>, String> {
 /// What a worktree holds now that removing it would lose for good, whatever the report said:
 /// checkouts inside it (a clone in vendor/, an agent's worktree, a submodule) go with it, and
 /// poo cannot stash or rescue their work. Refused below danger mode; warnings in it.
-fn worktree_admit(item: &Item, opts: &CleanOptions, procs_list: &[Proc]) -> Result<Vec<String>, String> {
+fn worktree_admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &[Proc]) -> Result<Vec<String>, String> {
     let mode = opts.mode;
     let mut warnings = vec![];
     // In use since the scan: an agent, editor or shell opened in it, or a commit, checkout
@@ -701,7 +775,8 @@ fn worktree_admit(item: &Item, opts: &CleanOptions, procs_list: &[Proc]) -> Resu
         }
         warnings.push(format!("recent: {}", e));
     }
-    if unreachable_head(item)?.is_some() && !opts.backup.rescue_branches {
+    // With rescue branches on, the removal itself asks (right before it removes) and saves them.
+    if !opts.backup.rescue_branches && unreachable_head(item)?.is_some() {
         if mode < RiskLevel::Danger {
             return Err("detached commits on no branch, and backup.rescue_branches is off (needs --dangerously-include-protected, which loses them)".into());
         }
@@ -721,12 +796,25 @@ fn worktree_admit(item: &Item, opts: &CleanOptions, procs_list: &[Proc]) -> Resu
         }
         Err(e) => warnings.push(format!("nested-checkout: could not check for checkouts inside it ({})", e)),
     }
+    // Ignored data no rule explains that the backup cannot take (backup.ignored_data on):
+    // more than fits, or something poo cannot read.
+    if opts.backup.ignored_data {
+        let listing = git::ignored_listing(wt).ok_or("could not list ignored files for backup")?;
+        let ex = crate::ignored::Explainer::new(cat);
+        let (_, data) = crate::ignored::worktree(wt, &listing, &opts.backup, true, &|p: &Path| ex.explains(p))?;
+        if let Some(e) = data.refusal(&opts.backup) {
+            if mode < RiskLevel::Danger {
+                return Err(format!("{} (needs --dangerously-include-protected, which erases them)", e));
+            }
+            warnings.push(format!("ignored-data: erases {}", e.trim_start_matches("holds ")));
+        }
+    }
     Ok(warnings)
 }
 
 /// Removes a linked worktree while keeping everything recoverable. Returns whether part of it
 /// is still being erased in the background.
-fn remove_worktree(item: &Item, opts: &CleanOptions, notes: &mut Vec<String>) -> Result<bool, String> {
+fn remove_worktree(item: &Item, cat: &Catalog, opts: &CleanOptions, notes: &mut Vec<String>) -> Result<bool, String> {
     let mode = opts.mode;
     let cfgb = &opts.backup;
     let repo = item.repo.clone().ok_or("worktree has no repo")?;
@@ -738,41 +826,72 @@ fn remove_worktree(item: &Item, opts: &CleanOptions, notes: &mut Vec<String>) ->
     } else {
         label
     };
-    let artifacts = worktree_artifacts(item);
-    // 1 & 2 (pre-check): list ignored files+dirs once and check dirty state in parallel.
-    let (ignored_res, dirty_res) = rayon::join(
-        || git::ignored_entries(wt, cfgb.config_files.then_some(cfgb.max_file_bytes)),
-        || git::dirty_state(wt, &artifacts),
-    );
-    let (small, ignored_dirs) = ignored_res?;
-    // 1. Copy small ignored files (.env, Local.xcconfig...) that removal would delete.
-    if cfgb.config_files && !small.is_empty() {
-        let dest = crate::backup::new_folder(&label).map_err(|e| format!("could not create worktree backup: {}", e))?;
-        let total = copy_ignored_files(wt, &dest, &small, cfgb.max_total_bytes).map_err(|e| {
-            let _ = std::fs::remove_dir_all(&dest);
-            format!("could not back up ignored files: {}", e)
-        })?;
-        let copied = small.len() as u64;
-        let b = crate::backup::record(crate::backup::Backup {
-            id: String::new(),
-            at: now(),
-            kind: "files".into(),
-            label: label.clone(),
-            source: item.path.clone(),
-            item: Some(item.id.clone()),
-            path: Some(dest.to_string_lossy().to_string()),
-            repo: Some(repo.clone()),
-            r#ref: None,
-            files: copied,
-            bytes: total,
-            exists: true,
-        })
-        .map_err(|e| format!("could not record worktree backup: {}", e))?;
-        notes.push(format!("backed up {} to {} (backup {})", crate::util::plural(copied, "ignored config file"), tilde(&dest), b.id));
+    // What git ignores here, read once: the backup takes its small files and the data no
+    // rule explains, step 4 its folders.
+    let ignored = git::ignored_listing(wt);
+    // Said once the worktree is gone: what went with it that nothing saved.
+    let mut erased: Option<String> = None;
+    // 1. Copy what removal would delete for good: small ignored files (.env, Local.xcconfig...)
+    // and, with backup.ignored_data, ignored folders and files no rule calls build output
+    // (run output, notes, saves). Off, they are only named, for the note.
+    let listing = match ignored.as_deref() {
+        Some(l) => Some(l),
+        None if cfgb.config_files || cfgb.ignored_data => return Err("could not list ignored files for backup".into()),
+        None => None,
+    };
+    if let Some(listing) = listing {
+        let ex = crate::ignored::Explainer::new(cat);
+        let (small, data) = crate::ignored::worktree(wt, listing, cfgb, cfgb.ignored_data, &|p: &Path| ex.explains(p))?;
+        let mut files = small.clone();
+        match data.refusal(cfgb) {
+            Some(e) if mode < RiskLevel::Danger => return Err(format!("{} (needs --dangerously-include-protected, which erases them)", e)),
+            Some(e) => erased = Some(format!("erased {}", e.trim_start_matches("holds "))),
+            None if cfgb.ignored_data => files.extend(data.files.iter().cloned()),
+            None if !data.is_empty() => {
+                erased = Some(format!(
+                    "erased ignored files no rule explains ({}); with backup.ignored_data on, poo backs them up first when they fit in backup.max_total_bytes ({}) and keeps the worktree when they do not",
+                    data.describe(),
+                    crate::util::bytes(cfgb.max_total_bytes)
+                ))
+            }
+            None => {}
+        }
+        if !files.is_empty() {
+            let dest = crate::backup::new_folder(&label).map_err(|e| format!("could not create worktree backup: {}", e))?;
+            let total = copy_ignored_files(wt, &dest, &files, cfgb.max_total_bytes).map_err(|e| {
+                let _ = std::fs::remove_dir_all(&dest);
+                format!("could not back up ignored files: {}", e)
+            })?;
+            let copied = files.len() as u64;
+            let b = crate::backup::record(crate::backup::Backup {
+                id: String::new(),
+                at: now(),
+                kind: "files".into(),
+                label: label.clone(),
+                source: item.path.clone(),
+                item: Some(item.id.clone()),
+                path: Some(dest.to_string_lossy().to_string()),
+                repo: Some(repo.clone()),
+                r#ref: None,
+                files: copied,
+                bytes: total,
+                exists: true,
+            })
+            .map_err(|e| format!("could not record worktree backup: {}", e))?;
+            let mut what = vec![];
+            if !small.is_empty() {
+                what.push(crate::util::plural(small.len() as u64, "ignored config file"));
+            }
+            if files.len() > small.len() {
+                what.push(format!("{} of ignored data ({})", crate::util::bytes(data.bytes), data.describe()));
+            }
+            notes.push(format!("backed up {} to {} (backup {})", what.join(" and "), tilde(&dest), b.id));
+        }
     }
     let has = |tag: &str| item.risks.iter().any(|r| r.tag == tag);
     // 2. Re-check uncommitted work now. Build output poo knows about does not count.
-    let dirty = dirty_res.ok_or("could not read git status")?;
+    let artifacts = worktree_artifacts(item);
+    let dirty = git::dirty_state(wt, &artifacts).ok_or("could not read git status")?;
     if dirty.is_dirty() {
         if mode < RiskLevel::Force {
             return Err(format!("has uncommitted work ({}); needs --include-in-use, which stashes it first", dirty.summary()));
@@ -848,7 +967,7 @@ fn remove_worktree(item: &Item, opts: &CleanOptions, notes: &mut Vec<String>) ->
     }
     // 4. Move ignored folders (node_modules, target, DerivedData) aside first, so git only
     // deletes the checked-in files one by one; if git refuses, they go back.
-    let staged = stage_ignored_dirs(wt, ignored_dirs);
+    let staged = stage_ignored(wt, ignored.as_deref());
     // 5. Remove. What is left is committed, stashed, ignored or known build output, so
     // --force only skips git's refusal over untracked build folders.
     if let Err(e) = git_out(&repo, &["worktree", "remove", "--force", &item.path]) {
@@ -857,6 +976,7 @@ fn remove_worktree(item: &Item, opts: &CleanOptions, notes: &mut Vec<String>) ->
             _ => Err(e),
         };
     }
+    notes.extend(erased);
     let Some(staged) = staged else { return Ok(false) };
     match staged.commit(None) {
         Ok(grave) => {
@@ -877,10 +997,10 @@ fn remove_worktree(item: &Item, opts: &CleanOptions, notes: &mut Vec<String>) ->
 /// Moves a worktree's ignored folders into a staging area on the same volume, so removing the
 /// worktree leaves git only the checked-in files. Only real folders inside the worktree (no
 /// symlink on the way, same volume) move; a folder that cannot move stays for git to delete.
-fn stage_ignored_dirs(wt: &Path, raw_dirs: Vec<PathBuf>) -> Option<crate::delete::Staging> {
+fn stage_ignored(wt: &Path, listing: Option<&[u8]>) -> Option<crate::delete::Staging> {
     let dev = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| std::os::unix::fs::MetadataExt::dev(&m));
     let wt_dev = dev(wt)?;
-    let dirs: Vec<PathBuf> = raw_dirs
+    let dirs: Vec<PathBuf> = git::ignored_dirs_in(wt, listing?)
         .into_iter()
         .filter(|d| {
             let Ok(rel) = d.strip_prefix(wt) else { return false };
@@ -923,9 +1043,13 @@ fn perform(item: &Item, cat: &Catalog, opts: &CleanOptions, notes: &mut Vec<Stri
             Ok(None)
         }
         ActionKind::Command => {
-            let argv = command_argv(item).ok_or("no command")?;
             let timeout = cat.rule(&item.rule).map_or(600, |r| r.timeout_secs);
             let before = measure(item);
+            let argv = if item.path.starts_with("docker://") {
+                docker_argv(item)?
+            } else {
+                command_argv(item).ok_or("no command")?
+            };
             let probe = crate::util::run_probe(&argv, None, timeout);
             // A simulator runtime removed outside poo (Xcode, another clean) since the scan.
             if !matches!(probe, crate::util::Probe::Yes) {
@@ -953,10 +1077,22 @@ fn perform(item: &Item, cat: &Catalog, opts: &CleanOptions, notes: &mut Vec<Stri
             Ok(freed)
         }
         ActionKind::WorktreeRemove => {
-            *erasing = remove_worktree(item, opts, notes)?;
+            *erasing = remove_worktree(item, cat, opts, notes)?;
             Ok(None)
         }
     }
+}
+
+/// A Docker item's command, run only when the daemon the CLI points at is still the one the
+/// scan measured and the command is pinned to it. No placeholders: the endpoint goes as is.
+fn docker_argv(item: &Item) -> Result<Vec<String>, String> {
+    let target = crate::providers::checked_docker_target(item)?;
+    let argv = item.action.command.clone().ok_or("no command")?;
+    let pinned = target.command(&[]);
+    if argv.len() <= pinned.len() || !argv.starts_with(&pinned) {
+        return Err("Docker command does not match the reviewed target. Run a full scan and review the new preview.".into());
+    }
+    Ok(argv)
 }
 
 /// The command an item runs, with {path}, {id} and {name} filled in. Never through a shell.
@@ -1005,6 +1141,11 @@ pub fn probe_ok(item: &Item, cat: &Catalog) -> Result<(), String> {
     }
     let Some(probe) = cat.rule(&item.rule).and_then(|r| r.probe.clone()).filter(|p| !p.is_empty()) else { return Ok(()) };
     let mut argv = probe.clone();
+    // A Docker probe asks the daemon the scan measured, and only while the CLI still points at it.
+    if item.path.starts_with("docker://") && Path::new(&argv[0]).file_name().and_then(|n| n.to_str()) == Some("docker") {
+        let target = crate::providers::checked_docker_target(item)?;
+        argv.splice(1..1, target.selector().into_iter().map(String::from));
+    }
     if let Some(bin) = crate::util::which(&argv[0]) {
         argv[0] = bin.to_string_lossy().to_string();
     }
@@ -1025,11 +1166,15 @@ const PROBE_TIMEOUT_SECS: u64 = 30;
 /// Why `clean` would refuse an item before looking at the moment (running processes,
 /// guards, probes): report-only, the tier limit, each risk against the mode, and the floor.
 /// Plans use it too, so a plan lists only what `clean` with the same flags would clean.
-pub fn admit_static(item: &Item, cat: &Catalog, mode: RiskLevel, max_tier: Option<Tier>) -> Result<Vec<String>, String> {
+pub fn admit_static(item: &Item, cat: &Catalog, mode: RiskLevel, max_tier: Option<Tier>, allowed_roots: &[PathBuf]) -> Result<Vec<String>, String> {
     let mut warnings = vec![];
     // Report-only items are never cleaned, in any mode.
     if item.report_only || cat.rule(&item.rule).map_or(false, |r| r.report_only) {
         return Err(report_only_message(item));
+    }
+    // A Docker item from a scan that did not record its daemon (an older report) is refused.
+    if item.path.starts_with("docker://") && item.action.kind == ActionKind::Command {
+        crate::providers::saved_docker_target(item)?;
     }
     if let Some(limit) = max_tier {
         // The default limit (warm) is what --include-in-use lifts. A lower one was set on
@@ -1053,22 +1198,12 @@ pub fn admit_static(item: &Item, cat: &Catalog, mode: RiskLevel, max_tier: Optio
             warnings.push(format!("{}: {}", r.tag, r.message));
         }
     }
-    warnings.extend(floor_check_rule(item, cat.rule(&item.rule), mode)?);
+    warnings.extend(floor_check_rule(item, cat.rule(&item.rule), mode, allowed_roots)?);
     Ok(warnings)
 }
 
 /// Why an item cannot be cleaned in this mode, or the warnings accepted to clean it.
 pub fn admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &[Proc]) -> Result<Vec<String>, String> {
-    admit_with(item, cat, opts, procs_list, None)
-}
-
-fn admit_with(
-    item: &Item,
-    cat: &Catalog,
-    opts: &CleanOptions,
-    procs_list: &[Proc],
-    prechecked_ignored: Option<&std::collections::HashSet<String>>,
-) -> Result<Vec<String>, String> {
     // Snapshots are backups: never removed by a schedule or a hook, only when someone asks.
     let snapshot_cmd = item.action.command.as_ref().is_some_and(|c| c.iter().any(|a| a == "deletelocalsnapshots"));
     let report_only = item.report_only || cat.rule(&item.rule).is_some_and(|r| r.report_only);
@@ -1099,7 +1234,7 @@ fn admit_with(
             }
         }
     }
-    let mut warnings = admit_static(item, cat, opts.mode, opts.max_tier)?;
+    let mut warnings = admit_static(item, cat, opts.mode, opts.max_tier, &opts.allowed_roots)?;
     // Nobody picked it: the limit holds whatever mode was asked for, warm included.
     if let (true, Some(limit)) = (opts.unattended, opts.max_tier) {
         if item.tier.rank() > limit.rank() {
@@ -1107,7 +1242,7 @@ fn admit_with(
         }
     }
     if !item.path.contains("://") {
-        if let Err(e) = still_matches(item, cat, prechecked_ignored) {
+        if let Err(e) = still_matches(item, cat) {
             if opts.mode < RiskLevel::Danger || e == "no longer exists" {
                 return Err(e);
             }
@@ -1130,7 +1265,7 @@ fn admit_with(
         warnings.push(format!("app-running: {}", e));
     }
     if item.action.kind == ActionKind::WorktreeRemove {
-        warnings.extend(worktree_admit(item, opts, procs_list)?);
+        warnings.extend(worktree_admit(item, cat, opts, procs_list)?);
     }
     Ok(warnings)
 }
@@ -1195,45 +1330,6 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
     // Nested artifacts first, worktrees last, so git worktree remove sees fewer files.
     let mut ordered: Vec<&Item> = items.iter().collect();
     ordered.sort_by_key(|i| (i.action.kind == ActionKind::WorktreeRemove, std::cmp::Reverse(i.path.len())));
-    // Batch `git check-ignore` per repo/parent in parallel instead of spawning one git per artifact.
-    let prechecked_ignored: Option<std::collections::HashSet<String>> = {
-        use rayon::prelude::*;
-        let mut by_dir: std::collections::HashMap<PathBuf, Vec<&str>> = std::collections::HashMap::new();
-        for item in &ordered {
-            if item.path.contains("://") {
-                continue;
-            }
-            if let Some(rule) = cat.rule(&item.rule) {
-                if rule.kind == RuleKind::Artifact && rule.ignored {
-                    let p = Path::new(&item.path);
-                    let dir = item
-                        .project
-                        .as_deref()
-                        .map(PathBuf::from)
-                        .filter(|proj| p.starts_with(proj))
-                        .or_else(|| p.parent().map(Path::to_path_buf));
-                    if let Some(d) = dir {
-                        by_dir.entry(d).or_default().push(item.path.as_str());
-                    }
-                }
-            }
-        }
-        if by_dir.is_empty() {
-            None
-        } else {
-            let groups: Vec<(PathBuf, Vec<&str>)> = by_dir.into_iter().collect();
-            let sets: Vec<std::collections::HashSet<String>> = groups
-                .par_iter()
-                .map(|(dir, paths)| git::batch_check_ignore(dir, paths))
-                .collect();
-            let mut merged = std::collections::HashSet::new();
-            for s in sets {
-                merged.extend(s);
-            }
-            Some(merged)
-        }
-    };
-    let mut probe_cache: std::collections::HashMap<Vec<String>, Result<(), String>> = std::collections::HashMap::new();
     for item in ordered {
         if CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
             cancelled = true;
@@ -1252,7 +1348,7 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
             warnings: vec![],
             notes: vec![],
         };
-        if procs_at.elapsed() >= std::time::Duration::from_secs(5) {
+        if procs_at.elapsed() >= std::time::Duration::from_secs(2) {
             let fresh = procs::try_list();
             procs_unknown = fresh.is_none();
             procs_list = fresh.unwrap_or_default();
@@ -1261,7 +1357,7 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
         let admitted = if procs_unknown {
             Err("could not read the list of running processes, so poo cannot tell whether something is using this; skipped to be safe".to_string())
         } else {
-            admit_with(item, cat, opts, &procs_list, prechecked_ignored.as_ref())
+            admit(item, cat, opts, &procs_list)
         };
         match admitted {
             Err(e) => {
@@ -1275,16 +1371,7 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
             }
             Ok(w) => res.warnings = w,
         }
-        let probe_res = if item.action.kind == ActionKind::Command {
-            if let Some(probe) = cat.rule(&item.rule).and_then(|r| r.probe.clone()).filter(|p| !p.is_empty()) {
-                probe_cache.entry(probe).or_insert_with(|| probe_ok(item, cat)).clone()
-            } else {
-                Ok(())
-            }
-        } else {
-            Ok(())
-        };
-        if let Err(e) = probe_res {
+        if let Err(e) = probe_ok(item, cat) {
             if !opts.dry_run && e.contains("could not tell") {
                 log_skip(item, &opts.actor, opts.mode, &e);
                 crate::telemetry::clean_skipped(item, &e, opts);
@@ -1394,6 +1481,29 @@ fn snapshot_hint_for(listing: &str) -> Option<String> {
             crate::util::plural(n as u64, "local Time Machine snapshot")
         )
     })
+}
+
+#[cfg(test)]
+#[test]
+fn external_volume_roots_are_folders_on_a_non_boot_volume() {
+    let (boot, ext) = (16777229, 16777240);
+    let on = |p: &str, dev| on_external_volume(Path::new(p), dev, &[boot]);
+    assert!(on("/Volumes/Storage/dev", ext));
+    assert!(on("/Volumes/Storage/dev/apps", ext));
+    // The boot disk under another name, or a folder made under /Volumes while nothing is mounted.
+    assert!(!on("/Volumes/Storage/dev", boot));
+    assert!(!on("/Volumes/Macintosh HD/Users/me/dev", boot));
+    // The volume itself, /Volumes, and anything else outside home.
+    assert!(!on("/Volumes/Storage", ext));
+    assert!(!on("/Volumes", ext));
+    assert!(!on("/", ext));
+    for p in ["/opt/dev", "/usr/local/dev", "/private/var/dev", "/Library/dev", "/Users/Shared/dev"] {
+        assert!(!on(p, ext), "{}", p);
+    }
+    // Exact case, no `..`, absolute only.
+    assert!(!on("/volumes/Storage/dev", ext));
+    assert!(!on("/Volumes/Storage/../../opt/dev", ext));
+    assert!(!on("Volumes/Storage/dev", ext));
 }
 
 #[cfg(test)]

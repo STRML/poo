@@ -28,6 +28,15 @@ final class SafetyTests: XCTestCase {
         XCTAssertEqual(lines.first { $0.id != wt.id }?.detail, "Deleted permanently; rebuild with cargo build")
     }
 
+    func testNormalizeMatchesTheRegexItReplaced() {
+        let cases = ["Backs up 3 files", "Backs up 12  ignored files first.", "x2 3 y", "1 2 z", "v1.2 3x", "stash 3", "a 3b c", "", "...", "Its branch stays."]
+        for c in cases {
+            var want = c.replacingOccurrences(of: #"\b\d+\s+"#, with: "", options: .regularExpression)
+            while want.hasSuffix(".") { want.removeLast() }
+            XCTAssertEqual(SafeguardSummary.normalize(c), want, c)
+        }
+    }
+
     func testModesAcceptOldAndNewLevels() throws {
         XCTAssertEqual(CleanMode(level: "force"), .inUse)
         XCTAssertEqual(CleanMode(level: "in-use"), .inUse)

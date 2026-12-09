@@ -23,38 +23,26 @@ struct CleanConfirmView: View {
     @State private var mode: CleanMode = .safe
     @State private var dangerAck = false
     @State private var session: CleanSession?
-    @State private var sortedList: [Item] = []
-    @State private var neededMode: CleanMode = .safe
-    @State private var allowedItems: [Item] = []
-    @State private var allowedIDs: Set<String> = []
-    @State private var totalBytes: UInt64 = 0
-    @State private var summaryLines: [SafeguardSummary.Line] = []
     var onShowBackups: (() -> Void)? = nil
 
-    private func recomputeList() {
+    /// Biggest first, so what matters most is on top.
+    private var list: [Item] {
         var all = items ?? plan?.items ?? []
         if let areas { all = all.filter { areas.contains(AreaSummary.key($0)) } }
-        let sorted = all.sorted { $0.total_bytes > $1.total_bytes }
-        sortedList = sorted
-        neededMode = CleanMode.needed(for: sorted)
-        recomputeAllowed()
+        return all.sorted { $0.total_bytes > $1.total_bytes }
     }
-
-    private func recomputeAllowed() {
-        let ok = sortedList.filter { i in (i.risks ?? []).allSatisfy { r in (r.mode ?? .safe).rank <= mode.rank } }
-        allowedItems = ok
-        allowedIDs = Set(ok.map(\.id))
-        totalBytes = ok.reduce(0) { $0 + $1.total_bytes }
-        summaryLines = SafeguardSummary.lines(for: ok)
+    /// What this mode cleans, out of `list`.
+    private func allowed(in list: [Item]) -> [Item] {
+        list.filter { i in (i.risks ?? []).allSatisfy { r in (r.mode ?? .safe).rank <= mode.rank } }
     }
 
     private var title: String {
         if let areas {
             let names = Set((plan?.items ?? []).filter { areas.contains(AreaSummary.key($0)) }.map(\.group)).sorted()
-            let what = names.count == 1 ? names[0] : names.count == 2 ? "\(names[0]) and \(names[1])" : "\(areas.count) areas"
-            return "\(plan?.name ?? "Not in use") · \(what)"
+            let what = names.count == 1 ? names[0] : names.count == 2 ? String(localized: "\(names[0]) and \(names[1])") : String(localized: "\(areas.count) areas")
+            return "\(plan?.displayName ?? String(localized: "Not in use")) · \(what)"
         }
-        return bucket.flatMap { b in store.report?.buckets.first { $0.id == b }?.name }.map { "\(plan?.name ?? "Not in use") · \($0)" } ?? plan?.name ?? "Clean selected items"
+        return bucket.flatMap { b in store.report?.buckets.first { $0.id == b }?.displayName }.map { "\(plan?.displayName ?? String(localized: "Not in use")) · \($0)" } ?? plan?.displayName ?? String(localized: "Clean selected items")
     }
 
     var body: some View {
@@ -67,9 +55,14 @@ struct CleanConfirmView: View {
     }
 
     private var review: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        // Sorted and filtered once per render, not on every use below.
+        let list = self.list
+        let allowed = allowed(in: list)
+        let needed = CleanMode.needed(for: list)
+        let total = allowed.reduce(0) { $0 + $1.total_bytes }
+        return VStack(alignment: .leading, spacing: 12) {
             Text(title).textStyle(.title3, weight: .semibold)
-            if let d = plan?.description {
+            if let d = plan?.displayDescription {
                 Text(d).textStyle(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             if loading && items == nil {
@@ -86,10 +79,11 @@ struct CleanConfirmView: View {
                     Button("Try Again") { Task { await loadPlan() } }
                 }
                 .frame(maxWidth: .infinity, minHeight: 160)
-            } else if sortedList.isEmpty {
+            } else if list.isEmpty {
                 Text("Nothing to clean.").foregroundStyle(.secondary).frame(maxWidth: .infinity, minHeight: 120)
             } else {
-                List(sortedList) { i in
+                let allowedIDs = Set(allowed.map(\.id))
+                List(list) { i in
                     let blocked = !allowedIDs.contains(i.id)
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
@@ -110,11 +104,11 @@ struct CleanConfirmView: View {
                     .textStyle(.body)
                 }
                 .frame(minHeight: 200)
-                WhatHappensView(lines: summaryLines)
-                if neededMode != .safe {
+                WhatHappensView(items: allowed)
+                if needed != .safe {
                     VStack(alignment: .leading, spacing: 6) {
                         Picker("Include", selection: $mode) {
-                            ForEach(CleanMode.allCases.filter { $0.rank <= neededMode.rank }) { m in
+                            ForEach(CleanMode.allCases.filter { $0.rank <= needed.rank }) { m in
                                 Text(m.label).tag(m)
                             }
                         }
@@ -129,32 +123,23 @@ struct CleanConfirmView: View {
                 }
             }
             HStack {
-                Text("\(allowedItems.count) of \(sortedList.count) items · \(Fmt.bytes(totalBytes))").foregroundStyle(.secondary)
+                Text("\(allowed.count) of \(list.count) items · \(Fmt.bytes(total))").foregroundStyle(.secondary)
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Clean \(Fmt.bytes(totalBytes))", role: .destructive) {
+                Button("Clean \(Fmt.bytes(total))", role: .destructive) {
                     // Clean exactly what was reviewed, in the chosen mode.
-                    let s = store.startClean(allowedItems, mode: mode)
+                    let s = store.startClean(allowed, mode: mode)
                     if let onStart { onStart(s); dismiss() } else { session = s }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(allowedItems.isEmpty || store.busy || (mode == .dangerous && !dangerAck))
+                .disabled(allowed.isEmpty || store.busy || (mode == .dangerous && !dangerAck))
             }
         }
         .padding(20)
         .scaledFrame(width: 620)
-        .onChange(of: mode) { _, _ in recomputeAllowed() }
         .task {
-            recomputeList()
-            applyInitialMode()
+            if let initialMode, initialMode != .dangerous { mode = initialMode.rank <= needed.rank ? initialMode : needed }
             await loadPlan()
-        }
-    }
-
-    private func applyInitialMode() {
-        if let initialMode, initialMode != .dangerous {
-            mode = initialMode.rank <= neededMode.rank ? initialMode : neededMode
-            recomputeAllowed()
         }
     }
 
@@ -164,8 +149,6 @@ struct CleanConfirmView: View {
         planError = nil
         do {
             plan = try await store.plan(planID, free: free, bucket: bucket)
-            recomputeList()
-            applyInitialMode()
         } catch {
             planError = error.localizedDescription
         }
@@ -175,25 +158,18 @@ struct CleanConfirmView: View {
 
 /// "What happens": what poo backs up, keeps or deletes, aggregated across the items.
 struct WhatHappensView: View {
-    var lines: [SafeguardSummary.Line]
-
-    init(lines: [SafeguardSummary.Line]) {
-        self.lines = lines
-    }
-
-    init(items: [Item]) {
-        self.lines = SafeguardSummary.lines(for: items)
-    }
+    var items: [Item]
 
     /// "Deleted permanently; comes back with: cargo build" → "Rebuild: cargo build"
     static func short(_ d: String) -> String {
         for p in ["Deleted permanently; comes back with: ", "Deleted permanently; rebuild with "] where d.hasPrefix(p) {
-            return "Rebuild: " + d.dropFirst(p.count)
+            return String(localized: "Rebuild: \(String(d.dropFirst(p.count)))")
         }
-        return d == "Deleted permanently" ? "Nothing to rebuild" : d
+        return d == "Deleted permanently" ? String(localized: "Nothing to rebuild") : d
     }
 
     var body: some View {
+        let lines = SafeguardSummary.lines(for: items)
         // Say "deleted permanently" once instead of on every line.
         let anyDelete = lines.contains { $0.detail.hasPrefix("Deleted permanently") }
         VStack(alignment: .leading, spacing: 6) {
@@ -283,41 +259,40 @@ enum SafeguardSummary {
     }
 
     static func title(for item: Item, count: Int) -> String {
-        if item.isWorktree { return Fmt.count(count, "worktree") }
+        if item.isWorktree { return Fmt.worktrees(count) }
         // The same names as the overview's areas: "Rust build output", not just "Rust".
         let name = AreaSummary.title(bucket: item.bucket, group: item.group)
-        return count == 1 ? name : "\(name) · \(count) items"
+        return count == 1 ? name : String(localized: "\(name) · \(count) items")
     }
 
     /// Drops per-item counts ("Backs up 3 files" -> "Backs up files") so items group together.
+    /// Same as removing `\b\d+\s+`, without a regular expression per sentence.
     static func normalize(_ s: String) -> String {
-        var out = ""
-        out.reserveCapacity(s.count)
-        let bytes = Array(s.utf8)
-        let n = bytes.count
+        let c = Array(s.unicodeScalars)
+        var out = String.UnicodeScalarView()
         var i = 0
-        let isWordByte = { (c: UInt8) -> Bool in
-            (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
-        }
-        while i < n {
-            let b = bytes[i]
-            let prevWord = i > 0 && isWordByte(bytes[i - 1])
-            if !prevWord && b >= 48 && b <= 57 {
+        let word = { (u: Unicode.Scalar) in u == "_" || u.properties.isAlphabetic || u.properties.numericType != nil }
+        let digit = { (u: Unicode.Scalar) in u.properties.numericType == .decimal }
+        while i < c.count {
+            if digit(c[i]) && (i == 0 || !word(c[i - 1])) {
                 var j = i
-                while j < n && bytes[j] >= 48 && bytes[j] <= 57 { j += 1 }
-                if j < n && (bytes[j] == 32 || bytes[j] == 9) {
-                    while j < n && (bytes[j] == 32 || bytes[j] == 9) { j += 1 }
-                    i = j
+                while j < c.count && digit(c[j]) { j += 1 }
+                var k = j
+                while k < c.count && c[k].properties.isWhitespace { k += 1 }
+                if k > j {
+                    i = k
                     continue
                 }
+                out.append(contentsOf: c[i..<j])
+                i = j
+                continue
             }
-            let start = i
+            out.append(c[i])
             i += 1
-            while i < n && (bytes[i] & 0xC0) == 0x80 { i += 1 }
-            out.append(String(decoding: bytes[start..<i], as: UTF8.self))
         }
-        while out.hasSuffix(".") { out.removeLast() }
-        return out
+        var r = String(out)
+        while r.hasSuffix(".") { r.removeLast() }
+        return r
     }
 
     static func lines(for items: [Item]) -> [Line] {

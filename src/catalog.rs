@@ -37,6 +37,7 @@ pub const PROVIDERS: &[(&str, &str)] = &[
     ("app-leftovers", "Caches, logs and support folders of apps that are no longer installed"),
     ("snapshots", "Purgeable space and local APFS snapshots (Time Machine and other apps); report first"),
     ("exec", "Any executable in a mod that prints {\"items\": [...]} as JSON"),
+    ("hints", "Build output agents declared: the hint registry and outputs in checkout hints (poo.json)"),
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -146,6 +147,12 @@ pub struct Rule {
 }
 
 impl Rule {
+    /// Whether an artifact rule could match a folder of this name (the cheap first test of
+    /// `matches_artifact`; the folder and its parent need no reading for it).
+    pub fn artifact_name_matches(&self, name: &str) -> bool {
+        self.kind == RuleKind::Artifact && self.names.matches(name)
+    }
+
     /// Whether a directory found while walking matches this artifact rule.
     pub fn matches_artifact(&self, name: &str, path: &Path, parent: &[String], children: &[String]) -> bool {
         if self.kind != RuleKind::Artifact || !self.names.matches(name) {
@@ -828,10 +835,9 @@ fn compile_rule(s: &RuleSpec, src: &str, dir: Option<PathBuf>, buckets: &[Bucket
         }
         _ => {}
     }
-    let action = s.action.unwrap_or(match kind {
-        RuleKind::Provider => ActionKind::Command,
-        _ => ActionKind::Delete,
-    });
+    // Providers that run a command (docker, homebrew, simulators, snapshots, exec) set it
+    // on each item; the rest (versions, app-leftovers, git-ignored) list folders to delete.
+    let action = s.action.unwrap_or(ActionKind::Delete);
     if action == ActionKind::Command && s.command.is_none() && kind != RuleKind::Provider {
         return Err("action `command` needs `command`".into());
     }

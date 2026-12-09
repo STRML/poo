@@ -14,10 +14,10 @@ enum TextSize: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .standard: "Default"
-        case .large: "Large"
-        case .larger: "Larger"
-        case .largest: "Largest"
+        case .standard: String(localized: "Default")
+        case .large: String(localized: "Large")
+        case .larger: String(localized: "Larger")
+        case .largest: String(localized: "Largest")
         }
     }
 

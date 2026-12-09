@@ -45,7 +45,7 @@ struct PooCLI {
     /// `json: false` leaves `--json` off, for commands whose text output is the point.
     static func run(_ args: [String], json: Bool = true, onStderrLine: (@Sendable (String) -> Void)? = nil, onStart: (@Sendable (Process) -> Void)? = nil) async throws -> Data {
         guard let bin = binary else {
-            throw Failure(kind: "missing", message: "The poo command-line tool was not found.", hint: "Reinstall Poo, or install the CLI with the install script.")
+            throw Failure(kind: "missing", message: String(localized: "The poo command-line tool was not found."), hint: String(localized: "Reinstall Poo, or install the CLI with the install script."))
         }
         return try await withCheckedThrowingContinuation { cont in
             let p = Process()

@@ -1,16 +1,18 @@
 //! The `poo` binary as people and scripts meet it: help, errors and exit codes.
-//! Nothing here scans the disk.
+//! Nothing here scans past a throwaway HOME (`POO_ISOLATED`).
 
 use std::process::Command;
 
 fn poo(args: &[&str], cols: &str) -> std::process::Output {
-    // An empty home keeps the one command that has to scan (`show`) quick and off real files.
+    // An empty, isolated home keeps the commands that scan (`ls`, `show`) quick and off real
+    // files: no Homebrew, simctl or system-wide paths.
     let home = std::env::temp_dir().join(format!("poo-cli-test-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     Command::new(env!("CARGO_BIN_EXE_poo"))
         .args(args)
         .env("HOME", &home)
         .env("POO_HOME", home.join(".poo"))
+        .env("POO_ISOLATED", "1")
         .env("POO_NO_UPDATE_CHECK", "1")
         .env("COLUMNS", cols)
         .env_remove("NO_COLOR")
@@ -61,6 +63,7 @@ fn poo_in(home: &std::path::Path, args: &[&str]) -> std::process::Output {
         .args(args)
         .env("HOME", home)
         .env("POO_HOME", home.join(".poo"))
+        .env("POO_ISOLATED", "1")
         .env("POO_NO_UPDATE_CHECK", "1")
         .env("POO_AGENT", "0")
         .env("COLUMNS", "80")

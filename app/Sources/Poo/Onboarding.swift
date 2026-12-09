@@ -64,12 +64,12 @@ struct OnboardingView: View {
         case welcome, folders, access, routines, agents, ready
         var title: String {
             switch self {
-            case .welcome: return "Welcome to Poo"
-            case .folders: return "Where your code lives"
-            case .access: return "See the whole disk"
-            case .routines: return "Keep it tidy"
-            case .agents: return "Terminal and agents"
-            case .ready: return "You're set"
+            case .welcome: return String(localized: "Welcome to Poo")
+            case .folders: return String(localized: "Where your code lives")
+            case .access: return String(localized: "See the whole disk")
+            case .routines: return String(localized: "Keep it tidy")
+            case .agents: return String(localized: "Terminal and agents")
+            case .ready: return String(localized: "You're set")
             }
         }
     }
@@ -199,7 +199,7 @@ struct OnboardingView: View {
         }
     }
 
-    private func header(_ subtitle: String) -> some View {
+    private func header(_ subtitle: LocalizedStringKey) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(step.title).textStyle(.title, weight: .semibold)
             Text(subtitle).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -394,7 +394,7 @@ struct OnboardingView: View {
         }
     }
 
-    private func numbered<C: View>(_ n: Int, _ title: String, @ViewBuilder _ content: () -> C) -> some View {
+    private func numbered<C: View>(_ n: Int, _ title: LocalizedStringKey, @ViewBuilder _ content: () -> C) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Text("\(n)")
                 .textStyle(.callout, weight: .semibold)
@@ -445,7 +445,7 @@ struct OnboardingView: View {
         }
     }
 
-    private func toggleRow(_ symbol: String, _ title: String, _ detail: String, _ on: Binding<Bool>) -> some View {
+    private func toggleRow(_ symbol: String, _ title: LocalizedStringKey, _ detail: LocalizedStringKey, _ on: Binding<Bool>) -> some View {
         Toggle(isOn: on) {
             HStack(spacing: 12) {
                 Image(systemName: symbol).foregroundStyle(Color.accentColor).frame(width: 20)
@@ -475,7 +475,7 @@ struct OnboardingView: View {
                     Image(systemName: "sparkles").foregroundStyle(Color.accentColor).frame(width: 20)
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Skill and MCP server")
-                        Text(detected.isEmpty ? "No coding agents found" : detected.map(\.name).joined(separator: ", "))
+                        Text(detected.isEmpty ? String(localized: "No coding agents found") : detected.map(\.name).joined(separator: ", "))
                             .textStyle(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -527,9 +527,9 @@ struct OnboardingView: View {
                 Button("Copy Setup Prompt") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(AgentSettings.setupPrompt, forType: .string)
-                    store.flash("Copied")
+                    store.flash(String(localized: "Copied"))
                 }
-                Text(store.toast ?? "Paste it into your agent to tune Poo to your projects.")
+                Text(store.toast ?? String(localized: "Paste it into your agent to tune Poo to your projects."))
                     .textStyle(.caption).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
@@ -563,7 +563,7 @@ struct OnboardingView: View {
                 Button("Copy PATH Line") {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(CommandLineTool.pathLine, forType: .string)
-                    store.flash("Copied. Paste it in Terminal.")
+                    store.flash(String(localized: "Copied. Paste it in Terminal."))
                 }
             case .linked, .separate:
                 Label("Installed", systemImage: "checkmark.circle.fill").foregroundStyle(.green).textStyle(.callout)
@@ -591,7 +591,7 @@ struct OnboardingView: View {
             VStack(spacing: 16) {
                 Spacer(minLength: 0)
                 VStack(spacing: 4) {
-                    Text(safe > 0 ? Fmt.bytes(safe) : "All clean")
+                    Text(safe > 0 ? Fmt.bytes(safe) : String(localized: "All clean"))
                         .font(.system(size: 44, weight: .semibold))
                         .monospacedDigit()
                         .contentTransition(.numericText())
@@ -681,7 +681,7 @@ struct OnboardingView: View {
                 .foregroundStyle(.orange)
             Text("Poo couldn't finish its first look.")
                 .textStyle(.title2, weight: .semibold)
-            if let e = store.scanError ?? (engineMissing ? "Poo's engine is missing from this copy. Reinstall Poo from poo.morajabi.com." : nil) {
+            if let e = store.scanError ?? (engineMissing ? String(localized: "Poo's engine is missing from this copy. Reinstall Poo from poo.morajabi.com.") : nil) {
                 Text(e)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -707,7 +707,7 @@ struct OnboardingView: View {
 
     // MARK: Pieces
 
-    private func bullet(_ symbol: String, _ text: String) -> some View {
+    private func bullet(_ symbol: String, _ text: LocalizedStringKey) -> some View {
         Label {
             Text(text)
         } icon: {
@@ -785,7 +785,7 @@ struct OnboardingView: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = true
-        panel.prompt = "Add"
+        panel.prompt = String(localized: "Add")
         if panel.runModal() == .OK {
             Task {
                 for url in panel.urls { await store.configure(["roots", "add", url.path]) }
@@ -890,7 +890,7 @@ enum CommandLineTool {
     /// Links the bundled CLI. Returns an error message, or nil on success.
     @discardableResult
     static func linkNow() -> String? {
-        guard let bundled else { return "This build has no bundled CLI." }
+        guard let bundled else { return String(localized: "This build has no bundled CLI.") }
         if case .separate = state { return nil }
         let fm = FileManager.default
         do {
@@ -911,23 +911,23 @@ enum CommandLineTool {
         defer { NSApp.activate(); alert.runModal() }
         switch state {
         case .unavailable:
-            alert.messageText = "This build has no bundled CLI"
-            alert.informativeText = "Install it with: curl -fsSL poo.morajabi.com/install | sh"
+            alert.messageText = String(localized: "This build has no bundled CLI")
+            alert.informativeText = String(localized: "Install it with: \("curl -fsSL poo.morajabi.com/install | sh")")
             return
         case .separate(let p):
-            alert.messageText = "poo is already installed"
-            alert.informativeText = "\(p) is a separate install that updates itself. Poo left it as is."
+            alert.messageText = String(localized: "poo is already installed")
+            alert.informativeText = String(localized: "\(p) is a separate install that updates itself. Poo left it as is.")
             return
         case .linked, .notInstalled:
             break
         }
         if let err = linkNow() {
-            alert.messageText = "Could not install poo"
+            alert.messageText = String(localized: "Could not install poo")
             alert.informativeText = err
             return
         }
-        alert.messageText = "poo is ready in Terminal"
-        alert.informativeText = "\(link.path) runs the CLI inside Poo.app and updates with it."
-            + (onPath ? "" : "\n\nAdd ~/.local/bin to your PATH:\n\(pathLine)")
+        alert.messageText = String(localized: "poo is ready in Terminal")
+        alert.informativeText = String(localized: "\(link.path) runs the CLI inside Poo.app and updates with it.")
+            + (onPath ? "" : "\n\n" + String(localized: "Add ~/.local/bin to your PATH:") + "\n\(pathLine)")
     }
 }

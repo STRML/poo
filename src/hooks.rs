@@ -33,14 +33,56 @@ fn codex_dir() -> PathBuf {
     std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".codex"))
 }
 
-fn agy_dir() -> PathBuf {
-    std::env::var_os("ANTIGRAVITY_APP_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".gemini/antigravity-cli"))
+/// Antigravity's personal hooks file, read by both the App and the CLI (agy).
+fn antigravity_hooks() -> PathBuf {
+    home().join(".gemini/config/hooks.json")
 }
 
-fn agy_hooks() -> PathBuf {
-    home().join(".gemini/config/hooks.json")
+/// The named hook poo owns in Antigravity's hooks.json.
+const AG_NAME: &str = "poo";
+
+fn is_ours(h: &Value) -> bool {
+    h.get("command").and_then(|c| c.as_str()).is_some_and(|c| c.contains(MARK))
+}
+
+/// Antigravity's hooks.json maps hook names to events, and a `Stop` event holds its handlers
+/// directly (no matcher). A hook switched off with `"enabled": false` does not count.
+fn ag_has_ours(v: &Value, event: &str) -> bool {
+    v.as_object().is_some_and(|root| {
+        root.values().any(|hook| {
+            hook.get("enabled").and_then(|e| e.as_bool()) != Some(false)
+                && hook.get(event).and_then(|e| e.as_array()).is_some_and(|hs| hs.iter().any(is_ours))
+        })
+    })
+}
+
+/// Takes poo's handlers out of every named hook (someone may have moved them), and drops
+/// poo's own entry once it holds no events. Other hooks are left as they are.
+fn ag_remove_ours(v: &mut Value, event: &str) {
+    let Some(root) = v.as_object_mut() else { return };
+    for hook in root.values_mut() {
+        let Some(obj) = hook.as_object_mut() else { continue };
+        if let Some(hs) = obj.get_mut(event).and_then(|e| e.as_array_mut()) {
+            hs.retain(|h| !is_ours(h));
+            if hs.is_empty() {
+                obj.remove(event);
+            }
+        }
+    }
+    if root.get(AG_NAME).and_then(|h| h.as_object()).is_some_and(|o| o.keys().all(|k| k == "enabled")) {
+        root.remove(AG_NAME);
+    }
+}
+
+fn ag_add_ours(v: &mut Value, event: &str, command: String) -> Result<()> {
+    ag_remove_ours(v, event);
+    let root = v.as_object_mut().ok_or_else(|| anyhow!("Antigravity's hooks.json is not a JSON object"))?;
+    let hook = root.entry(AG_NAME).or_insert_with(|| json!({}));
+    if !hook.is_object() {
+        return Err(anyhow!("Antigravity's hooks.json has a `{}` entry poo did not write; rename it first", AG_NAME));
+    }
+    hook[event] = json!([{"type": "command", "command": command, "timeout": 10}]);
+    Ok(())
 }
 
 fn read_json(p: &Path) -> Result<Value> {
@@ -89,49 +131,6 @@ fn remove_ours(v: &mut Value, event: &str) {
     }
 }
 
-fn has_ours_agy(v: &Value, event: &str) -> bool {
-    v.as_object().map_or(false, |root| {
-        root.values().any(|hook| {
-            hook.get(event).and_then(|e| e.as_array()).map_or(false, |hs| {
-                hs.iter().any(|h| h.get("command").and_then(|c| c.as_str()).map_or(false, |c| c.contains(MARK)))
-            })
-        })
-    })
-}
-
-fn remove_ours_agy(v: &mut Value, event: &str) {
-    let Some(root) = v.as_object_mut() else { return };
-    for hook in root.values_mut() {
-        if let Some(obj) = hook.as_object_mut() {
-            if let Some(hs) = obj.get_mut(event).and_then(|e| e.as_array_mut()) {
-                hs.retain(|h| !h.get("command").and_then(|c| c.as_str()).map_or(false, |c| c.contains(MARK)));
-            }
-            if obj.get(event).and_then(|e| e.as_array()).map_or(false, |a| a.is_empty()) {
-                obj.remove(event);
-            }
-        }
-    }
-    if root.get("poo").and_then(|p| p.as_object()).map_or(false, |o| o.is_empty()) {
-        root.remove("poo");
-    }
-}
-
-fn add_ours_agy(v: &mut Value, event: &str, command: String) {
-    remove_ours_agy(v, event);
-    if !v.is_object() {
-        *v = json!({});
-    }
-    let root = v.as_object_mut().unwrap();
-    let poo = root.entry("poo".to_string()).or_insert_with(|| json!({}));
-    if !poo.is_object() {
-        *poo = json!({});
-    }
-    let entries = poo.as_object_mut().unwrap().entry(event.to_string()).or_insert_with(|| json!([]));
-    if let Some(arr) = entries.as_array_mut() {
-        arr.push(json!({"type": "command", "command": command, "timeout": 10}));
-    }
-}
-
 fn add_ours(v: &mut Value, event: &str, command: String) {
     remove_ours(v, event);
     if !v.get("hooks").map_or(false, |h| h.is_object()) {
@@ -156,7 +155,6 @@ fn command(agent: &str) -> String {
 pub fn status() -> Vec<HookTarget> {
     let cs = claude_settings();
     let ch = codex_dir().join("hooks.json");
-    let ah = agy_hooks();
     vec![
         HookTarget {
             id: "claude",
@@ -175,12 +173,12 @@ pub fn status() -> Vec<HookTarget> {
             file: tilde(&ch),
         },
         HookTarget {
-            id: "agy",
-            name: "Antigravity CLI",
-            detected: agy_dir().is_dir() || which("agy").is_some(),
-            installed: read_json(&ah).map_or(false, |v| has_ours_agy(&v, "Stop")),
+            id: "antigravity",
+            name: "Antigravity",
+            detected: ["config", "antigravity", "antigravity-cli"].iter().any(|d| home().join(".gemini").join(d).is_dir()) || which("agy").is_some(),
+            installed: read_json(&antigravity_hooks()).is_ok_and(|v| ag_has_ours(&v, "Stop")),
             event: "Stop",
-            file: tilde(&ah),
+            file: tilde(&antigravity_hooks()),
         },
     ]
 }
@@ -189,7 +187,7 @@ pub fn install(id: &str) -> Result<String> {
     if crate::clean::read_only() {
         return Ok(format!("POO_READ_ONLY set: would install the {} hook; nothing was written", id));
     }
-    match id {
+    match crate::agent::canonical_id(id) {
         "claude" => {
             let p = claude_settings();
             let mut v = read_json(&p)?;
@@ -216,14 +214,14 @@ pub fn install(id: &str) -> Result<String> {
             }
             Ok(format!("Codex: Stop hook in {} (features.hooks on in config.toml)", tilde(&p)))
         }
-        "agy" => {
-            let p = agy_hooks();
+        "antigravity" => {
+            let p = antigravity_hooks();
             let mut v = read_json(&p)?;
-            add_ours_agy(&mut v, "Stop", command("agy"));
+            ag_add_ours(&mut v, "Stop", command("antigravity"))?;
             write_atomic(&p, &(serde_json::to_string_pretty(&v)? + "\n"))?;
-            Ok(format!("Antigravity CLI: Stop hook in {}", tilde(&p)))
+            Ok(format!("Antigravity: Stop hook in {} (App and CLI)", tilde(&p)))
         }
-        _ => Err(anyhow!("unknown agent `{}` (claude, codex, agy)", id)),
+        _ => Err(anyhow!("unknown agent `{}` (claude, codex, antigravity)", id)),
     }
 }
 
@@ -231,18 +229,19 @@ pub fn uninstall(id: &str) -> Result<String> {
     if crate::clean::read_only() {
         return Ok(format!("POO_READ_ONLY set: would remove the {} hook; nothing was written", id));
     }
-    let (p, event, is_agy) = match id {
-        "claude" => (claude_settings(), "SessionEnd", false),
-        "codex" => (codex_dir().join("hooks.json"), "Stop", false),
-        "agy" => (agy_hooks(), "Stop", true),
+    let id = crate::agent::canonical_id(id);
+    let (p, event) = match id {
+        "claude" => (claude_settings(), "SessionEnd"),
+        "codex" => (codex_dir().join("hooks.json"), "Stop"),
+        "antigravity" => (antigravity_hooks(), "Stop"),
         _ => return Err(anyhow!("unknown agent `{}`", id)),
     };
     if !p.exists() {
         return Ok(format!("{}: nothing installed", id));
     }
     let mut v = read_json(&p)?;
-    if is_agy {
-        remove_ours_agy(&mut v, event);
+    if id == "antigravity" {
+        ag_remove_ours(&mut v, event);
     } else {
         remove_ours(&mut v, event);
     }
@@ -267,29 +266,22 @@ pub fn agent_done(agent: &str, cwd: Option<String>, detached: bool) -> Result<()
         let mut input = String::new();
         let _ = std::io::stdin().read_to_string(&mut input);
         let payload: Value = serde_json::from_str(&input).unwrap_or(json!({}));
-        let emit_agy_ok = || {
-            if agent == "agy" {
-                println!("{{}}");
+        if agent == "antigravity" {
+            // Antigravity reads a JSON answer from a Stop hook; anything but "continue" lets
+            // the agent stop. Answer first, so no path below can leave it waiting.
+            println!("{}", json!({"decision": "stop"}));
+            let _ = std::io::stdout().flush();
+            // Background commands still running: the agent is not done in this checkout.
+            if payload.get("fullyIdle").and_then(|v| v.as_bool()) == Some(false) {
+                return Ok(());
             }
-        };
-        // Antigravity's Stop payload carries `fullyIdle`; wait while background tasks are running.
-        if agent == "agy" && payload.get("fullyIdle").and_then(|v| v.as_bool()) == Some(false) {
-            emit_agy_ok();
-            return Ok(());
         }
         let dir = cwd
-            .or_else(|| payload.get("cwd").and_then(|v| v.as_str()).map(String::from))
-            .or_else(|| {
-                payload
-                    .get("workspacePaths")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-            })
+            .or_else(|| payload.get("cwd").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(String::from))
+            // Antigravity leaves cwd empty without a workspace; its first workspace folder then.
+            .or_else(|| payload.get("workspacePaths").and_then(|v| v.get(0)).and_then(|v| v.as_str()).map(String::from))
             .unwrap_or_default();
         if dir.is_empty() {
-            emit_agy_ok();
             return Ok(());
         }
         let exe = std::env::current_exe()?;
@@ -299,7 +291,6 @@ pub fn agent_done(agent: &str, cwd: Option<String>, detached: bool) -> Result<()
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()?;
-        emit_agy_ok();
         return Ok(());
     }
     let ctx = Ctx::load()?;
@@ -338,7 +329,7 @@ pub fn agent_done(agent: &str, cwd: Option<String>, detached: bool) -> Result<()
         let head = crate::providers::git::git(&wt, &["rev-parse", "HEAD"], 5).unwrap_or_default();
         !head.trim().is_empty() && crate::providers::git::is_merged(&repo, head.trim(), &default)
     };
-    // Codex and Antigravity CLI fire Stop after every turn, so only landed work is cleaned for them.
+    // Codex fires Stop after every turn, so only landed work is cleaned for it.
     let allowed = |landed: bool| landed || (mode == "always" && agent == "claude");
     if !allowed(is_landed()) {
         log(&format!("{} {}: work not landed yet; left alone", agent, tilde(&wt)));
@@ -411,24 +402,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agy_hooks_add_detect_and_remove_preserving_siblings() {
+    fn antigravity_hook_sits_beside_other_hooks() {
         let mut v = json!({
-            "cmux-notify": {
-                "Stop": [{"type": "command", "command": "/usr/local/bin/agy-cmux-notify Stop"}]
-            }
+            "notify": {"Stop": [{"type": "command", "command": "/usr/local/bin/notify Stop"}]},
+            "lint": {"PostToolUse": [{"matcher": "run_command", "hooks": [{"command": "./lint.sh"}]}]}
         });
-        assert!(!has_ours_agy(&v, "Stop"));
-        add_ours_agy(&mut v, "Stop", "\"/opt/poo\" hook agent-done --agent agy".into());
-        assert!(has_ours_agy(&v, "Stop"));
-        assert_eq!(v["poo"]["Stop"].as_array().unwrap().len(), 1);
-        assert_eq!(v["cmux-notify"]["Stop"].as_array().unwrap().len(), 1);
-        // Re-adding is idempotent.
-        add_ours_agy(&mut v, "Stop", "\"/opt/poo\" hook agent-done --agent agy".into());
-        assert_eq!(v["poo"]["Stop"].as_array().unwrap().len(), 1);
-        // Removing drops empty "poo" object and leaves siblings intact.
-        remove_ours_agy(&mut v, "Stop");
-        assert!(!has_ours_agy(&v, "Stop"));
-        assert!(v.get("poo").is_none());
-        assert_eq!(v["cmux-notify"]["Stop"].as_array().unwrap().len(), 1);
+        assert!(!ag_has_ours(&v, "Stop"));
+        ag_add_ours(&mut v, "Stop", "\"/opt/poo\" hook agent-done --agent antigravity".into()).unwrap();
+        ag_add_ours(&mut v, "Stop", "\"/opt/poo\" hook agent-done --agent antigravity".into()).unwrap();
+        assert!(ag_has_ours(&v, "Stop"));
+        assert_eq!(v["poo"]["Stop"].as_array().unwrap().len(), 1, "installing twice keeps one handler");
+        // Switched off in Antigravity: not installed as far as status goes.
+        v["poo"]["enabled"] = false.into();
+        assert!(!ag_has_ours(&v, "Stop"));
+        ag_remove_ours(&mut v, "Stop");
+        assert!(v.get("poo").is_none(), "poo's entry goes once empty");
+        assert_eq!(v["notify"]["Stop"].as_array().unwrap().len(), 1);
+        assert_eq!(v["lint"]["PostToolUse"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn antigravity_hook_refuses_a_poo_entry_it_did_not_write() {
+        let mut v = json!({"poo": "something else"});
+        assert!(ag_add_ours(&mut v, "Stop", "x hook agent-done".into()).is_err());
+        assert_eq!(v["poo"], "something else");
+        let mut arr = json!([1, 2]);
+        assert!(ag_add_ours(&mut arr, "Stop", "x hook agent-done".into()).is_err());
     }
 }

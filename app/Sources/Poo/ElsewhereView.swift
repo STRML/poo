@@ -16,13 +16,13 @@ struct ElsewhereView: View {
             if purgeable > 0 || snaps != nil {
                 Section("macOS") {
                     if purgeable > 0 {
-                        ElsewhereRow(symbol: "arrow.3.trianglepath", title: "Purgeable",
-                                     detail: "macOS frees this on its own when it needs room", bytes: purgeable)
+                        ElsewhereRow(symbol: "arrow.3.trianglepath", title: String(localized: "Purgeable"),
+                                     detail: String(localized: "macOS frees this on its own when it needs room"), bytes: purgeable)
                     }
                     if let snaps {
                         ElsewhereRow(symbol: "clock.arrow.circlepath",
-                                     title: "\(snaps.count) local Time Machine snapshot\(snaps.count == 1 ? "" : "s")",
-                                     detail: "Kept until the next backup or until space runs low", bytes: snaps.bytes,
+                                     title: String(localized: "\(snaps.count) local Time Machine snapshots"),
+                                     detail: String(localized: "Kept until the next backup or until space runs low"), bytes: snaps.bytes,
                                      settings: "x-apple.systempreferences:com.apple.Time-Machine-Settings.extension")
                     }
                 }

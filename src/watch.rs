@@ -22,6 +22,9 @@ pub struct WatchOptions {
 
 /// Changes outside dev folders (app caches churn constantly) update at most this often.
 const OTHER_GAP: Duration = Duration::from_secs(60);
+/// A clean in progress holds updates back (its own deletions would trigger them, and the
+/// clean saves the report itself), but never longer than this.
+const CLEAN_HOLD: Duration = Duration::from_secs(10 * 60);
 /// A build that keeps writing still shows up this often.
 const MAX_WAIT: Duration = Duration::from_secs(30);
 
@@ -45,14 +48,14 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
     let mut config_mtime = crate::fsutil::mtime(&config_file);
 
     emit(o.json, json!({"event": "ready", "roots": roots, "watching": watched}), &format!("watching {} folders for changes (Ctrl-C to stop)", watched.len()));
-    let mut cached_idx: Option<(scan::Index, Option<i64>)> = None;
-    let mut known = update(ctx, o, 0, &mut cached_idx);
+    let mut known = update(ctx, o, 0);
 
     let mut last_update = Instant::now();
     let mut first_dev: Option<Instant> = None;
     let mut last_dev = Instant::now();
     let mut other = false;
     let mut changed = 0usize;
+    let mut held_since: Option<Instant> = None;
     loop {
         // Started by the app: leave with it.
         if parent != 1 && unsafe { libc::getppid() } == 1 {
@@ -85,10 +88,10 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
         let dev_due = first_dev.map_or(false, |f| last_dev.elapsed() >= o.debounce || f.elapsed() >= MAX_WAIT);
         let other_due = other && last_update.elapsed() >= OTHER_GAP;
         if dev_due || other_due || config_changed || last_update.elapsed() >= o.every {
-            // Do not fight an active clean for CPU and disk I/O; pick up its changes once it finishes.
-            if !config_changed && crate::schedule::RunLock::is_busy() {
+            if crate::schedule::clean_running() && held_since.get_or_insert_with(Instant::now).elapsed() < CLEAN_HOLD {
                 continue;
             }
+            held_since = None;
             if config_changed {
                 config_mtime = config_now;
                 if let Err(e) = ctx.reload() {
@@ -98,7 +101,7 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
             if changed > 0 {
                 emit(o.json, json!({"event": "changed", "paths": changed}), &format!("{} folders changed", changed));
             }
-            known = update(ctx, o, changed, &mut cached_idx);
+            known = update(ctx, o, changed);
             last_update = Instant::now();
             first_dev = None;
             other = false;
@@ -108,26 +111,20 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
 }
 
 /// Updates and saves the report; returns the item paths outside dev folders worth watching.
-fn update(ctx: &Ctx, o: &WatchOptions, _changed: usize, cached_idx: &mut Option<(scan::Index, Option<i64>)>) -> HashSet<PathBuf> {
+fn update(ctx: &Ctx, o: &WatchOptions, _changed: usize) -> HashSet<PathBuf> {
     let t = Instant::now();
     // One scan at a time: a scan the app or a schedule ran meanwhile serves.
-    let (r, incremental, lock, new_idx) = match scan::scan_turn(true) {
-        scan::ScanTurn::Done(r) => (r, true, None, scan::load_index()),
+    let (r, incremental, lock) = match scan::scan_turn(true) {
+        scan::ScanTurn::Done(r) => (r, true, None),
         scan::ScanTurn::Go(lock) => {
-            // Reuse the in-memory index unless another process (like `poo clean`) updated `index.json`.
-            let disk_mtime = crate::fsutil::mtime(&scan::index_path());
-            let in_mem = match cached_idx.take() {
-                Some((idx, saved_mtime)) if saved_mtime == disk_mtime => Some(idx),
-                _ => None,
-            };
-            let (r, incremental, new_idx) = match scan::scan_incremental_with_cache(&ctx.cfg, &ctx.cat, &ScanOptions::default(), in_mem) {
-                Some((r, idx)) => (r, true, Some(idx)),
-                None => (scan::scan(&ctx.cfg, &ctx.cat, &ScanOptions::default()), false, scan::load_index()),
+            let (r, incremental) = match scan::scan_incremental(&ctx.cfg, &ctx.cat, &ScanOptions::default()) {
+                Some(r) => (r, true),
+                None => (scan::scan(&ctx.cfg, &ctx.cat, &ScanOptions::default()), false),
             };
             if let Err(e) = scan::save_report(&r) {
                 emit(o.json, json!({"event": "error", "message": e.to_string()}), &format!("could not save the report: {}", e));
             }
-            (r, incremental, Some(lock), new_idx)
+            (r, incremental, Some(lock))
         }
     };
     drop(lock);
@@ -152,14 +149,9 @@ fn update(ctx: &Ctx, o: &WatchOptions, _changed: usize, cached_idx: &mut Option<
             bytes(r.disk.free)
         ),
     );
-    let known = new_idx
-        .as_ref()
-        .map(|i| i.raws.iter().filter(|r| !r.is_virtual && r.origin != "walk" && r.origin != "worktree").map(|r| r.path.clone()).collect())
-        .unwrap_or_default();
-    if let Some(idx) = new_idx {
-        *cached_idx = Some((idx, crate::fsutil::mtime(&scan::index_path())));
-    }
-    known
+    scan::load_index()
+        .map(|i| i.raws.into_iter().filter(|r| !r.is_virtual && r.origin != "walk" && r.origin != "worktree").map(|r| r.path).collect())
+        .unwrap_or_default()
 }
 
 fn emit(json: bool, v: Value, human: &str) {

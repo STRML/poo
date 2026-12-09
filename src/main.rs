@@ -330,6 +330,69 @@ enum Cmd {
         #[arg(long, default_value_t = 600)]
         every: u64,
     },
+    /// Tell poo what you made, so it can clean up after you. Hints may go stale: poo checks
+    /// them on every scan and never deletes on a hint alone. See `poo --skill`.
+    Hint {
+        /// The build output folder, or with --checkout any folder in the checkout (default: here).
+        path: Option<std::path::PathBuf>,
+        /// Describe the checkout (written to its git dir) instead of a build output folder.
+        #[arg(long)]
+        checkout: bool,
+        /// Write to poo's hint registry instead of a .poo.json in the folder (for /tmp and
+        /// other places poo does not walk).
+        #[arg(long)]
+        registry: bool,
+        /// The project or worktree the output belongs to; once it is gone, the output is an orphan.
+        #[arg(long)]
+        owner: Option<String>,
+        /// Who made it (claude, codex, a script).
+        #[arg(long)]
+        by: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        /// What it is (xcode-derived-data, cargo-target, ...).
+        #[arg(long)]
+        kind: Option<String>,
+        /// The command that recreates it.
+        #[arg(long)]
+        rebuild: Option<String>,
+        /// rebuild, redownload or data (only ever makes poo more careful).
+        #[arg(long)]
+        cost: Option<String>,
+        /// A process using it (or, with --checkout, the agent working there).
+        #[arg(long)]
+        pid: Option<i64>,
+        /// The pid's process name, so a reused pid is not mistaken for it.
+        #[arg(long)]
+        process: Option<String>,
+        /// Safe to remove after this time (ISO 8601 or unix seconds).
+        #[arg(long)]
+        expires: Option<String>,
+        /// Safe to remove once unused this many hours.
+        #[arg(long = "idle-hours")]
+        idle_hours: Option<u32>,
+        /// Keep it warm until this time.
+        #[arg(long = "keep-until")]
+        keep_until: Option<String>,
+        /// A person reviews it before it goes.
+        #[arg(long)]
+        keep: bool,
+        /// With --checkout: what the agent is working on.
+        #[arg(long)]
+        task: Option<String>,
+        /// With --checkout: active, done, abandoned or keep. Rewrite active at least every 3 days.
+        #[arg(long)]
+        status: Option<String>,
+        /// With --checkout: the pull request for this work.
+        #[arg(long)]
+        pr: Option<String>,
+        /// With --checkout: an untracked build output folder in it (repeatable).
+        #[arg(long = "output")]
+        outputs: Vec<String>,
+        /// With --checkout: an untracked path that holds work (repeatable).
+        #[arg(long = "keep-path")]
+        keep_paths: Vec<String>,
+    },
     /// Check poo's setup and environment.
     Doctor,
     /// Empty leftovers from interrupted deletes.
@@ -585,6 +648,9 @@ enum BackupsCmd {
     /// Copy a file backup back into its folder (never overwrites).
     Restore {
         id: String,
+        /// Copy into this folder instead (the worktree recreated elsewhere, say).
+        #[arg(long, value_name = "DIR")]
+        to: Option<std::path::PathBuf>,
         #[arg(long, short)]
         yes: bool,
     },
@@ -597,7 +663,7 @@ enum BackupsCmd {
 #[derive(Subcommand)]
 enum HooksCmd {
     Status,
-    /// claude, codex, agy or all
+    /// claude, codex, antigravity (or agy) or all
     Install {
         agent: String,
         /// Confirm a change asked for by a coding agent (agents must ask the user first).
@@ -700,7 +766,7 @@ enum IntegrationCmd {
     Status,
     /// Install the skill and MCP server into a coding agent.
     Install {
-        /// claude, codex, agy, cursor, opencode, gemini, windsurf, claude-desktop, agents (shared
+        /// claude, codex, antigravity (or agy), cursor, opencode, gemini, windsurf, claude-desktop, agents (shared
         /// ~/.agents skills folder), or all (every agent found).
         agent: String,
         /// Only the skill (how agents should use poo), no MCP server.
@@ -1413,7 +1479,7 @@ fn real_main(cli: Cli) -> R {
                     check_bucket(&ctx.cat, b)?;
                 }
                 let f = Filter { buckets: bucket, tags: tag, ..Default::default() };
-                let adm = Admission { mode, max_tier: Some(mt.unwrap_or(Tier::Warm)) };
+                let adm = Admission { mode, max_tier: Some(mt.unwrap_or(Tier::Warm)), ..Default::default() };
                 ops::make_plan(&ctx, &r, &p, target, &f, adm).map_err(|e| CliError::new("not_found", 3, e.to_string()))?.items
             } else {
                 return Err(CliError::new("usage", 2, "pass item ids or --plan").hint("poo plan stale shows what --plan stale would clean"));
@@ -1843,6 +1909,7 @@ fn real_main(cli: Cli) -> R {
                 }
             }
             IntegrationCmd::Install { agent, skill_only, mcp_only, yes } => {
+                let agent = poo::agent::canonical_id(&agent).to_string();
                 // A typo fails before anything is asked or written.
                 let targets = poo::agent::status();
                 check_id("agent", &agent, &targets.iter().map(|t| t.id).chain(["all"]).collect::<Vec<_>>())?;
@@ -1872,6 +1939,7 @@ fn real_main(cli: Cli) -> R {
                 }
             }
             IntegrationCmd::Uninstall { agent } => {
+                let agent = poo::agent::canonical_id(&agent).to_string();
                 check_id("agent", &agent, &poo::agent::status().iter().map(|t| t.id).collect::<Vec<_>>())?;
                 let done = poo::agent::uninstall(&agent)?;
                 if out.json {
@@ -1962,11 +2030,12 @@ fn real_main(cli: Cli) -> R {
                         println!("{:<8} {:<9} {:<13} {}", t.id, if t.detected { "found" } else { "-" }, if t.installed { "installed" } else { "not installed" }, t.file);
                     }
                     println!("\nWhen an agent finishes in a worktree: {} (hooks.on_agent_done: landed | always | off)", ctx.cfg.hooks.on_agent_done);
-                    println!("Hooks are off until you run `poo hooks install claude|codex|agy|all`.");
+                    println!("Hooks are off until you run `poo hooks install claude|codex|antigravity|all`.");
                 }
             }
             HooksCmd::Install { agent, yes } => {
-                check_id("agent", &agent, &["claude", "codex", "agy", "all"])?;
+                let agent = poo::agent::canonical_id(&agent).to_string();
+                check_id("agent", &agent, &["claude", "codex", "antigravity", "all"])?;
                 agent_gate(yes, format!("installing the {} hook makes poo clean a worktree's build output whenever that agent finishes there", agent))?;
                 let ids: Vec<&str> = if agent == "all" { poo::hooks::status().iter().filter(|t| t.detected).map(|t| t.id).collect() } else { vec![agent.as_str()] };
                 let mut done = vec![];
@@ -1976,8 +2045,9 @@ fn real_main(cli: Cli) -> R {
                 if out.json { emit(&out, &json!({"done": done})); } else { for d in done { println!("{}", d); } }
             }
             HooksCmd::Uninstall { agent } => {
-                check_id("agent", &agent, &["claude", "codex", "agy", "all"])?;
-                let ids: Vec<&str> = if agent == "all" { vec!["claude", "codex", "agy"] } else { vec![agent.as_str()] };
+                let agent = poo::agent::canonical_id(&agent).to_string();
+                check_id("agent", &agent, &["claude", "codex", "antigravity", "all"])?;
+                let ids: Vec<&str> = if agent == "all" { vec!["claude", "codex", "antigravity"] } else { vec![agent.as_str()] };
                 let mut done = vec![];
                 for id in ids {
                     done.push(poo::hooks::uninstall(id).map_err(|e| CliError::new("hooks", 1, format!("{:#}", e)))?);
@@ -2036,6 +2106,54 @@ fn real_main(cli: Cli) -> R {
                 emit(&out, &v);
             } else {
                 print_doctor(&ctx, &roots, detected, &st);
+            }
+        }
+        Cmd::Hint { path, checkout, registry, owner, by, session, kind, rebuild, cost, pid, process, expires, idle_hours, keep_until, keep, task, status, pr, outputs, keep_paths } => {
+            let dir = path.unwrap_or_else(|| std::path::PathBuf::from("."));
+            let mut w = poo::hints::Write { outputs, keep_paths, ..Default::default() };
+            let mut set = |k: &str, v: Option<Value>| {
+                if let Some(v) = v {
+                    w.fields.insert(k.into(), v);
+                }
+            };
+            let s = |o: Option<String>| o.map(Value::String);
+            set("by", s(by));
+            set("session", s(session));
+            set("pid", pid.map(|p| json!(p)));
+            set("process", s(process));
+            if let Some(c) = &cost {
+                if !["rebuild", "redownload", "data"].contains(&c.as_str()) {
+                    return Err(anyhow::anyhow!("--cost is rebuild, redownload or data").into());
+                }
+            }
+            let (file, v) = if checkout {
+                if owner.is_some() || kind.is_some() || rebuild.is_some() || cost.is_some() || expires.is_some() || idle_hours.is_some() || keep_until.is_some() || keep || registry {
+                    return Err(anyhow::anyhow!("--checkout takes --by, --session, --pid, --process, --task, --status, --pr, --output and --keep-path").into());
+                }
+                set("task", s(task));
+                set("status", s(status));
+                set("pr", s(pr));
+                let (_, f, v) = poo::hints::write_checkout(&dir, &mut w).map_err(|e| anyhow::anyhow!(e))?;
+                (f, v)
+            } else {
+                if task.is_some() || status.is_some() || pr.is_some() || !w.outputs.is_empty() || !w.keep_paths.is_empty() {
+                    return Err(anyhow::anyhow!("--task, --status, --pr, --output and --keep-path describe a checkout: add --checkout").into());
+                }
+                let owner = owner.map(|o| std::fs::canonicalize(&o).map(|p| p.to_string_lossy().into_owned()).unwrap_or(o));
+                set("owner", s(owner));
+                set("kind", s(kind));
+                set("rebuild", s(rebuild));
+                set("cost", s(cost));
+                set("expires", s(expires));
+                set("idle_hours", idle_hours.map(|h| json!(h)));
+                set("keep_until", s(keep_until));
+                set("keep", keep.then(|| json!(true)));
+                poo::hints::write_artifact(&dir, &mut w, registry).map_err(|e| anyhow::anyhow!(e))?
+            };
+            if out.json {
+                emit(&out, &json!({"file": file, "hint": v}));
+            } else {
+                println!("Wrote {}", tilde(&file));
             }
         }
         Cmd::Gc => {
@@ -2382,7 +2500,7 @@ fn backups_cmd(ctx: &Ctx, out: &Out, cmd: BackupsCmd) -> R {
             if out.json {
                 emit(out, &json!({"backups": list, "total_bytes": total, "dir": backup::dir(), "budget_bytes": ctx.cfg.backup.max_backup_bytes, "auto_prune_days": ctx.cfg.backup.auto_prune_days}));
             } else if list.is_empty() {
-                println!("No backups. poo saves small ignored files, stashes and rescue branches here before removing worktrees.");
+                println!("No backups. poo saves ignored config files and data, stashes and rescue branches here before removing worktrees.");
             } else {
                 render::backups(&list, total, &ctx.cfg.backup);
             }
@@ -2415,15 +2533,15 @@ fn backups_cmd(ctx: &Ctx, out: &Out, cmd: BackupsCmd) -> R {
             }
             Ok(())
         }
-        BackupsCmd::Restore { id, yes } => {
+        BackupsCmd::Restore { id, to, yes } => {
             // An unknown id fails before asking for --yes.
             if !backup::list().iter().any(|b| b.id == id) {
                 return Err(CliError::new("not_found", 3, format!("no backup `{}`", id)).hint("ids come from `poo backups`"));
             }
             if !yes && !is_tty(0) {
-                return Err(CliError::new("needs_approval", 5, "restoring writes files into the original folder").hint("pass --yes"));
+                return Err(CliError::new("needs_approval", 5, "restoring writes files into the original folder (or --to)").hint("pass --yes"));
             }
-            let (msg, n) = backup::restore(&id)?;
+            let (msg, n) = backup::restore(&id, to.as_deref())?;
             if out.json {
                 emit(out, &json!({"ok": true, "message": msg, "files": n}));
             } else {
@@ -2515,7 +2633,7 @@ const HELP_GROUPS: &[(&str, &[&str])] = &[
     ("Look", &["ui", "overview", "ls", "show", "projects", "worktrees", "growth", "history"]),
     ("Clean", &["plan", "clean", "free", "backups", "gc"]),
     ("Keep it tidy", &["scan", "watch", "schedule", "hooks"]),
-    ("Agents", &["mcp", "integration", "prompt", "ask"]),
+    ("Agents", &["mcp", "integration", "prompt", "ask", "hint"]),
     ("Set up and extend", &["setup", "roots", "config", "buckets", "rules", "mods", "catalog", "suggest", "doctor", "update"]),
 ];
 

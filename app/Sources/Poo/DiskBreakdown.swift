@@ -44,22 +44,22 @@ struct DiskBreakdown {
         let bFree = left
 
         let otherHelp = trackedExceedsUsed
-            ? "Some of what Poo tracks (often simulator runtimes) lives on another volume."
-            : "System, apps, documents: everything Poo doesn't track."
+            ? String(localized: "Some of what Poo tracks (often simulator runtimes) lives on another volume.")
+            : String(localized: "System, apps, documents: everything Poo doesn't track.")
         segments = [
-            Segment(kind: .notInUse, label: "Not in use", bytes: notInUse, barBytes: bNot,
-                    help: "Nothing is using it. This is what a clean frees."),
-            Segment(kind: .inUse, label: "In use", bytes: inUse, barBytes: bIn,
-                    help: "Builds, packages and caches you're working with."),
-            Segment(kind: .checkKept, label: "Check first & kept", bytes: checkKept, barBytes: bCheck,
-                    help: "Poo won't clean these on its own."),
-            Segment(kind: .other, label: "Other files", bytes: other, barBytes: bOther, help: otherHelp),
-            Segment(kind: .free, label: "Free", bytes: free, barBytes: bFree, help: "Space macOS can use now."),
+            Segment(kind: .notInUse, label: String(localized: "Not in use"), bytes: notInUse, barBytes: bNot,
+                    help: String(localized: "Nothing is using it. This is what a clean frees.")),
+            Segment(kind: .inUse, label: String(localized: "In use"), bytes: inUse, barBytes: bIn,
+                    help: String(localized: "Builds, packages and caches you're working with.")),
+            Segment(kind: .checkKept, label: String(localized: "Check first & kept"), bytes: checkKept, barBytes: bCheck,
+                    help: String(localized: "Poo won't clean these on its own.")),
+            Segment(kind: .other, label: String(localized: "Other files"), bytes: other, barBytes: bOther, help: otherHelp),
+            Segment(kind: .free, label: String(localized: "Free"), bytes: free, barBytes: bFree, help: String(localized: "Space macOS can use now.")),
         ]
     }
 
     var caption: String {
-        "\(Fmt.bytes(total)) disk · \(Fmt.bytes(used)) used, of which Poo tracks \(Fmt.bytes(tracked)) · \(Fmt.bytes(free)) free"
+        String(localized: "\(Fmt.bytes(total)) disk · \(Fmt.bytes(used)) used, of which Poo tracks \(Fmt.bytes(tracked)) · \(Fmt.bytes(free)) free")
     }
 
     static func fill(_ k: Segment.Kind) -> AnyShapeStyle {

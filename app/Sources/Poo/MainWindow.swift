@@ -26,7 +26,7 @@ struct MainWindow: View {
                 Section("Buckets") {
                     ForEach(store.report?.visibleBuckets.sorted { $0.bytes > $1.bytes } ?? []) { b in
                         HStack {
-                            Label(b.name, systemImage: b.symbol)
+                            Label(b.displayName, systemImage: b.symbol)
                                 .textStyle(.body)
                                 .foregroundStyle(.primary)
                             Spacer()
@@ -137,9 +137,9 @@ struct ItemInspector: View {
                 .scaledControlSize(.small)
                 Divider()
                 Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 4) {
-                    row("Size", Fmt.bytes(item.total_bytes) + (item.total_bytes > item.bytes ? " (incl. nested)" : ""))
+                    row("Size", Fmt.bytes(item.total_bytes) + (item.total_bytes > item.bytes ? " " + String(localized: "(incl. nested)") : ""))
                     if item.freesDiffers, let f = item.frees {
-                        row("Frees", Fmt.bytes(f) + " (the rest is shared with clones or hard links)")
+                        row("Frees", Fmt.bytes(f) + " " + String(localized: "(the rest is shared with clones or hard links)"))
                     }
                     row("Comes back", item.comesBack)
                     row("Files", item.files.formatted())
@@ -187,14 +187,14 @@ struct ItemInspector: View {
         }
     }
 
-    private func section<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
+    private func section<C: View>(_ title: LocalizedStringKey, @ViewBuilder _ content: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).textStyle(.subheadline, weight: .semibold)
             content()
         }
     }
 
-    private func row(_ k: String, _ v: String) -> some View {
+    private func row(_ k: LocalizedStringKey, _ v: String) -> some View {
         GridRow {
             Text(k).foregroundStyle(.secondary)
             Text(v).textSelection(.enabled).lineLimit(3)
@@ -258,8 +258,8 @@ struct ProjectsView: View {
                 expanded.insert(p.path)
             }
         }
-        .toolbar { ToolbarItem { AskAgentButton(target: "projects", title: "Ask") } }
-        .freshSubtitle(Fmt.count(projects.count, "project"))
+        .toolbar { ToolbarItem { AskAgentButton(target: "projects", title: String(localized: "Ask")) } }
+        .freshSubtitle(Fmt.projects(projects.count))
     }
 
     private static func tag(_ p: Project) -> String { "project:" + p.path }
@@ -380,10 +380,10 @@ struct ProjectRow: View {
 
     static func policyLabel(_ p: String) -> String {
         switch p {
-        case "auto": return "Auto"
-        case "active": return "Keep warm"
-        case "stale": return "Treat as unused"
-        case "protected": return "Protected"
+        case "auto": return String(localized: "Auto")
+        case "active": return String(localized: "Keep warm")
+        case "stale": return String(localized: "Treat as unused")
+        case "protected": return String(localized: "Protected")
         default: return p.capitalized
         }
     }
@@ -399,9 +399,9 @@ struct ProjectRow: View {
 
     private func statusText(_ p: Project) -> String {
         switch p.status {
-        case "active": return "Active"
-        case "idle": return "Idle"
-        case "stale": return "Not touched lately"
+        case "active": return String(localized: "Active")
+        case "idle": return String(localized: "Idle")
+        case "stale": return String(localized: "Not touched lately")
         default: return p.status.capitalized
         }
     }
@@ -440,7 +440,7 @@ struct WorktreesView: View {
                     HStack {
                         Text(Fmt.tilde(g.id)).textStyle(.headline).lineLimit(1).truncationMode(.middle)
                         Spacer()
-                        Text("\(Fmt.count(g.checkouts.count, "checkout")) · \(Fmt.bytes(g.bytes))")
+                        Text("\(Fmt.checkouts(g.checkouts.count)) · \(Fmt.bytes(g.bytes))")
                             .monospacedDigit()
                             .fixedSize()
                     }
@@ -457,8 +457,8 @@ struct WorktreesView: View {
             }
         }
         .navigationTitle("Worktrees")
-        .freshSubtitle(Fmt.count(groups.reduce(0) { $0 + $1.checkouts.count - 1 }, "worktree"))
-        .toolbar { ToolbarItem { AskAgentButton(target: "worktrees", title: "Ask") } }
+        .freshSubtitle(Fmt.worktrees(groups.reduce(0) { $0 + $1.checkouts.count - 1 }))
+        .toolbar { ToolbarItem { AskAgentButton(target: "worktrees", title: String(localized: "Ask")) } }
     }
 }
 
@@ -468,13 +468,13 @@ struct WorktreeRow: View {
     var item: Item?
 
     private var title: String {
-        project.kind == "repo" ? "\(project.name) (main checkout)" : (item?.name ?? project.name)
+        project.kind == "repo" ? String(localized: "\(project.name) (main checkout)") : (item?.name ?? project.name)
     }
 
     private var subtitle: String {
-        var parts: [String] = [project.branch ?? "detached"]
-        if project.dirty == true { parts.append("uncommitted changes") }
-        if project.merged == true { parts.append("merged") }
+        var parts: [String] = [project.branch ?? String(localized: "detached")]
+        if project.dirty == true { parts.append(String(localized: "uncommitted changes")) }
+        if project.merged == true { parts.append(String(localized: "merged")) }
         return parts.joined(separator: " · ")
     }
 
@@ -544,7 +544,7 @@ struct ErrorBanner: View {
 /// Opens Settings › General, where the dev folders are.
 struct DevFoldersButton: View {
     @Environment(\.openSettings) private var openSettings
-    var title = "Add Dev Folders…"
+    var title: LocalizedStringKey = "Add Dev Folders…"
 
     var body: some View {
         Button(title) {

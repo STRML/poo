@@ -259,92 +259,6 @@ pub fn run_capture(cmd: &[&str], timeout_secs: u64) -> Option<String> {
     run_capture_bytes(cmd, timeout_secs).map(|out| String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Waits for `child` to exit until `deadline`, stopping its process group on expiry.
-/// On macOS, uses kqueue `EVFILT_PROC` (`NOTE_EXIT`) so fast commands wake immediately with
-/// zero polling sleep.
-#[cfg(target_os = "macos")]
-fn wait_until(child: &mut std::process::Child, deadline: std::time::Instant) -> Result<Option<std::process::ExitStatus>, std::io::Error> {
-    if let Some(st) = child.try_wait()? {
-        return Ok(Some(st));
-    }
-    let pid = child.id() as usize;
-    let kq = unsafe { libc::kqueue() };
-    if kq >= 0 {
-        struct Kq(libc::c_int);
-        impl Drop for Kq {
-            fn drop(&mut self) {
-                unsafe { libc::close(self.0) };
-            }
-        }
-        let _kq = Kq(kq);
-        let kev = libc::kevent {
-            ident: pid,
-            filter: libc::EVFILT_PROC,
-            flags: libc::EV_ADD | libc::EV_ONESHOT,
-            fflags: libc::NOTE_EXIT,
-            data: 0,
-            udata: std::ptr::null_mut(),
-        };
-        loop {
-            if let Some(st) = child.try_wait()? {
-                return Ok(Some(st));
-            }
-            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
-                stop_group(child);
-                return Ok(None);
-            };
-            let ts = libc::timespec {
-                tv_sec: left.as_secs() as libc::time_t,
-                tv_nsec: left.subsec_nanos() as libc::c_long,
-            };
-            let mut out: libc::kevent = unsafe { std::mem::zeroed() };
-            let n = unsafe { libc::kevent(kq, &kev, 1, &mut out, 1, &ts) };
-            if n > 0 {
-                return child.wait().map(Some);
-            }
-            if n == 0 {
-                if let Some(st) = child.try_wait()? {
-                    return Ok(Some(st));
-                }
-                stop_group(child);
-                return Ok(None);
-            }
-            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            if err == libc::EINTR {
-                continue;
-            }
-            // ESRCH: child exited before EVFILT_PROC registered.
-            if err == libc::ESRCH {
-                return child.wait().map(Some);
-            }
-            break;
-        }
-    }
-    wait_poll_until(child, deadline)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn wait_until(child: &mut std::process::Child, deadline: std::time::Instant) -> Result<Option<std::process::ExitStatus>, std::io::Error> {
-    wait_poll_until(child, deadline)
-}
-
-fn wait_poll_until(child: &mut std::process::Child, deadline: std::time::Instant) -> Result<Option<std::process::ExitStatus>, std::io::Error> {
-    let mut nap = std::time::Duration::from_millis(1);
-    loop {
-        match child.try_wait()? {
-            Some(status) => return Ok(Some(status)),
-            None => {
-                if std::time::Instant::now() > deadline {
-                    stop_group(child);
-                    return Ok(None);
-                }
-                std::thread::sleep(nap);
-                nap = (nap * 2).min(std::time::Duration::from_millis(20));
-            }
-        }
-    }
-}
-
 pub(crate) fn run_capture_bytes(cmd: &[&str], timeout_secs: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
@@ -366,14 +280,73 @@ pub(crate) fn run_capture_bytes(cmd: &[&str], timeout_secs: u64) -> Option<Vec<u
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     match wait_until(&mut child, deadline) {
-        Ok(Some(status)) => {
+        Waited::Exited(status) => {
             let out = finish_reading(&child, &rx, deadline);
             if status.success() { out } else { None }
         }
-        Ok(None) => None,
+        Waited::TimedOut | Waited::Failed(_) => None,
+    }
+}
+
+enum Waited {
+    Exited(std::process::ExitStatus),
+    /// Past the deadline: its process group was killed and it was reaped.
+    TimedOut,
+    Failed(String),
+}
+
+/// Waits for `child` to exit, or kills its process group at `deadline`. Returns the moment it
+/// exits instead of polling on a timer (a git call takes a few ms; a 20 ms poll tripled it).
+/// A helper thread blocks in waitid(WNOWAIT), which sees the exit without reaping: the pid
+/// stays the child's until `child.wait()` here, so killing its group on a timeout can never
+/// hit a process that reused the number.
+fn wait_until(child: &mut std::process::Child, deadline: std::time::Instant) -> Waited {
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        loop {
+            let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT) };
+            if r == 0 {
+                let _ = tx.send(true);
+                return;
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                let _ = tx.send(false);
+                return;
+            }
+        }
+    });
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    match rx.recv_timeout(left) {
+        Ok(true) => {}
+        // waitid itself failed: watch with try_wait instead, so the deadline still holds.
+        Ok(false) => loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Waited::Exited(status),
+                Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Ok(None) => {
+                    stop_group(child);
+                    return Waited::TimedOut;
+                }
+                Err(e) => {
+                    stop_group(child);
+                    return Waited::Failed(e.to_string());
+                }
+            }
+        },
         Err(_) => {
-            stop_group(&mut child);
-            None
+            // Still running (unreaped, so the group id is still its own): stop all of it.
+            stop_group(child);
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(1));
+            return Waited::TimedOut;
+        }
+    }
+    match child.wait() {
+        Ok(status) => Waited::Exited(status),
+        Err(e) => {
+            stop_group(child);
+            Waited::Failed(e.to_string())
         }
     }
 }
@@ -453,16 +426,13 @@ pub fn run_probe(argv: &[String], stdin: Option<&[u8]>, timeout_secs: u64) -> Pr
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
     match wait_until(&mut child, deadline) {
-        Ok(Some(status)) => {
+        Waited::Exited(status) => {
             let text = finish_reading(&child, &rx, deadline);
             let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(300).collect::<String>();
             if status.success() { Probe::Yes } else { Probe::No(line) }
         }
-        Ok(None) => Probe::Unknown(format!("`{}` did not answer within {}s", argv.join(" "), timeout_secs.max(1))),
-        Err(e) => {
-            stop_group(&mut child);
-            Probe::Unknown(e.to_string())
-        }
+        Waited::TimedOut => Probe::Unknown(format!("`{}` did not answer within {}s", argv.join(" "), timeout_secs.max(1))),
+        Waited::Failed(e) => Probe::Unknown(e),
     }
 }
 
@@ -518,6 +488,18 @@ mod tests {
     }
 
     /// A timeout kills the whole group, not only the direct child.
+    #[test]
+    fn quick_commands_return_without_waiting_for_a_poll() {
+        // A 20 ms poll made 50 runs of `true` take at least a second.
+        let t = std::time::Instant::now();
+        for _ in 0..50 {
+            assert_eq!(run_probe(&["/usr/bin/true".into()], None, 5), Probe::Yes);
+            assert!(run_capture(&["/bin/echo", "x"], 5).is_some());
+        }
+        assert!(t.elapsed() < std::time::Duration::from_millis(900), "{:?}", t.elapsed());
+        assert_eq!(run_probe(&["/usr/bin/false".into()], None, 5), Probe::No(String::new()));
+    }
+
     #[test]
     fn timeout_kills_grandchildren() {
         let dir = std::env::temp_dir().join(format!("poo-util-pg-{}", std::process::id()));

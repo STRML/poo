@@ -24,6 +24,26 @@ final class ModelTests: XCTestCase {
         XCTAssertFalse(r.buckets.isEmpty)
     }
 
+    /// Bucket and plan names from the built-in mod translate through the compiled Core catalog,
+    /// keyed by the English the CLI reports; anything else (a renamed bucket) stays as given.
+    func testCoreTextTranslatesShippedNamesAndKeepsOthers() throws {
+        let catalog = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Resources/Core.xcstrings").standardized
+        let out = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: out) }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        p.arguments = ["xcstringstool", "compile", catalog.path, "--output-directory", out.path]
+        try p.run()
+        p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 0)
+        // A bundle rooted at de.lproj finds Core.strings without picking a language.
+        let de = try XCTUnwrap(Bundle(url: out.appendingPathComponent("de.lproj")))
+        XCTAssertEqual(localizedCoreText("Build output", bundle: de), "Build-Ausgabe")
+        XCTAssertEqual(localizedCoreText("Not in use", bundle: de), "Nicht in Verwendung")
+        XCTAssertEqual(localizedCoreText("My builds", bundle: de), "My builds")
+    }
+
     /// `erasing_bytes` is newer than the app: older CLIs leave it out, and a dry run never erases.
     @MainActor func testCleanResultErasingBytes() throws {
         let base = #"{"dry_run":false,"freed_bytes":1000,"cleaned":2,"skipped":0,"failed":0,"disk_free_after":5000,"results":[]"#

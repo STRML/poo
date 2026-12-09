@@ -68,7 +68,7 @@ struct BrowseView: View {
         }
         .topBar { filterBar(bucket: bucket) }
         .searchable(text: $nav.browse.query, placement: .toolbar, prompt: "Name or path")
-        .navigationTitle(lockedBucket != nil ? (bucket?.name ?? "Bucket") : "Browse")
+        .navigationTitle(lockedBucket != nil ? (bucket?.displayName ?? String(localized: "Bucket")) : String(localized: "Browse"))
         .freshSubtitle(subtitle(groups))
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
@@ -85,8 +85,8 @@ struct BrowseView: View {
                 } label: {
                     Label("Group and Sort", systemImage: "line.3.horizontal.decrease")
                 }
-                .help("Group by \(nav.browse.grouping.label.lowercased()), sorted by \(nav.browse.sorting.label.lowercased())")
-                AskAgentButton(target: askTarget(groups), title: "Ask")
+                .help("Group by \(nav.browse.grouping.label), sorted by \(nav.browse.sorting.label)")
+                AskAgentButton(target: askTarget(groups), title: String(localized: "Ask"))
                 Button { nav.inspector.toggle() } label: { Label("Inspector", systemImage: "sidebar.right") }
                     .help("Show the selected item's details (⌥⌘I)")
             }
@@ -119,7 +119,7 @@ struct BrowseView: View {
     private func subtitle(_ groups: [ItemGroup]) -> String {
         let n = groups.reduce(0) { $0 + $1.items.count }
         let b = groups.reduce(UInt64(0)) { $0 + $1.bytes }
-        return "\(Fmt.count(n, "item")) · \(Fmt.bytes(b))"
+        return "\(Fmt.items(n)) · \(Fmt.bytes(b))"
     }
 
     private func subtitle(_ i: Item, _ g: BrowseFilter.Grouping) -> String {
@@ -228,14 +228,14 @@ struct BrowseView: View {
                 )) {
                     Text("All buckets").tag(String?.none)
                     Divider()
-                    ForEach(store.report?.visibleBuckets ?? []) { b in Text(b.name).tag(String?.some(b.id)) }
+                    ForEach(store.report?.visibleBuckets ?? []) { b in Text(b.displayName).tag(String?.some(b.id)) }
                 }
                 .labelsHidden()
                 .scaledControlSize(.small)
                 .fixedSize()
             } else if let bucket {
-                Text(bucket.description).textStyle(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    .help(bucket.description)
+                Text(bucket.displayDescription).textStyle(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    .help(bucket.displayDescription)
             }
             if let g = nav.browse.group {
                 Button { nav.browse.group = nil } label: {
@@ -253,9 +253,9 @@ struct BrowseView: View {
 
     private func statusHelp(_ s: ItemStatus) -> String {
         switch s {
-        case .notInUse: return "Junk, Unused and Idle: nothing is using these right now"
-        case .inUse: return "In use and Active now: you are working with these"
-        case .needsLook: return "Check first and Kept: Poo won't clean these on its own"
+        case .notInUse: return String(localized: "Junk, Unused and Idle: nothing is using these right now")
+        case .inUse: return String(localized: "In use and Active now: you are working with these")
+        case .needsLook: return String(localized: "Check first and Kept: Poo won't clean these on its own")
         }
     }
 
@@ -287,7 +287,7 @@ struct BrowseView: View {
         var out: [ItemGroup]
         switch filter.grouping {
         case .none:
-            return sorted.isEmpty ? [] : [make("all", "All items", nil, nil, nil, sorted)]
+            return sorted.isEmpty ? [] : [make("all", String(localized: "All items"), nil, nil, nil, sorted)]
         case .type:
             var order: [String] = []
             var acc: [String: [Item]] = [:]
@@ -299,7 +299,7 @@ struct BrowseView: View {
             out = order.map { k in
                 let its = acc[k]!
                 let b = buckets[its[0].bucket]
-                return make(k, its[0].group, b?.name, b?.symbol, b.map(\.swiftColor), its)
+                return make(k, its[0].group, b?.displayName, b?.symbol, b.map(\.swiftColor), its)
             }
         case .project:
             var order: [String] = []
@@ -311,7 +311,7 @@ struct BrowseView: View {
             }
             out = order.map { k in
                 k.isEmpty
-                    ? make("~none", "Not in a project", "caches, tools and system", "tray.2", nil, acc[k]!)
+                    ? make("~none", String(localized: "Not in a project"), String(localized: "caches, tools and system"), "tray.2", nil, acc[k]!)
                     : make(k, URL(fileURLWithPath: k).lastPathComponent, Fmt.tilde(k), "folder", nil, acc[k]!)
             }
         case .status:
@@ -352,7 +352,7 @@ struct SelectionBar: View {
                 Button("Deselect All") { store.selection.removeAll() }
                     .buttonStyle(.link)
                 Spacer()
-                AskAgentButton(target: "items:" + items.prefix(60).map(\.id).joined(separator: ","), title: "Ask about selected")
+                AskAgentButton(target: "items:" + items.prefix(60).map(\.id).joined(separator: ","), title: String(localized: "Ask about selected"))
                 Button("Clean \(Fmt.bytes(items.reduce(0) { $0 + $1.total_bytes }))…") { nav.review(items: items) }
                     .buttonStyle(.borderedProminent)
                     .disabled(store.busy)

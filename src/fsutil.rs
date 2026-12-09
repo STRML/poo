@@ -365,55 +365,12 @@ impl SizeCtx {
     }
 
     /// Sizes a directory tree without following symlinks or crossing devices.
-    /// Avoids allocating/sorting per-child breakdown structs in recursive subtrees.
     pub fn size_dir(&self, path: &Path, dev: u64, exclude: &HashSet<PathBuf>) -> Sized {
         if self.cancel.load(Ordering::Relaxed) {
             return Sized::default();
         }
         let entries = read_entries(path);
-        let mut total = Sized::default();
-        let mut dirs = vec![];
-        for e in &entries {
-            if !exclude.is_empty() && exclude.contains(&e.path) {
-                continue;
-            }
-            if e.is_dir && !e.is_symlink {
-                if e.dev == dev {
-                    dirs.push(e);
-                }
-                continue;
-            }
-            let b = self.file_bytes(e);
-            total.bytes += b;
-            total.frees += if b == 0 { 0 } else { e.private.min(b) };
-            total.files += 1;
-            total.newest = total.newest.max(e.mtime);
-        }
-        self.files.fetch_add(total.files, Ordering::Relaxed);
-        self.bytes.fetch_add(total.bytes, Ordering::Relaxed);
-        if dirs.len() == 1 {
-            let d = dirs[0];
-            let mut s = self.size_dir(&d.path, dev, exclude);
-            s.bytes += d.alloc;
-            s.frees += d.alloc;
-            self.remember(&d.path, s);
-            total = total.add(s);
-        } else if !dirs.is_empty() {
-            let sub: Vec<Sized> = dirs
-                .par_iter()
-                .map(|d| {
-                    let mut s = self.size_dir(&d.path, dev, exclude);
-                    s.bytes += d.alloc;
-                    s.frees += d.alloc;
-                    self.remember(&d.path, s);
-                    s
-                })
-                .collect();
-            for s in sub {
-                total = total.add(s);
-            }
-        }
-        total
+        self.size_entries(&entries, dev, exclude).0
     }
 
     /// Sizes already-read entries and returns per-child sizes for breakdowns.
@@ -456,7 +413,6 @@ impl SizeCtx {
             total = total.add(s);
         }
         children.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-        children.truncate(16);
         (total, children)
     }
 
@@ -515,7 +471,6 @@ impl SizeCtx {
             total = total.add(s);
         }
         children.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-        children.truncate(16);
         (total, children)
     }
 
