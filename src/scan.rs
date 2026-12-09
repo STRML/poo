@@ -1082,7 +1082,7 @@ fn worktree_git(p: &FoundProject, explainer: &crate::ignored::Explainer, default
     let (landed, unpushed) = if let Some(head) = &head {
         let landing = git::worktree_landing(&repo, head, targets, p.branch.as_deref(), prs);
         let unpushed = git::unpushed_reason(&repo, head, &landing);
-        (landing.landed, unpushed)
+        (landing.evidence().cloned(), unpushed)
     } else {
         (None, Some("could not verify that the worktree's commits are on a remote".into()))
     };

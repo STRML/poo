@@ -144,11 +144,7 @@ fn git(dir: &str, args: &[&str]) -> Option<String> {
 
 /// `stash@{n}` currently holding the stash with this message.
 fn find_stash(repo: &str, message: &str) -> Option<String> {
-    let out = git(repo, &["stash", "list", "--format=%gd%x00%gs"])?;
-    out.lines().find_map(|l| {
-        let (r, subject) = l.split_once('\0')?;
-        subject.ends_with(message).then(|| r.to_string())
-    })
+    crate::providers::git::stash_by_message(Path::new(repo), message).map(|entry| entry.selector)
 }
 
 fn exists(b: &Backup) -> bool {

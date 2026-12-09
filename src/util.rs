@@ -260,6 +260,14 @@ pub fn run_capture(cmd: &[&str], timeout_secs: u64) -> Option<String> {
 }
 
 pub(crate) fn run_capture_bytes(cmd: &[&str], timeout_secs: u64) -> Option<Vec<u8>> {
+    let (status, out) = run_capture_with_status(cmd, timeout_secs)?;
+    status.success().then_some(out)
+}
+
+pub(crate) fn run_capture_with_status(
+    cmd: &[&str],
+    timeout_secs: u64,
+) -> Option<(std::process::ExitStatus, Vec<u8>)> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -280,10 +288,7 @@ pub(crate) fn run_capture_bytes(cmd: &[&str], timeout_secs: u64) -> Option<Vec<u
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     match wait_until(&mut child, deadline) {
-        Waited::Exited(status) => {
-            let out = finish_reading(&child, &rx, deadline);
-            if status.success() { out } else { None }
-        }
+        Waited::Exited(status) => finish_reading(&child, &rx, deadline).map(|out| (status, out)),
         Waited::TimedOut | Waited::Failed(_) => None,
     }
 }

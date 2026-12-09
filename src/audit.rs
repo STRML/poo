@@ -19,6 +19,8 @@ pub struct Report {
     items: Vec<Value>,
     runs: Vec<AuditedRun>,
     summary: Summary,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    malformed_history_lines: Vec<usize>,
     pub exit_code: u8,
 }
 
@@ -68,13 +70,18 @@ pub fn report(since: i64, all: bool) -> Result<Report> {
     let mut failed_runs: HashMap<String, HashSet<String>> = HashMap::new();
     let mut rebuilt_paths = HashSet::new();
     let mut measured = HashMap::new();
+    let mut malformed_history_lines = Vec::new();
     for run in runs.iter().filter(|run| run.status != "finished") {
         *summary.counts.entry(run.status).or_default() += 1;
     }
-    for mut row in crate::clean::read_history()? {
-        let Some(at) = row["at"].as_i64().filter(|at| *at >= since) else {
+    for (line, row) in crate::clean::read_history()? {
+        let Some((mut row, at)) = row.and_then(|row| row["at"].as_i64().map(|at| (row, at))) else {
+            malformed_history_lines.push(line);
             continue;
         };
+        if at < since {
+            continue;
+        }
         let path = row["path"].as_str().unwrap_or_default().to_string();
         match row["status"].as_str() {
             Some("refused") => {
@@ -124,7 +131,11 @@ pub fn report(since: i64, all: bool) -> Result<Report> {
         .into_iter()
         .filter_map(|(path, runs)| (runs.len() >= 2).then_some((path, runs.len())))
         .collect();
-    let exit_code = if ["interrupted", "LOST", "backup-missing"].iter().any(|v| summary.counts.contains_key(v)) {
+    malformed_history_lines.reverse();
+    if !malformed_history_lines.is_empty() {
+        summary.counts.insert("malformed", malformed_history_lines.len());
+    }
+    let exit_code = if ["interrupted", "LOST", "backup-missing", "malformed"].iter().any(|v| summary.counts.contains_key(v)) {
         3
     } else {
         0
@@ -134,6 +145,7 @@ pub fn report(since: i64, all: bool) -> Result<Report> {
         items,
         runs: runs.into_iter().filter(|run| all || run.status != "finished").collect(),
         summary,
+        malformed_history_lines,
         exit_code,
     })
 }
@@ -149,43 +161,59 @@ fn read_runs(since: i64) -> Result<Vec<AuditedRun>> {
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().is_none_or(|ext| ext != "json") || !entry.file_type()?.is_file() {
+        if path.extension().is_none_or(|ext| ext != "json") {
             continue;
         }
-        let read = || -> Result<Snapshot> {
-            Ok(serde_json::from_reader(io::BufReader::new(
-                fs::File::open(&path)?,
-            ))?)
-        };
-        let mut snapshot =
-            read().with_context(|| format!("reading run snapshot {}", path.display()))?;
-        if snapshot.started_at >= since {
-            let run = entry.file_name().to_string_lossy().into_owned();
-            let status = if snapshot.finished_at.is_some() {
-                "finished"
-            } else if crate::schedule::snapshot_is_running(&run) {
-                "running"
-            } else {
-                // The final atomic rename may have happened between our read and the lock check.
-                snapshot = read().with_context(|| format!("reading run snapshot {}", path.display()))?;
-                if snapshot.finished_at.is_some() {
-                    "finished"
-                } else if snapshot.items.iter().any(|item| item.outcome == Outcome::Pending) {
-                    "interrupted"
-                } else {
-                    "unfinished"
-                }
-            };
-            runs.push(AuditedRun {
-                run,
-                status,
-                interrupted: status == "interrupted",
-                snapshot,
-            });
+        let run = entry.file_name().to_string_lossy().into_owned();
+        if runs::started_at_from_name(&run).is_some_and(|at| at < since) {
+            continue;
         }
+        match entry.file_type() {
+            Ok(ty) if ty.is_file() => {}
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("checking {}", path.display())),
+        }
+        let Some(mut snapshot) = read_snapshot(&path)? else { continue };
+        if snapshot.started_at < since {
+            continue;
+        }
+        let status = if snapshot.finished_at.is_some() {
+            "finished"
+        } else if crate::schedule::snapshot_is_running(&run) {
+            "running"
+        } else {
+            // The final atomic rename may have happened between our read and the lock check.
+            let Some(final_snapshot) = read_snapshot(&path)? else { continue };
+            snapshot = final_snapshot;
+            if snapshot.finished_at.is_some() {
+                "finished"
+            } else if snapshot.items.iter().any(|item| item.outcome == Outcome::Pending) {
+                "interrupted"
+            } else {
+                "unfinished"
+            }
+        };
+        runs.push(AuditedRun {
+            run,
+            status,
+            interrupted: status == "interrupted",
+            snapshot,
+        });
     }
     runs.sort_by(|a, b| (b.snapshot.started_at, &b.run).cmp(&(a.snapshot.started_at, &a.run)));
     Ok(runs)
+}
+
+fn read_snapshot(path: &Path) -> Result<Option<Snapshot>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("opening run snapshot {}", path.display())),
+    };
+    serde_json::from_reader(io::BufReader::new(file))
+        .map(Some)
+        .with_context(|| format!("reading run snapshot {}", path.display()))
 }
 
 fn audit_item(row: &mut Value) -> &'static str {
@@ -211,17 +239,15 @@ fn audit_item(row: &mut Value) -> &'static str {
             return "unverifiable";
         }
     }
-    let Some(head) = evidence["head"]
-        .as_str()
-        .filter(|h| matches!(h.len(), 40 | 64) && h.bytes().all(|b| b.is_ascii_hexdigit()))
-    else {
+    let Some(head) = evidence["head"].as_str().filter(|h| git_oid(h)) else {
         return "unverifiable";
     };
     let reached = ref_reachability(repo, head);
     let landed = match evidence["landed"].as_str() {
         Some("ancestor" | "tree" | "patch") => Some(true),
-        Some("pr") => evidence["ahead"].as_u64().map(|ahead| ahead == 0),
-        Some("none" | "gone") => Some(false),
+        Some("pr") if evidence["merged_head"].as_str().is_some_and(git_oid)
+            && evidence["ahead"].as_u64() == Some(0) => Some(true),
+        Some("none") => Some(false),
         _ => None,
     };
     let branch = evidence["branch"]
@@ -252,6 +278,10 @@ fn audit_item(row: &mut Value) -> &'static str {
     }
 }
 
+fn git_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn backups_exist(repo: &Path, evidence: &Value, notes: &Value) -> Option<bool> {
     let note = |prefix: &str, suffix: &str| {
         notes.as_array()?.iter().find_map(|note| {
@@ -268,16 +298,24 @@ fn backups_exist(repo: &Path, evidence: &Value, notes: &Value) -> Option<bool> {
             return Some(false);
         }
     }
-    let stash = evidence["stash"].as_str()
-        .or_else(|| note("stashed uncommitted work as \"", "\" in "));
-    if let Some(stash) = stash {
-        let list = git::git(repo, &["stash", "list", "--format=%gd%x00%H%x00%gs"], 5)?;
-        return Some(list.lines().any(|line| {
-            let Some((selector, entry)) = line.split_once('\0') else { return false };
-            let Some((head, subject)) = entry.split_once('\0') else { return false };
-            stash == head || stash == selector || (stash == "refs/stash" && selector == "stash@{0}")
-                || subject.strip_prefix("On ").and_then(|s| s.split_once(": ")).is_some_and(|(_, message)| message == stash)
-        }));
+    let stash = evidence["stash"].as_str();
+    if let Some(message) = note("stashed uncommitted work as \"", "\" in ") {
+        let entries = git::stash_entries(repo)?;
+        let mut matching = entries.iter().filter(|entry| entry.message.as_deref() == Some(message));
+        // Older rows could record a different stash's hash when another checkout stashed.
+        let Some(first) = matching.next() else { return Some(false) };
+        if Some(first.oid.as_str()) == stash {
+            return Some(true);
+        }
+        let Some(second) = matching.next() else { return Some(true) };
+        return std::iter::once(second).chain(matching)
+            .any(|entry| Some(entry.oid.as_str()) == stash).then_some(true);
+    }
+    if let Some(oid) = stash {
+        if !git_oid(oid) {
+            return None;
+        }
+        return Some(git::stash_entries(repo)?.iter().any(|entry| entry.oid == oid));
     }
     Some(true)
 }
@@ -344,6 +382,9 @@ impl Report {
         }
         for (verdict, count) in &self.summary.counts {
             line(format!("  {verdict:14} {count}"));
+        }
+        for number in &self.malformed_history_lines {
+            line(format!("  malformed history.jsonl line {number}"));
         }
         for item in &self.items {
             let verdict = item["verdict"].as_str().or(item["status"].as_str()).unwrap_or("unknown");

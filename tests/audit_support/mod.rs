@@ -3,6 +3,7 @@
 
 use serde_json::{json, Value};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
@@ -102,6 +103,12 @@ notify = false
 
     pub fn scan(&self) {
         self.json(&["scan", "--root", self.dev.to_str().unwrap()]);
+    }
+
+    pub fn wrap_git(&self, script: &str) {
+        let path = self.root.join("bin/git");
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     pub fn item(&self, path: &Path) -> Value {
@@ -207,6 +214,8 @@ notify = false
             .args(args)
             .current_dir(dir)
             .env("HOME", &self.home)
+            .env("POO_HOME", self.root.join("poo"))
+            .env("TMPDIR", self.root.join("tmp"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .unwrap();
