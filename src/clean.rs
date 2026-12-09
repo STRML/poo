@@ -772,6 +772,19 @@ impl LiveCheckout {
     }
 }
 
+fn dirty_refusal(dirty: &git::DirtyState, opts: &CleanOptions) -> Option<String> {
+    if !dirty.is_dirty() {
+        return None;
+    }
+    if opts.mode < RiskLevel::Force {
+        return Some(format!("has uncommitted work ({}); needs --include-in-use, which stashes it first", dirty.summary()));
+    }
+    if !opts.backup.stash_dirty && opts.mode < RiskLevel::Danger {
+        return Some("has uncommitted work and backup.stash_dirty is off; needs --dangerously-include-protected, which discards it".into());
+    }
+    None
+}
+
 /// What a worktree holds now that removing it would lose for good, whatever the report said:
 /// checkouts inside it (a clone in vendor/, an agent's worktree, a submodule) go with it, and
 /// poo cannot stash or rescue their work. Refused below danger mode; warnings in it.
@@ -804,6 +817,12 @@ fn worktree_admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &
             return Err(format!("{} (needs --include-in-use)", e));
         }
         warnings.push(format!("recent: {}", e));
+    }
+    if mode < RiskLevel::Force || (!opts.backup.stash_dirty && mode < RiskLevel::Danger) {
+        let dirty = git::dirty_state(wt, &worktree_artifacts(item)).ok_or("could not read git status")?;
+        if let Some(reason) = dirty_refusal(&dirty, opts) {
+            return Err(reason);
+        }
     }
     // With rescue branches on, the removal itself asks (right before it removes) and saves them.
     if !opts.backup.rescue_branches && unreachable_head(item)?.is_some() {
@@ -930,10 +949,10 @@ fn remove_worktree(item: &Item, cat: &Catalog, opts: &CleanOptions, notes: &mut 
     // 2. Re-check uncommitted work now. Build output poo knows about does not count.
     let artifacts = worktree_artifacts(item);
     let dirty = git::dirty_state(wt, &artifacts).ok_or("could not read git status")?;
+    if let Some(reason) = dirty_refusal(&dirty, opts) {
+        return Err(reason);
+    }
     if dirty.is_dirty() {
-        if mode < RiskLevel::Force {
-            return Err(format!("has uncommitted work ({}); needs --include-in-use, which stashes it first", dirty.summary()));
-        }
         if cfgb.stash_dirty {
             // Stash only the real work, never untracked build output, into the stash every
             // checkout of the repo shares.
@@ -965,8 +984,6 @@ fn remove_worktree(item: &Item, cat: &Catalog, opts: &CleanOptions, notes: &mut 
                 exists: true,
             }).map_err(|e| format!("could not record worktree stash: {}", e))?;
             notes.push(format!("stashed uncommitted work as \"{}\" in {} (backup {})", msg, tilde(Path::new(&repo)), b.id));
-        } else if mode < RiskLevel::Danger {
-            return Err("has uncommitted work and backup.stash_dirty is off; needs --dangerously-include-protected, which discards it".into());
         } else {
             notes.push(format!("discarded uncommitted work ({}) because backup.stash_dirty is off", dirty.summary()));
         }
@@ -1406,9 +1423,11 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
         };
         match admitted {
             Err(e) => {
-                if !opts.dry_run && (e.contains("could not tell") || procs_unknown) {
-                    log_outcome(item, opts, &history_evidence(item, cat, opts, &live), HistoryOutcome::Skipped(&e));
-                    crate::telemetry::clean_skipped(item, &e, opts);
+                if !opts.dry_run {
+                    log_outcome(item, opts, &history_evidence(item, cat, opts, &live), HistoryOutcome::Refused(&e));
+                    if e.contains("could not tell") || procs_unknown {
+                        crate::telemetry::clean_skipped(item, &e, opts);
+                    }
                 }
                 res.reason = Some(e);
                 results.push(res);
@@ -1694,6 +1713,7 @@ fn history_evidence<'a>(item: &'a Item, cat: &Catalog, opts: &CleanOptions, live
 enum HistoryOutcome<'a> {
     Cleaned(u64, &'a [String]),
     Skipped(&'a str),
+    Refused(&'a str),
     Failed(&'a str),
 }
 
@@ -1716,8 +1736,13 @@ fn log_outcome(item: &Item, opts: &CleanOptions, evidence: &HistoryEvidence<'_>,
             row["bytes"] = serde_json::json!(bytes);
             row["notes"] = serde_json::json!(notes);
         }
-        HistoryOutcome::Skipped(reason) | HistoryOutcome::Failed(reason) => {
-            row["status"] = serde_json::json!(if matches!(outcome, HistoryOutcome::Failed(_)) { "failed" } else { "skipped" });
+        HistoryOutcome::Skipped(reason) | HistoryOutcome::Refused(reason) | HistoryOutcome::Failed(reason) => {
+            let status = match outcome {
+                HistoryOutcome::Failed(_) => "failed",
+                HistoryOutcome::Refused(_) => "refused",
+                _ => "skipped",
+            };
+            row["status"] = serde_json::json!(status);
             row["reason"] = serde_json::json!(reason);
         }
     }
