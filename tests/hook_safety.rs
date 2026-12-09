@@ -83,6 +83,29 @@ exec /usr/bin/git "$@"
     hook_with_commit_during_clean("hook-clean-git-failure", Some(git), "could not verify");
 }
 
+#[test]
+fn hook_refuses_later_artifacts_after_a_commit_during_clean() {
+    let s = audit_support::Sandbox::new("hook-late-artifacts");
+    let wt = hook_worktree(&s);
+    let first = wt.join("longer-subdirectory/hook-cache");
+    std::fs::create_dir(first.parent().unwrap()).unwrap();
+    install_commit_and_clean(&s, &first);
+    let later = [s.build(&wt), s.build(&wt.join("a"))];
+    let out = done_hook(&s, &wt).output().unwrap();
+    assert!(out.status.success(), "{}", audit_support::describe(&out));
+    assert!(!first.exists());
+    assert_eq!(s.git(&wt, &["log", "-1", "--format=%s"]), "late commit");
+
+    let runs = s.snapshots();
+    let items = runs[0].1["items"].as_array().unwrap();
+    for path in later.iter().chain(std::iter::once(&wt)) {
+        assert!(path.exists(), "hook cleaned {}", path.display());
+        let item = items.iter().find(|item| item["path"] == serde_json::json!(path)).unwrap();
+        assert_eq!(item["outcome"], "refused", "{item}");
+        assert!(item["reason"].as_str().unwrap().contains("1 commits on no remote"), "{item}");
+    }
+}
+
 fn hook_with_commit_during_clean(name: &str, git: Option<&str>, reason: &str) {
     let s = audit_support::Sandbox::new(name);
     let wt = hook_worktree(&s);
@@ -90,7 +113,20 @@ fn hook_with_commit_during_clean(name: &str, git: Option<&str>, reason: &str) {
         install_hook_script(&s.root.join("bin/git"), git);
     }
     let scratch = wt.join("hook-cache");
-    std::fs::create_dir(&scratch).unwrap();
+    install_commit_and_clean(&s, &scratch);
+    let out = done_hook(&s, &wt).output().unwrap();
+    assert!(out.status.success(), "{}", audit_support::describe(&out));
+    assert!(!scratch.exists());
+    assert!(wt.join("late.txt").exists());
+    assert_eq!(s.git(&wt, &["log", "-1", "--format=%s"]), "late commit");
+    let log = std::fs::read_to_string(s.state.join("hooks.log")).unwrap();
+    assert!(log.contains(reason), "{log}");
+    let runs = s.snapshots();
+    assert_eq!(runs[0].1["items"][1]["outcome"], "refused");
+}
+
+fn install_commit_and_clean(s: &audit_support::Sandbox, scratch: &std::path::Path) {
+    std::fs::create_dir(scratch).unwrap();
     std::fs::write(scratch.join("blob"), vec![0; 8192]).unwrap();
     let mods = s.root.join("poo/config/mods");
     std::fs::create_dir_all(&mods).unwrap();
@@ -107,15 +143,6 @@ clean_command = ["commit-and-clean", "{path}"]
     install_hook_script(&s.root.join("bin/commit-and-clean"), r#"#!/bin/sh
 /bin/sh "$POO_TEST_COMMIT" && rm -r -- "$1"
 "#);
-    let out = done_hook(&s, &wt).output().unwrap();
-    assert!(out.status.success(), "{}", audit_support::describe(&out));
-    assert!(!scratch.exists());
-    assert!(wt.join("late.txt").exists());
-    assert_eq!(s.git(&wt, &["log", "-1", "--format=%s"]), "late commit");
-    let log = std::fs::read_to_string(s.state.join("hooks.log")).unwrap();
-    assert!(log.contains(reason), "{log}");
-    let runs = s.snapshots();
-    assert_eq!(runs[0].1["items"][1]["outcome"], "refused");
 }
 
 fn hook_worktree(s: &audit_support::Sandbox) -> std::path::PathBuf {
