@@ -1037,12 +1037,15 @@ fn worktree_items_with(rule: &Rule, cat: &Catalog, projects: &[FoundProject], ra
                 }
                 raw.reasons.push("its branch stays after removal, so no commits are lost".into());
                 raw.risks.push(Risk::new("unmerged", RiskLevel::Standard, "branch not merged yet; it is kept"));
-            } else if reachable {
+            } else if reachable == Some(true) {
                 raw.reasons.push("detached at a commit a branch already has".into());
-            } else {
+            } else if reachable == Some(false) {
                 raw.tier = Some(Tier::Review);
                 raw.reasons.push("detached commits are not on any branch".into());
                 raw.risks.push(Risk::new("unreachable-commits", RiskLevel::Danger, "detached commits on no branch would be lost (dangling until git gc); poo saves them on a poo/<name> branch first when backup.rescue_branches is on"));
+            } else {
+                raw.tier = Some(Tier::Review);
+                raw.reasons.push("could not check which branches contain the detached head".into());
             }
             Some(raw)
         })
@@ -1058,7 +1061,7 @@ struct WorktreeGit {
     /// Ignored data no rule explains (None: git could not list what it ignores).
     data: Option<crate::ignored::IgnoredData>,
     dirty: Option<git::DirtyState>,
-    reachable: bool,
+    reachable: Option<bool>,
     unpushed: Option<String>,
     /// Checkouts inside it (None: not looked, Err: too much to look through).
     nested: Option<Result<Vec<git::Nested>, String>>,
@@ -1097,7 +1100,11 @@ fn worktree_git(p: &FoundProject, explainer: &crate::ignored::Explainer, default
     let dirty = git::dirty_state(&p.path, artifacts);
     let nested = Some(git::nested_checkouts(&p.path, artifacts));
     // Only asked when it decides something: not merged and not on a branch.
-    let reachable = !merged && p.branch.is_none() && head.is_some_and(|h| git::reachable(&repo, &h));
+    let reachable = if !merged && p.branch.is_none() {
+        head.as_deref().and_then(|head| git::reachable(&repo, head))
+    } else {
+        None
+    };
     Some(WorktreeGit { default, landed, config_files, data, dirty, reachable, nested, unpushed })
 }
 

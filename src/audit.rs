@@ -3,7 +3,7 @@
 use crate::fsutil::SizeCtx;
 use crate::providers::git;
 use crate::runs::{self, Outcome, Snapshot};
-use crate::util::{bytes, iso8601, now, run_probe, system_time_secs, tilde, Probe};
+use crate::util::{bytes, iso8601, now, system_time_secs, tilde};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -16,11 +16,13 @@ use std::path::Path;
 #[derive(Serialize)]
 pub struct Report {
     since: i64,
-    items: Vec<Value>,
+    items: Vec<AuditedItem>,
     runs: Vec<AuditedRun>,
     summary: Summary,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     malformed_history_lines: Vec<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history_read_error: Option<String>,
     pub exit_code: u8,
 }
 
@@ -40,6 +42,28 @@ struct AuditedRun {
     interrupted: bool,
     #[serde(flatten)]
     snapshot: Snapshot,
+}
+
+#[derive(Serialize)]
+struct AuditedItem {
+    #[serde(flatten)]
+    row: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verdict: Option<&'static str>,
+    checks: Vec<Check>,
+}
+
+#[derive(Serialize)]
+struct Check {
+    check: &'static str,
+    verdict: &'static str,
+    note: Option<&'static str>,
+}
+
+impl Check {
+    fn new(check: &'static str, verdict: &'static str, note: Option<&'static str>) -> Self {
+        Self { check, verdict, note }
+    }
 }
 
 pub const DEFAULT_SINCE: &str = "7d";
@@ -65,16 +89,21 @@ pub fn since(value: &str) -> Option<i64> {
 
 pub fn report(since: i64, all: bool) -> Result<Report> {
     let mut summary = Summary::default();
-    let runs = read_runs(since)?;
+    let runs = scan_runs(since, &mut summary)?;
     let mut items = Vec::new();
     let mut failed_runs: HashMap<String, HashSet<String>> = HashMap::new();
     let mut rebuilt_paths = HashSet::new();
     let mut measured = HashMap::new();
     let mut malformed_history_lines = Vec::new();
-    for run in runs.iter().filter(|run| run.status != "finished") {
-        *summary.counts.entry(run.status).or_default() += 1;
-    }
-    for (line, row) in crate::clean::read_history()? {
+    let mut worst_check = "ok";
+    let (history, history_read_error) = match crate::clean::read_history() {
+        Ok(history) => (history, None),
+        Err(error) => {
+            summary.counts.insert("history-unreadable", 1);
+            (Vec::new(), Some(error.to_string()))
+        }
+    };
+    for (line, row) in history {
         let Some((mut row, at)) = row.and_then(|row| row["at"].as_i64().map(|at| (row, at))) else {
             malformed_history_lines.push(line);
             continue;
@@ -82,8 +111,7 @@ pub fn report(since: i64, all: bool) -> Result<Report> {
         if at < since {
             continue;
         }
-        let path = row["path"].as_str().unwrap_or_default().to_string();
-        let mut verdict = audit_backups(&mut row);
+        let path = row["path"].as_str().unwrap_or_default();
         match row["status"].as_str() {
             Some("refused") => {
                 let reason = row["reason"].as_str().unwrap_or("unknown reason");
@@ -94,52 +122,36 @@ pub fn report(since: i64, all: bool) -> Result<Report> {
             }
             Some("failed") => {
                 if let Some(run) = row["run"].as_str() {
-                    failed_runs.entry(path).or_default().insert(run.to_string());
+                    failed_runs.entry(path.to_owned()).or_default().insert(run.to_string());
                 }
             }
             None | Some("cleaned") => {
                 let freed = row["bytes"].as_u64().unwrap_or(0);
                 summary.freed_bytes = summary.freed_bytes.saturating_add(freed);
-                let item_verdict = audit_item(&mut row);
-                let mut clean_verdict = verdict.map_or(item_verdict, |v| worst(v, item_verdict));
-                if let Some(backup) = verdict {
-                    // Both checks stay visible: the row's verdict is the worse one, and a problem
-                    // found by the other check is recorded and counted too.
-                    row["head_verdict"] = json!(item_verdict);
-                    row["backup_verdict"] = json!(backup);
-                    let other = if backup == clean_verdict { item_verdict } else { backup };
-                    if other != clean_verdict && other != "ok" {
-                        *summary.counts.entry(other).or_default() += 1;
-                    }
-                }
                 if freed > 0 {
                     let rebuilt = measured
-                        .entry(path.clone())
-                        .or_insert_with(|| measure(&path));
+                        .entry(path.to_owned())
+                        .or_insert_with(|| measure(path));
                     if let Some((size, rebuilt_at)) = *rebuilt {
                         if size >= freed.div_ceil(2) && rebuilt_at >= at {
+                            if rebuilt_paths.insert(path.to_owned()) {
+                                summary.rebuilt_bytes = summary.rebuilt_bytes.saturating_add(size);
+                            }
                             row["rebuilt_bytes"] = json!(size);
                             row["rebuilt_after_hours"] =
                                 json!(rebuilt_at.saturating_sub(at) / 3600);
-                            if rebuilt_paths.insert(path) {
-                                summary.rebuilt_bytes = summary.rebuilt_bytes.saturating_add(size);
-                            }
-                            if clean_verdict == "ok" {
-                                clean_verdict = "rebuilt";
-                            }
                         }
                     }
                 }
-                verdict = Some(clean_verdict);
             }
             _ => {}
         }
-        if let Some(verdict) = verdict {
-            *summary.counts.entry(verdict).or_default() += 1;
-            row["verdict"] = json!(verdict);
+        let item = audit_row(row, &mut summary);
+        if let Some(verdict) = item.verdict {
+            worst_check = worst(worst_check, verdict);
         }
-        if all || row["verdict"] != "ok" {
-            items.push(row);
+        if all || item.verdict != Some("ok") || matches!(item.row["status"].as_str(), Some("refused" | "failed" | "skipped")) {
+            items.push(item);
         }
     }
     summary.repeated_failures = failed_runs
@@ -150,7 +162,8 @@ pub fn report(since: i64, all: bool) -> Result<Report> {
     if !malformed_history_lines.is_empty() {
         summary.counts.insert("malformed", malformed_history_lines.len());
     }
-    let exit_code = if ["interrupted", "LOST", "backup-missing", "malformed", "history-error"].iter().any(|v| summary.counts.contains_key(v)) {
+    let exit_code = if matches!(worst_check, "LOST" | "backup-missing")
+        || ["interrupted", "malformed", "history-error", "history-unreadable"].iter().any(|v| summary.counts.contains_key(v)) {
         3
     } else {
         0
@@ -161,11 +174,12 @@ pub fn report(since: i64, all: bool) -> Result<Report> {
         runs: runs.into_iter().filter(|run| all || run.status != "finished").collect(),
         summary,
         malformed_history_lines,
+        history_read_error,
         exit_code,
     })
 }
 
-fn read_runs(since: i64) -> Result<Vec<AuditedRun>> {
+fn scan_runs(since: i64, summary: &mut Summary) -> Result<Vec<AuditedRun>> {
     let dir = runs::directory();
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -209,6 +223,14 @@ fn read_runs(since: i64) -> Result<Vec<AuditedRun>> {
                 "unfinished"
             }
         };
+        if !matches!(status, "finished" | "history-error") {
+            *summary.counts.entry(status).or_default() += 1;
+        }
+        for item in &snapshot.items {
+            if item.history_error().is_some() {
+                *summary.counts.entry("history-error").or_default() += 1;
+            }
+        }
         runs.push(AuditedRun {
             run,
             status,
@@ -240,26 +262,114 @@ fn read_snapshot(path: &Path) -> Result<Option<Snapshot>> {
         .with_context(|| format!("reading run snapshot {}", path.display()))
 }
 
-fn audit_item(row: &mut Value) -> &'static str {
-    let Some(evidence) = row.get("evidence").filter(|v| v.is_object()) else {
-        row["head_note"] = json!("no clean-time evidence recorded");
-        return "unverifiable";
-    };
-    let Some(repo) = evidence["repo"].as_str().map(Path::new) else {
-        if row["rule"] != "git.worktrees" {
-            return "ok";
-        }
-        row["head_note"] = json!("no repository recorded for this worktree");
-        return "unverifiable";
-    };
-    if !repo_exists(repo) {
-        return "repo-missing";
+fn audit_row(mut row: Value, summary: &mut Summary) -> AuditedItem {
+    let mut checks = Vec::new();
+    let state = row["evidence"]["repo"].as_str().map_or(Lookup::Unknown, |repo| repo_state(Path::new(repo)));
+    if matches!(row["status"].as_str(), None | Some("cleaned")) {
+        checks.push(check_head(&mut row, state));
     }
-    let Some(head) = evidence["head"].as_str().filter(|h| git::is_oid(h)) else {
-        row["head_note"] = json!("no head commit recorded");
-        return "unverifiable";
+    let evidence = &row["evidence"];
+    let repo = evidence["repo"].as_str().map(Path::new);
+    let rescue = evidence["rescue_branch"].as_str().or_else(|| {
+        legacy_backup_name(&row, "kept detached commits on branch ", " (backup ")
+    });
+    let has_stash = evidence["stash"].is_string()
+        || evidence["stash_message"].is_string()
+        || legacy_backup_name(&row, "stashed uncommitted work as \"", "\" in ").is_some();
+
+    if has_stash {
+        checks.push(check_stash(evidence, repo, state));
+    }
+    if let Some(branch) = rescue {
+        checks.push(check_rescue_branch(repo, state, branch, evidence["head"].as_str()));
+    }
+    if row["rebuilt_bytes"].is_u64() {
+        checks.push(Check::new("rebuild", "rebuilt", None));
+    }
+    let verdict = checks.iter().map(|check| check.verdict).reduce(worst);
+    for check in checks.iter().filter(|check| check.verdict != "ok") {
+        *summary.counts.entry(check.verdict).or_default() += 1;
+    }
+    if verdict == Some("ok") {
+        *summary.counts.entry("ok").or_default() += 1;
+    }
+    AuditedItem { row, verdict, checks }
+}
+
+fn legacy_backup_name<'a>(row: &'a Value, prefix: &str, suffix: &str) -> Option<&'a str> {
+    row["notes"].as_array()?.iter().find_map(|note| {
+        let (name, _) = note.as_str()?.strip_prefix(prefix)?.rsplit_once(suffix)?;
+        Some(name)
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Lookup<T> {
+    Present(T),
+    Absent,
+    Unknown,
+}
+
+impl<T> From<Option<Option<T>>> for Lookup<T> {
+    fn from(result: Option<Option<T>>) -> Self {
+        match result {
+            Some(Some(value)) => Self::Present(value),
+            Some(None) => Self::Absent,
+            None => Self::Unknown,
+        }
+    }
+}
+
+fn repo_state(repo: &Path) -> Lookup<()> {
+    if !repo.is_absolute() {
+        return Lookup::Unknown;
+    }
+    let dot = repo.join(".git");
+    match fs::symlink_metadata(&dot) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return match fs::metadata(repo) {
+                Ok(meta) if meta.is_dir() => Lookup::Absent,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Lookup::Absent,
+                _ => Lookup::Unknown,
+            };
+        }
+        Err(_) => return Lookup::Unknown,
+    }
+    match git::git_dir(repo).map(fs::metadata) {
+        Some(Ok(meta)) if meta.is_dir() => Lookup::Present(()),
+        Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => Lookup::Absent,
+        _ => Lookup::Unknown,
+    }
+}
+
+fn check_repo<'a>(
+    name: &'static str, repo: Option<&'a Path>, state: Lookup<()>,
+) -> std::result::Result<&'a Path, Check> {
+    match (repo, state) {
+        (Some(repo), Lookup::Present(())) => Ok(repo),
+        (_, Lookup::Absent) => Err(Check::new(name, "repo-missing", None)),
+        (None, _) => Err(Check::new(name, "unverifiable", Some("no repository recorded"))),
+        _ => Err(Check::new(name, "unverifiable", Some("could not read the recorded repository"))),
+    }
+}
+
+fn check_head(row: &mut Value, state: Lookup<()>) -> Check {
+    let evidence = &row["evidence"];
+    if !evidence.is_object() {
+        return Check::new("head", "unverifiable", Some("no clean-time evidence recorded"));
+    }
+    let repo = evidence["repo"].as_str().map(Path::new);
+    if repo.is_none() && row["rule"] != "git.worktrees" {
+        return Check::new("item", "ok", None);
+    }
+    let repo = match check_repo("head", repo, state) {
+        Ok(repo) => repo,
+        Err(check) => return check,
     };
-    let reached = ref_reachability(repo, head);
+    let Some(head) = evidence["head"].as_str().filter(|h| git::is_oid(h)) else {
+        return Check::new("head", "unverifiable", Some("no head commit recorded"));
+    };
     let landed = match evidence["landed"].as_str() {
         Some("ancestor" | "tree" | "patch") => Some(true),
         Some("pr") if evidence["merged_head"].as_str().is_some_and(git::is_oid)
@@ -267,119 +377,144 @@ fn audit_item(row: &mut Value) -> &'static str {
         Some("none") => Some(false),
         _ => None,
     };
-    let branch = evidence["branch"]
-        .as_str()
-        .map(|name| format!("refs/heads/{name}"));
-    if let Some(branch) = branch {
-        if let Some(refs) = git::git(repo, &["for-each-ref", "--format=%(refname)", &branch], 5) {
-            row["branch_exists"] = json!(refs.lines().any(|line| line == branch));
-        }
+    let reached = ref_reachability(repo, head);
+    let branch_exists = evidence["branch"].as_str().and_then(|branch| {
+        lookup_bool(branch_tip(repo, &format!("refs/heads/{branch}")))
+    });
+    if let Some(exists) = branch_exists {
+        row["branch_exists"] = json!(exists);
     }
-    match reached {
-        Some(reached) => {
-            row["head_reachable"] = json!(reached);
-            match (reached, landed) {
-                (true, _) => "ok",
-                (false, Some(true)) => {
-                    row["head_note"] = json!("landed, branch since deleted or moved");
-                    "ok"
-                }
-                (false, Some(false)) => "LOST",
-                (false, None) => {
-                    row["head_note"] = json!("head unreachable and its landing was not recorded");
-                    "unverifiable"
-                }
-            }
+    if let Some(reachable) = lookup_bool(reached) {
+        row["head_reachable"] = json!(reachable);
+    }
+    match (reached, landed) {
+        (Lookup::Present(()), _) => Check::new("head", "ok", None),
+        (Lookup::Absent, Some(true)) => {
+            Check::new("head", "ok", Some("landed, branch since deleted or moved"))
         }
-        None => {
-            row["head_note"] = json!("could not check Git refs");
-            "unverifiable"
+        (Lookup::Absent, Some(false)) => Check::new("head", "LOST", None),
+        (Lookup::Absent, None) => {
+            Check::new("head", "unverifiable", Some("head unreachable and its landing was not recorded"))
         }
+        (Lookup::Unknown, _) => Check::new("head", "unverifiable", Some("could not check Git refs")),
     }
 }
 
-fn repo_exists(repo: &Path) -> bool {
-    repo.is_absolute() && repo.is_dir() && git::git_dir(repo).is_some_and(|dir| dir.is_dir())
+fn check_stash(evidence: &Value, repo: Option<&Path>, state: Lookup<()>) -> Check {
+    let repo = match check_repo("stash", repo, state) {
+        Ok(repo) => repo,
+        Err(check) => return check,
+    };
+    let stash = evidence["stash"].as_str().filter(|oid| {
+        evidence["stash_verified"] == true && git::is_oid(oid)
+    });
+    let Some(oid) = stash else {
+        return Check::new("stash", "unverifiable", Some("no verified stash OID recorded"));
+    };
+    match Lookup::from(git::stash_by_oid(repo, oid)) {
+        Lookup::Present(_) => Check::new("stash", "ok", None),
+        Lookup::Absent => Check::new("stash", "backup-missing", Some("recorded OID is absent from the stash list")),
+        Lookup::Unknown => Check::new("stash", "unverifiable", Some("could not read the Git stash list")),
+    }
 }
 
-/// The more serious of two verdicts: a backup we can't verify never hides lost work.
+pub(crate) fn rescue_presence(repo: &Path, branch: &str, head: Option<&str>) -> Option<bool> {
+    match check_rescue_branch(Some(repo), repo_state(repo), branch, head).verdict {
+        "ok" => Some(true),
+        "backup-missing" | "repo-missing" => Some(false),
+        _ => None,
+    }
+}
+
+fn check_rescue_branch(repo: Option<&Path>, state: Lookup<()>, branch: &str, head: Option<&str>) -> Check {
+    let repo = match check_repo("rescue", repo, state) {
+        Ok(repo) => repo,
+        Err(check) => return check,
+    };
+    let name = format!("refs/heads/{branch}");
+    let tip = match branch_tip(repo, &name) {
+        Lookup::Present(tip) => tip,
+        Lookup::Absent => return Check::new("rescue", "backup-missing", Some("recorded rescue branch is absent")),
+        Lookup::Unknown => return Check::new("rescue", "unverifiable", Some("could not read the rescue branch")),
+    };
+    let Some(head) = head.filter(|h| git::is_oid(h)) else {
+        return Check::new("rescue", "unverifiable", Some("no head commit recorded"));
+    };
+    let ancestry = match git::git_quiet_status(repo, &["merge-base", "--is-ancestor", head, &tip], 10) {
+        Some((status, out)) if status.success() && out.is_empty() => Lookup::Present(()),
+        Some((status, out)) if status.code() == Some(1) && out.is_empty() => Lookup::Absent,
+        _ if matches!(commit_state(repo, head), Lookup::Absent) => Lookup::Absent,
+        _ => Lookup::Unknown,
+    };
+    match ancestry {
+        Lookup::Present(()) => Check::new("rescue", "ok", None),
+        Lookup::Absent => {
+            Check::new("rescue", "backup-missing", Some("rescue branch does not contain the recorded head"))
+        }
+        Lookup::Unknown => Check::new("rescue", "unverifiable", Some("could not verify the rescue branch ancestry")),
+    }
+}
+
+fn branch_tip(repo: &Path, name: &str) -> Lookup<String> {
+    if !git::git_quiet_status(repo, &["check-ref-format", name], 5)
+        .is_some_and(|(status, _)| status.success()) {
+        return Lookup::Unknown;
+    }
+    let Some((status, output)) = git::git_quiet_status(
+        repo, &["for-each-ref", "--format=%(refname)%00%(objectname)", name], 5,
+    ) else {
+        return Lookup::Unknown;
+    };
+    if !status.success() {
+        return Lookup::Unknown;
+    }
+    for line in output.lines() {
+        let Some((reference, tip)) = line.split_once('\0') else {
+            return Lookup::Unknown;
+        };
+        if reference == name {
+            return if git::is_oid(tip) { Lookup::Present(tip.to_owned()) } else { Lookup::Unknown };
+        }
+    }
+    Lookup::Absent
+}
+
+fn lookup_bool<T>(lookup: Lookup<T>) -> Option<bool> {
+    match lookup {
+        Lookup::Present(_) => Some(true),
+        Lookup::Absent => Some(false),
+        Lookup::Unknown => None,
+    }
+}
+
+/// The more serious of two verdicts.
 fn worst(a: &'static str, b: &'static str) -> &'static str {
     const ORDER: [&str; 6] = ["LOST", "backup-missing", "repo-missing", "unverifiable", "rebuilt", "ok"];
     let rank = |v: &str| ORDER.iter().position(|o| *o == v).unwrap_or(ORDER.len());
     if rank(b) < rank(a) { b } else { a }
 }
 
-fn audit_backups(row: &mut Value) -> Option<&'static str> {
-    let evidence = &row["evidence"];
-    let notes = &row["notes"];
-    let note = |prefix: &str, suffix: &str| {
-        notes.as_array()?.iter().find_map(|note| {
-            let (name, _) = note.as_str()?.strip_prefix(prefix)?.rsplit_once(suffix)?;
-            Some(name)
-        })
-    };
-    let rescue = evidence["rescue_branch"].as_str()
-        .or_else(|| note("kept detached commits on branch ", " (backup "));
-    // Only rows written since stashes are captured by OID prove which stash is ours.
-    let stash = evidence["stash"].as_str().filter(|_| evidence["stash_verified"] == true);
-    let has_stash = evidence["stash"].is_string() || evidence["stash_message"].is_string()
-        || note("stashed uncommitted work as \"", "\" in ").is_some();
-    if rescue.is_none() && !has_stash {
-        return None;
-    }
-    let Some(repo) = evidence["repo"].as_str().map(Path::new) else {
-        row["backup_note"] = json!("could not verify Git backups without a repository");
-        return Some("unverifiable");
-    };
-    if !repo_exists(repo) {
-        return Some("repo-missing");
-    }
-    let branch_exists = if let Some(branch) = rescue {
-        let name = format!("refs/heads/{branch}");
-        git::git(repo, &["for-each-ref", "--format=%(refname)", &name], 5)
-            .map(|refs| refs.lines().any(|r| r == name))
-    } else {
-        Some(true)
-    };
-    let stash_exists = if has_stash {
-        stash.and_then(|oid| git::stash_by_oid(repo, oid)).map(|entry| entry.is_some())
-    } else {
-        Some(true)
-    };
-    match (branch_exists, stash_exists) {
-        (Some(false), _) | (_, Some(false)) => Some("backup-missing"),
-        (Some(true), Some(true)) => None,
-        _ => {
-            row["backup_note"] = json!("could not verify Git backups");
-            Some("unverifiable")
+fn ref_reachability(repo: &Path, head: &str) -> Lookup<()> {
+    let args = ["for-each-ref", "--count=1", &format!("--contains={head}")];
+    if let Some((status, refs)) = git::git_quiet_status(repo, &args, 10) {
+        if status.success() {
+            return if refs.trim().is_empty() { Lookup::Absent } else { Lookup::Present(()) };
         }
+    }
+    match commit_state(repo, head) {
+        Lookup::Absent => Lookup::Absent,
+        _ => Lookup::Unknown,
     }
 }
 
-fn ref_reachability(repo: &Path, head: &str) -> Option<bool> {
-    if let Some(refs) = git::git(
-        repo,
-        &["for-each-ref", "--count=1", &format!("--contains={head}")],
-        10,
-    ) {
-        return Some(!refs.trim().is_empty());
-    }
-    // A pruned commit makes --contains fail. Distinguish that from Git failing to answer.
+fn commit_state(repo: &Path, head: &str) -> Lookup<()> {
+    // A pruned commit makes --contains fail. Git's quiet revision lookup reports
+    // an unresolved commit with exit 1. Other failures leave reachability unknown.
     let commit = format!("{head}^{{commit}}");
-    let argv = [
-        "git",
-        "--no-optional-locks",
-        "-C",
-        repo.to_str()?,
-        "rev-parse",
-        "--verify",
-        "--quiet",
-        "--end-of-options",
-        &commit,
-    ];
-    match run_probe(&argv.map(String::from), None, 5) {
-        Probe::No(message) if message.is_empty() => Some(false),
-        _ => None,
+    match git::git_quiet_status(repo, &["rev-parse", "--verify", "--quiet", "--end-of-options", &commit], 5) {
+        Some((status, out)) if status.success() && git::is_oid(out.trim()) => Lookup::Present(()),
+        Some((status, out)) if status.code() == Some(1) && out.is_empty() => Lookup::Absent,
+        _ => Lookup::Unknown,
     }
 }
 
@@ -400,13 +535,7 @@ fn measure(path: &str) -> Option<(u64, i64)> {
 impl Report {
     pub fn text(&self) -> String {
         let mut text = String::new();
-        let mut line = |s: String| {
-            let plain: String = s
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect();
-            let _ = writeln!(text, "{}", crate::tui::fmt::fit(&plain, 80));
-        };
+        let mut line = |s: String| write_line(&mut text, &s);
         line(format!("Audit since {}", iso8601(self.since)));
         line(format!(
             "Freed {}  Rebuilt {}",
@@ -422,36 +551,58 @@ impl Report {
         for number in &self.malformed_history_lines {
             line(format!("  malformed history.jsonl line {number}"));
         }
+        if let Some(error) = &self.history_read_error {
+            line(format!("  could not read history.jsonl: {error}"));
+        }
         for item in &self.items {
-            let verdict = item["verdict"].as_str().or(item["status"].as_str()).unwrap_or("unknown");
-            let path = tilde(Path::new(item["path"].as_str().unwrap_or_default()));
-            let timing = item["rebuilt_after_hours"]
+            let verdict = item.verdict.or(item.row["status"].as_str()).unwrap_or("unknown");
+            let path = tilde(Path::new(item.row["path"].as_str().unwrap_or_default()));
+            let timing = item.row["rebuilt_after_hours"]
                 .as_i64()
                 .map_or_else(String::new, |hours| format!(" after {hours}h"));
-            line(format!("{verdict}{timing}  {path}"));
-            for (label, key) in [("head: ", "head_note"), ("backup: ", "backup_note"), ("", "reason")] {
-                if let Some(note) = item[key].as_str() {
-                    line(format!("  {label}{note}"));
-                }
+            write_path(&mut text, &format!("{verdict}{timing}"), &path);
+            for check in item.checks.iter().filter(|check| check.verdict != "ok") {
+                let note = check.note.map_or_else(String::new, |note| format!("  {note}"));
+                write_line(&mut text, &format!("  {}: {}{note}", check.check, check.verdict));
+            }
+            if let Some(reason) = item.row["reason"].as_str() {
+                write_line(&mut text, &format!("  {reason}"));
             }
         }
         for run in &self.runs {
-            line(format!("{}  {}", run.status, run.run));
+            write_line(&mut text, &format!("{}  {}", run.status, run.run));
             for item in &run.snapshot.items {
                 if let Some(note) = item.history_error() {
-                    line(format!("  {}  {note}", tilde(Path::new(&item.path))));
+                    write_path(&mut text, "  history-error", &tilde(Path::new(&item.path)));
+                    write_line(&mut text, &format!("    {note}"));
                 }
             }
         }
         for (reason, count) in &self.summary.refusals_by_reason {
-            line(format!("refused ×{count}  {reason}"));
+            write_line(&mut text, &format!("refused ×{count}  {reason}"));
         }
         for (path, count) in &self.summary.repeated_failures {
-            line(format!(
-                "failed in {count} runs  {}",
-                tilde(Path::new(path))
-            ));
+            write_path(&mut text, &format!("failed in {count} runs"), &tilde(Path::new(path)));
         }
         text
+    }
+}
+
+fn plain(line: &str) -> String {
+    line.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
+fn write_line(text: &mut String, line: &str) {
+    let _ = writeln!(text, "{}", crate::tui::fmt::fit(&plain(line), 80));
+}
+
+fn write_path(text: &mut String, status: &str, path: &str) {
+    let path = plain(path);
+    let line = format!("{status}  {path}");
+    if crate::tui::fmt::cells(&line) <= 80 {
+        let _ = writeln!(text, "{line}");
+    } else {
+        write_line(text, status);
+        let _ = writeln!(text, "{path}");
     }
 }

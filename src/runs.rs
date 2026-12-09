@@ -20,6 +20,26 @@ pub(crate) enum Outcome {
     Refused,
 }
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct WorktreeRecovery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rescue_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) stash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) stash_message: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) stash_verified: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Recovery {
+    #[serde(flatten)]
+    worktree: WorktreeRecovery,
+    repo: String,
+    note: String,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct RunItem {
     id: String,
@@ -34,6 +54,8 @@ pub(crate) struct RunItem {
     freed_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery: Option<Recovery>,
 }
 
 impl RunItem {
@@ -85,6 +107,29 @@ pub(crate) struct Recorder {
     last_saved: Option<Instant>,
 }
 
+pub(crate) struct ItemRecorder<'a> {
+    recorder: &'a mut Recorder,
+    index: usize,
+}
+
+impl ItemRecorder<'_> {
+    pub(crate) fn save_recovery(&mut self, worktree: &WorktreeRecovery, repo: &str, note: &str) {
+        let Some((_, run)) = &mut self.recorder.run else { return };
+        let item = &mut run.items[self.index];
+        let recovery = item.recovery.get_or_insert_with(|| Recovery {
+            worktree: WorktreeRecovery::default(),
+            repo: repo.to_owned(),
+            note: String::new(),
+        });
+        recovery.worktree = worktree.clone();
+        if !recovery.note.is_empty() {
+            recovery.note.push('\n');
+        }
+        recovery.note.push_str(note);
+        self.recorder.save(true);
+    }
+}
+
 impl Recorder {
     pub(crate) fn start(
         items: &[&Item],
@@ -133,6 +178,7 @@ impl Recorder {
                         reason: None,
                         freed_bytes: None,
                         note: None,
+                        recovery: None,
                     })
                     .collect(),
                 finished_at: None,
@@ -160,6 +206,10 @@ impl Recorder {
 
     pub(crate) fn name(&self) -> Option<&str> {
         self.run.as_ref().map(|(name, _)| name.as_str())
+    }
+
+    pub(crate) fn item(&mut self, index: usize) -> ItemRecorder<'_> {
+        ItemRecorder { recorder: self, index }
     }
 
     pub(crate) fn record(

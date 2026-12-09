@@ -320,20 +320,18 @@ fn audit_includes_successful_head_and_stash_checks_under_all() {
 }
 
 #[test]
-fn head_note_does_not_replace_the_backup_note() {
+fn audit_keeps_the_landing_and_stash_explanations_separate() {
     let s = checked_worktree("squashed-legacy-stash", false, true);
     let mut row = s.history().remove(0);
     row["evidence"]["stash_message"] = json!("poo: legacy label");
     fs::write(s.state.join("history.jsonl"), format!("{row}\n")).unwrap();
     let item = &audit(&s, 0, &[])["items"][0];
     assert_eq!(item["verdict"], "unverifiable", "{item}");
-    assert_eq!(item["backup_note"], "could not verify Git backups", "{item}");
-    assert_eq!(item["head_note"], "landed, branch since deleted or moved", "{item}");
-    assert_eq!(item["head_verdict"], "ok", "{item}");
-    let text = s.cmd().args(["audit", "--text"]).output().unwrap();
-    let text = String::from_utf8_lossy(&text.stdout);
-    assert!(text.contains("  head: landed, branch since deleted or moved"), "{text}");
-    assert!(text.contains("  backup: could not verify Git backups"), "{text}");
+    assert_eq!(check(item, "head")["note"], "landed, branch since deleted or moved");
+    assert_eq!(check(item, "head")["verdict"], "ok");
+    assert_eq!(check(item, "stash")["note"], "no verified stash OID recorded");
+    let text = audit_text(&s, 0);
+    assert!(text.contains("  stash: unverifiable  no verified stash OID recorded"), "{text}");
 }
 
 #[test]
@@ -622,15 +620,25 @@ exec /usr/bin/git "$@"
 #[test]
 fn audit_flags_rescue_recreated_at_an_unrelated_commit() {
     let s = Sandbox::new("replaced-rescue");
-    let (head, rescue) = clean_detached(&s, false);
-    s.git(&s.repo, &["branch", "-f", &rescue, &head]);
+    let (_, rescue) = clean_detached(&s, false);
+    s.git(&s.repo, &["switch", &rescue]);
+    s.commit(&s.repo, "descendant.txt");
+    s.git(&s.repo, &["switch", "main"]);
     assert_eq!(audit(&s, 0, &["--all"])["items"][0]["verdict"], "ok");
+    let list = s.json(&["backups", "list"]);
+    let id = list["backups"][0]["id"].as_str().unwrap();
     s.git(&s.repo, &["branch", "-D", &rescue]);
     s.git(&s.repo, &["branch", &rescue, "main"]);
     let report = audit(&s, 3, &[]);
     let item = &report["items"][0];
     assert_eq!(check(item, "head")["verdict"], "ok");
     assert_eq!(check(item, "rescue")["verdict"], "backup-missing");
+    assert_eq!(s.json(&["backups", "list"])["backups"], json!([]));
+    s.json(&["backups", "prune", id, "--yes"]);
+    assert_eq!(
+        s.git(&s.repo, &["rev-parse", &rescue]),
+        s.git(&s.repo, &["rev-parse", "main"])
+    );
 }
 
 fn audit_with_backup_noted_only(s: &Sandbox, field: &str) {

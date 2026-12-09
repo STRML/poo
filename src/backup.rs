@@ -162,14 +162,16 @@ fn find_stash(b: &Backup) -> Option<Option<crate::providers::git::StashEntry>> {
     crate::providers::git::stash_by_oid(Path::new(b.repo.as_deref()?), b.oid.as_deref()?)
 }
 
+fn rescue_presence(b: &Backup) -> Option<bool> {
+    let repo = Path::new(b.repo.as_deref()?);
+    crate::audit::rescue_presence(repo, b.r#ref.as_deref()?, b.oid.as_deref())
+}
+
 fn exists(b: &Backup) -> Option<bool> {
     Some(match b.kind.as_str() {
         "files" => b.path.as_deref().map_or(false, |p| Path::new(p).exists()),
         "stash" => find_stash(b)?.is_some(),
-        "branch" => match (&b.repo, &b.r#ref) {
-            (Some(repo), Some(br)) => git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{}", br)]).is_some(),
-            _ => false,
-        },
+        "branch" => rescue_presence(b)?,
         _ => false,
     })
 }
@@ -219,6 +221,9 @@ fn remove(b: &Backup) -> Result<()> {
             if !br.starts_with("poo/") {
                 bail!("refusing to delete branch {} not created by poo", br);
             }
+            if rescue_presence(b) != Some(true) {
+                bail!("could not verify that rescue branch {br} contains the recorded head");
+            }
             git(repo, &["branch", "-D", br]).ok_or_else(|| anyhow!("git branch -D {} failed", br))?;
         }
         k => bail!("unknown backup kind {}", k),
@@ -251,8 +256,8 @@ pub fn prune(ids: &[String], older_than_days: Option<u32>, files_only: bool, dry
             continue;
         }
         if dry_run {
-            if b.kind == "stash" && find_stash(&b).is_none() {
-                res.failed.push((b.id.clone(), "could not verify stash OID".into()));
+            if matches!(b.kind.as_str(), "stash" | "branch") && exists(&b).is_none() {
+                res.failed.push((b.id.clone(), format!("could not verify {} backup identity", b.kind)));
                 keep.push(b);
                 continue;
             }
@@ -331,10 +336,15 @@ pub fn restore(id: &str, to: Option<&Path>) -> Result<(String, u64)> {
             };
             Ok((message, 0))
         }
-        "branch" => Ok((
-            format!("the commits are on branch {}: git worktree add <path> {}", b.r#ref.clone().unwrap_or_default(), b.r#ref.clone().unwrap_or_default()),
-            0,
-        )),
+        "branch" => {
+            let branch = b.r#ref.as_deref().unwrap_or_default();
+            let message = match rescue_presence(&b) {
+                Some(true) => format!("the commits are on branch {branch}: git worktree add <path> {branch}"),
+                Some(false) => bail!("rescue branch {branch} no longer preserves the recorded head"),
+                None => format!("unverified rescue branch {branch}; inspect its history before restoring"),
+            };
+            Ok((message, 0))
+        }
         _ => bail!("unknown backup kind"),
     }
 }

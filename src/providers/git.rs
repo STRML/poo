@@ -24,13 +24,34 @@ pub fn git(dir: &Path, args: &[&str], timeout: u64) -> Option<String> {
     run_capture(&cmd, timeout)
 }
 
+pub(crate) fn git_quiet_status(
+    dir: &Path,
+    args: &[&str],
+    timeout: u64,
+) -> Option<(std::process::ExitStatus, String)> {
+    let mut cmd = vec!["git", "--no-optional-locks", "--no-replace-objects", "-C", dir.to_str()?];
+    cmd.extend_from_slice(args);
+    let (status, out) = crate::util::run_capture_quiet_status(&cmd, timeout)?;
+    Some((status, String::from_utf8(out).ok()?))
+}
+
 pub(crate) struct StashEntry {
     pub selector: String,
     pub oid: String,
 }
 
 pub(crate) fn stash_entries(repo: &Path) -> Option<Vec<StashEntry>> {
-    let output = git(repo, &["stash", "list", "--format=%gD%x00%H"], 5)?;
+    let (status, output) = git_quiet_status(repo, &["stash", "list", "--format=%gD%x00%H"], 5)?;
+    if !status.success() {
+        return None;
+    }
+    if output.is_empty() {
+        // An intact stash ref with no readable entries is an incomplete listing.
+        let (status, refs) = git_quiet_status(repo, &["for-each-ref", "--format=%(refname)", "refs/stash"], 5)?;
+        if !status.success() || refs.lines().any(|name| name == "refs/stash") {
+            return None;
+        }
+    }
     output.lines().map(|line| {
         let (selector, oid) = line.split_once('\0')?;
         is_oid(oid).then(|| StashEntry { selector: selector.to_string(), oid: oid.to_string() })
@@ -557,9 +578,11 @@ pub fn commits_after(repo: &Path, merged_head: &str, head: &str) -> Option<u64> 
 }
 
 /// Whether a commit is reachable from any branch or remote branch.
-pub fn reachable(repo: &Path, head: &str) -> bool {
-    git(repo, &["for-each-ref", "--contains", head, "--count=1", "refs/heads", "refs/remotes"], 10)
-        .map_or(false, |o| !o.trim().is_empty())
+pub fn reachable(repo: &Path, head: &str) -> Option<bool> {
+    let (status, refs) = git_quiet_status(
+        repo, &["for-each-ref", "--contains", head, "--count=1", "refs/heads", "refs/remotes"], 10,
+    )?;
+    status.success().then(|| !refs.trim().is_empty())
 }
 
 /// `git ls-files` of everything ignored, ignored folders as one entry each ("target/").

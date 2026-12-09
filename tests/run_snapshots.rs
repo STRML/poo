@@ -260,7 +260,6 @@ fn audit_counts_history_errors_in_unfinished_runs() {
     let history = s.state.join("history.jsonl");
     fs::create_dir(&history).unwrap();
     assert_eq!(s.clean(&item, false)["cleaned"], 1);
-    fs::remove_dir(history).unwrap();
 
     // Recreate the snapshot a periodic save leaves before the final update.
     let (name, mut snapshot) = s.snapshots().remove(0);
@@ -275,6 +274,7 @@ fn audit_counts_history_errors_in_unfinished_runs() {
     assert_eq!(report["runs"][0]["status"], "unfinished");
     assert_eq!(report["summary"]["counts"]["unfinished"], 1);
     assert_eq!(report["summary"]["counts"]["history-error"], 1, "{report}");
+    assert!(report["history_read_error"].is_string(), "{report}");
     assert_eq!(out.status.code(), Some(3), "{}", describe(&out));
 }
 

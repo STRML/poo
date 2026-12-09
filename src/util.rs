@@ -268,6 +268,22 @@ pub(crate) fn run_capture_with_status(
     cmd: &[&str],
     timeout_secs: u64,
 ) -> Option<(std::process::ExitStatus, Vec<u8>)> {
+    capture_status(cmd, timeout_secs, false)
+}
+
+/// Like run_capture_with_status, but treats diagnostics as an incomplete answer.
+pub(crate) fn run_capture_quiet_status(
+    cmd: &[&str],
+    timeout_secs: u64,
+) -> Option<(std::process::ExitStatus, Vec<u8>)> {
+    capture_status(cmd, timeout_secs, true)
+}
+
+fn capture_status(
+    cmd: &[&str],
+    timeout_secs: u64,
+    require_quiet: bool,
+) -> Option<(std::process::ExitStatus, Vec<u8>)> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -276,15 +292,20 @@ pub(crate) fn run_capture_with_status(
         .args(&cmd[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if require_quiet { Stdio::piped() } else { Stdio::null() })
         .process_group(0)
         .spawn()
         .ok()?;
     let mut stdout = child.stdout.take()?;
+    let stderr = child.stderr.take().map(|mut stderr| std::thread::spawn(move || {
+        std::io::copy(&mut stderr, &mut std::io::sink()).is_ok_and(|bytes| bytes == 0)
+    }));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = tx.send(stdout.read_to_end(&mut buf).ok().map(|_| buf));
+        let read = stdout.read_to_end(&mut buf).is_ok();
+        let quiet = stderr.is_none_or(|thread| thread.join().unwrap_or(false));
+        let _ = tx.send((read && quiet).then_some(buf));
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     match wait_until(&mut child, deadline) {
