@@ -1,6 +1,9 @@
 //! Env-only testing guards. One test per binary: env vars are process-wide.
+mod clean_support;
+
+use clean_support::clean;
 use poo::catalog;
-use poo::clean::{self, floor_check, CleanOptions};
+use poo::clean::{floor_check, CleanOptions};
 use poo::config::Config;
 use poo::model::*;
 use std::collections::BTreeMap;
@@ -39,7 +42,7 @@ fn env_guards_only_add_safety() {
     let cat = catalog::load(&Config::default());
     std::env::set_var("POO_READ_ONLY", "1");
     let opts = CleanOptions { dry_run: false, mode: RiskLevel::Danger, ..Default::default() };
-    let res = clean::clean(&[item(&inside, ActionKind::Delete)], &cat, &opts);
+    let res = clean(&[item(&inside, ActionKind::Delete)], &cat, &opts);
     assert!(res.dry_run && res.read_only.is_some());
     assert!(std::path::Path::new(&inside).exists());
     assert!(poo::hooks::install("claude").unwrap().contains("POO_READ_ONLY"));

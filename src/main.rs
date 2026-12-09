@@ -1208,7 +1208,7 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
     // waited for, with a progress line saying what, instead of failing at once.
     let total_bytes = total;
     let mut not_started = false;
-    let _lock = if dry {
+    let lock = if dry {
         None
     } else {
         let waiting = |h: &poo::schedule::Holder| {
@@ -1239,16 +1239,16 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
             }
         }
     };
-    let context = clean::RunContext { plan, ..Default::default() };
+    let context = clean::RunContext { plan, lock: lock.as_ref(), allow_snapshot_failure: !unattended };
     let recorded = if not_started {
-        Ok((clean::not_started(&opts), None))
+        Ok(clean::not_started(&opts))
     } else {
         clean::clean_recorded(&items, &ctx.cat, &opts, Some(&cb), context)
     };
     if human_progress {
         eprint!("\r\x1b[2K");
     }
-    let (res, warning) = recorded.map_err(|message| CliError::new("error", 1, message))?;
+    let res = recorded.map_err(|message| CliError::new("error", 1, message))?;
     if !dry {
         ops::forget_cleaned(ctx, report, &res);
     }
@@ -1258,6 +1258,9 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
         render::clean_result_rows(&res);
         if let Some(n) = &res.snapshot_note {
             println!("\nnote: {}", n);
+        }
+        if let Some(warning) = &res.snapshot_warning {
+            eprintln!("warning: {warning}");
         }
         if res.cancelled {
             println!("\nCancelled after the item in flight.");
@@ -1273,9 +1276,6 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
         } else {
             render::clean_summary(&res);
         }
-    }
-    if let Some(message) = warning {
-        return Err(CliError::new("partial", 6, message));
     }
     if res.failed > 0 && !dry {
         return Err(CliError::new("partial", 6, format!("{} failed", plural(res.failed as u64, "item"))));

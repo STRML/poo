@@ -5,6 +5,9 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
+mod audit_support;
+use audit_support::Sandbox;
+
 struct Session {
     child: std::process::Child,
     out: BufReader<std::process::ChildStdout>,
@@ -12,14 +15,9 @@ struct Session {
 }
 
 impl Session {
-    fn start() -> Session {
-        let home = std::env::temp_dir().join(format!("poo-mcp-test-{}", std::process::id()));
-        std::fs::create_dir_all(&home).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_poo"))
+    fn start(mut cmd: Command) -> Session {
+        let mut child = cmd
             .arg("mcp")
-            .env("HOME", &home)
-            .env("POO_HOME", home.join(".poo"))
-            .env("POO_NO_UPDATE_CHECK", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -58,7 +56,8 @@ impl Drop for Session {
 
 #[test]
 fn handshake_tools_and_cheap_calls() {
-    let mut s = Session::start();
+    let sandbox = Sandbox::new("mcp-handshake");
+    let mut s = Session::start(sandbox.cmd());
     let init = s.send("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}));
     assert_eq!(init["result"]["serverInfo"]["name"], "poo");
     assert!(init["result"]["instructions"].as_str().unwrap().contains("overview"));
@@ -92,4 +91,21 @@ fn handshake_tools_and_cheap_calls() {
     assert!(msg.contains("list_items"), "unknown tool error should list the tools: {}", msg);
 
     assert_eq!(s.send("ping", json!({}))["result"], json!({}));
+}
+
+#[test]
+fn mcp_clean_writes_finished_snapshot() {
+    let s = Sandbox::new("mcp-clean");
+    let build = s.build(&s.dev.join("app"));
+    s.scan();
+    let mut mcp = Session::start(s.cmd());
+    let result = mcp.call("clean", json!({"ids": [s.item(&build)["id"]], "dry_run": false}));
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(result["structuredContent"]["cleaned"], 1, "{result}");
+    assert!(!build.exists());
+    let (name, run) = &s.snapshots()[0];
+    assert_eq!(run["actor"], "mcp");
+    assert_eq!(run["items"][0]["outcome"], "cleaned");
+    assert!(run["finished_at"].is_i64());
+    assert_eq!(s.history()[0]["run"], *name);
 }

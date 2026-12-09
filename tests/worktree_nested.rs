@@ -5,8 +5,11 @@
 //! vars are process-wide.
 #![cfg(unix)]
 
+mod clean_support;
+
+use clean_support::clean;
 use poo::catalog;
-use poo::clean::{self, CleanOptions};
+use poo::clean::CleanOptions;
 use poo::config::Config;
 use poo::model::*;
 use poo::scan::{self, ScanOptions};
@@ -101,7 +104,7 @@ fn nested_checkouts_and_submodules_stop_a_worktree_clean() {
     stale.risks.retain(|r| r.tag != "nested-checkout");
     stale.tier = Tier::Cold;
     let force = CleanOptions { mode: RiskLevel::Force, ..Default::default() };
-    let res = clean::clean(&[stale.clone()], &cat, &force);
+    let res = clean(&[stale.clone()], &cat, &force);
     assert_eq!(res.results[0].status, "skipped", "{:?}", res.results[0]);
     let why = res.results[0].reason.clone().unwrap();
     assert!(why.contains("another") && why.contains("--dangerously-include-protected"), "{}", why);
@@ -112,7 +115,7 @@ fn nested_checkouts_and_submodules_stop_a_worktree_clean() {
     // git's worktree records pointing at nothing.
     git(&n, &["checkout", "-q", "--", "main.rs"]);
     git(&vendored, &["push", "-q", "origin", "main"]);
-    let res = clean::clean(&[stale.clone()], &cat, &force);
+    let res = clean(&[stale.clone()], &cat, &force);
     assert_eq!(res.results[0].status, "skipped", "{:?}", res.results[0]);
     assert!(res.results[0].reason.as_deref().unwrap().contains(".claude/worktrees/n"), "{:?}", res.results[0]);
     git(&repo, &["worktree", "remove", &n.to_string_lossy()]);
@@ -120,19 +123,19 @@ fn nested_checkouts_and_submodules_stop_a_worktree_clean() {
     // Submodule edits, and submodule branches on no remote, live in W's git dir: refused.
     let sub = wt.join("sub");
     std::fs::write(sub.join("lib.rs"), "pub fn g() {}\n").unwrap();
-    let res = clean::clean(&[stale.clone()], &cat, &force);
+    let res = clean(&[stale.clone()], &cat, &force);
     assert_eq!(res.results[0].status, "skipped", "{:?}", res.results[0]);
     assert!(res.results[0].reason.as_deref().unwrap().contains("submodule"), "{:?}", res.results[0]);
     git(&sub, &["checkout", "-q", "-b", "wip"]);
     git(&sub, &["commit", "-qam", "wip"]);
     git(&sub, &["checkout", "-q", "--detach", "origin/main"]);
-    let res = clean::clean(&[stale.clone()], &cat, &force);
+    let res = clean(&[stale.clone()], &cat, &force);
     assert_eq!(res.results[0].status, "skipped", "{:?}", res.results[0]);
     assert!(res.results[0].reason.as_deref().unwrap().contains("commit"), "{:?}", res.results[0]);
     git(&sub, &["branch", "-qD", "wip"]);
 
     // Nothing left that lives only here: the worktree goes, nested clone and submodule too.
-    let res = clean::clean(&[stale.clone()], &cat, &force);
+    let res = clean(&[stale.clone()], &cat, &force);
     assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
     assert!(!wt.exists());
 
@@ -145,7 +148,7 @@ fn nested_checkouts_and_submodules_stop_a_worktree_clean() {
     item2.path = wt2.to_string_lossy().to_string();
     item2.id = "w2".into();
     let danger = CleanOptions { mode: RiskLevel::Danger, ..Default::default() };
-    let res = clean::clean(&[item2], &cat, &danger);
+    let res = clean(&[item2], &cat, &danger);
     assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
     assert!(res.results[0].warnings.iter().any(|w| w.contains("vendor/lib")), "{:?}", res.results[0]);
 
