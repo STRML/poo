@@ -90,7 +90,9 @@ fn hook_refuses_later_artifacts_after_a_commit_during_clean() {
     let first = wt.join("longer-subdirectory/hook-cache");
     std::fs::create_dir(first.parent().unwrap()).unwrap();
     install_commit_and_clean(&s, &first);
-    let later = [s.build(&wt), s.build(&wt.join("a"))];
+    let later = [s.build(&wt), wt.join("a/hook-cache")];
+    std::fs::create_dir_all(&later[1]).unwrap();
+    std::fs::write(later[1].join("blob"), vec![0; 8192]).unwrap();
     let out = done_hook(&s, &wt).output().unwrap();
     assert!(out.status.success(), "{}", audit_support::describe(&out));
     assert!(!first.exists());
@@ -100,7 +102,8 @@ fn hook_refuses_later_artifacts_after_a_commit_during_clean() {
     let items = runs[0].1["items"].as_array().unwrap();
     for path in later.iter().chain(std::iter::once(&wt)) {
         assert!(path.exists(), "hook cleaned {}", path.display());
-        let item = items.iter().find(|item| item["path"] == serde_json::json!(path)).unwrap();
+        let item = items.iter().find(|item| item["path"] == serde_json::json!(path))
+            .unwrap_or_else(|| panic!("{} missing from the run: {items:?}", path.display()));
         assert_eq!(item["outcome"], "refused", "{item}");
         assert!(item["reason"].as_str().unwrap().contains("1 commits on no remote"), "{item}");
     }
