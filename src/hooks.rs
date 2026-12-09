@@ -367,15 +367,21 @@ pub fn agent_done(agent: &str, cwd: Option<String>, detached: bool) -> Result<()
     );
     let prefix = format!("{}/", wt.to_string_lossy());
     let checkout = wt.to_string_lossy();
+    let unpushed: Vec<_> = report.items.iter()
+        .filter(|i| i.action.kind == ActionKind::WorktreeRemove)
+        .filter_map(|i| {
+            let risk = i.risks.iter().find(|r| r.tag == "unpushed")?;
+            let path = Path::new(&i.path);
+            log(&format!("{} {}: {}; left alone", agent, tilde(path), risk.message));
+            Some(path)
+        })
+        .collect();
     let items: Vec<_> = report
         .items
         .iter()
         .filter(|i| i.path.starts_with(&prefix) || (i.path == checkout && i.action.kind == ActionKind::WorktreeRemove))
+        .filter(|i| !unpushed.iter().any(|wt| Path::new(&i.path).starts_with(wt)))
         .filter(|i| {
-            if let Some(risk) = i.risks.iter().find(|r| r.tag == "unpushed") {
-                log(&format!("{} {}: {}; left alone", agent, tilde(Path::new(&i.path)), risk.message));
-                return false;
-            }
             if i.action.kind == ActionKind::WorktreeRemove {
                 ctx.cfg.hooks.remove_landed_worktrees && landed && !i.risks.iter().any(|r| r.tag == "dirty")
             } else {
