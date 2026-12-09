@@ -784,9 +784,18 @@ impl LiveCheckout {
 type CheckoutIdentity = (String, Option<String>);
 
 fn checkout_identity(path: &Path) -> Option<CheckoutIdentity> {
-    let rev = |args: &[&str]| git::git(path, args, 5).map(|s| s.trim().to_string());
-    let branch = rev(&["symbolic-ref", "--quiet", "--short", "HEAD"]);
-    let head = rev(&["rev-parse", "--verify", "HEAD"])?;
+    let (status, branch) = git::git_quiet_status(path, &["symbolic-ref", "--quiet", "--short", "HEAD"], 5)?;
+    let branch = match status.code() {
+        Some(0) if !branch.trim().is_empty() => Some(branch.trim().to_owned()),
+        Some(1) if branch.is_empty() => None,
+        _ => return None,
+    };
+    let (status, head) = git::git_quiet_status(path, &["rev-parse", "--verify", "HEAD"], 5)?;
+    let head = head.trim();
+    if !status.success() || !git::is_oid(head) {
+        return None;
+    }
+    let head = head.to_owned();
     Some((head, branch))
 }
 
@@ -1459,13 +1468,33 @@ pub fn admit_static(item: &Item, cat: &Catalog, mode: RiskLevel, max_tier: Optio
 
 /// Why an item cannot be cleaned in this mode, or the warnings accepted to clean it.
 pub fn admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &[Proc]) -> Result<Vec<String>, String> {
-    admit_with_checkouts(item, cat, opts, procs_list, &mut CheckoutChecks::default())
+    admit_with_checkouts(item, cat, opts, procs_list, &mut CheckoutChecks::default(), false)
         .map(|(warnings, _)| warnings)
+        .map_err(|error| match error {
+            AdmissionFailure::Refused(reason) | AdmissionFailure::Skipped { reason, .. } => reason,
+        })
+}
+
+enum AdmissionFailure {
+    Refused(String),
+    Skipped { reason: String, warnings: Vec<String> },
 }
 
 fn admit_with_checkouts(
     item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &[Proc], checkouts: &mut CheckoutChecks,
-) -> Result<(Vec<String>, Option<CheckoutIdentity>), String> {
+    run_probe: bool,
+) -> Result<(Vec<String>, Option<CheckoutIdentity>), AdmissionFailure> {
+    let warnings = admission_warnings(item, cat, opts, procs_list).map_err(AdmissionFailure::Refused)?;
+    if run_probe {
+        if let Err(reason) = probe_ok(item, cat) {
+            return Err(AdmissionFailure::Skipped { reason, warnings });
+        }
+    }
+    let checkout = checkouts.check(item, opts).map_err(AdmissionFailure::Refused)?;
+    Ok((warnings, checkout))
+}
+
+fn admission_warnings(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &[Proc]) -> Result<Vec<String>, String> {
     // Snapshots are backups: never removed by a schedule or a hook, only when someone asks.
     let snapshot_cmd = item.action.command.as_ref().is_some_and(|c| c.iter().any(|a| a == "deletelocalsnapshots"));
     let report_only = item.report_only || cat.rule(&item.rule).is_some_and(|r| r.report_only);
@@ -1529,8 +1558,7 @@ fn admit_with_checkouts(
     if item.action.kind == ActionKind::WorktreeRemove {
         warnings.extend(worktree_admit(item, cat, opts, procs_list)?);
     }
-    let checkout = checkouts.check(item, opts)?;
-    Ok((warnings, checkout))
+    Ok(warnings)
 }
 
 /// A clean cancelled before it started (while waiting for another clean): nothing done.
@@ -1665,12 +1693,12 @@ fn clean_ordered<'a>(
             recorder.record(idx, outcome.status(), outcome.reason(), outcome.bytes(), note);
         };
         let admitted = if procs_unknown {
-            Err("could not read the list of running processes, so poo cannot tell whether something is using this; skipped to be safe".to_string())
+            Err(AdmissionFailure::Refused("could not read the list of running processes, so poo cannot tell whether something is using this; skipped to be safe".into()))
         } else {
-            admit_with_checkouts(item, cat, opts, &procs_list, &mut checkouts)
+            admit_with_checkouts(item, cat, opts, &procs_list, &mut checkouts, true)
         };
         match admitted {
-            Err(e) => {
+            Err(AdmissionFailure::Refused(e)) => {
                 if !opts.dry_run {
                     record(recorder, &mut evidence, HistoryOutcome::Refused(&e), &[]);
                     if e.contains("could not tell") || procs_unknown {
@@ -1681,21 +1709,22 @@ fn clean_ordered<'a>(
                 results.push(res);
                 continue;
             }
+            Err(AdmissionFailure::Skipped { reason, warnings }) => {
+                if !opts.dry_run {
+                    record(recorder, &mut evidence, HistoryOutcome::Skipped(&reason), &[]);
+                    if reason.contains("could not tell") {
+                        crate::telemetry::clean_skipped(item, &reason, opts);
+                    }
+                }
+                res.warnings = warnings;
+                res.reason = Some(reason);
+                results.push(res);
+                continue;
+            }
             Ok((warnings, checkout)) => {
                 res.warnings = warnings;
                 evidence.admitted_checkout = checkout;
             }
-        }
-        if let Err(e) = probe_ok(item, cat) {
-            if !opts.dry_run {
-                record(recorder, &mut evidence, HistoryOutcome::Skipped(&e), &[]);
-                if e.contains("could not tell") {
-                    crate::telemetry::clean_skipped(item, &e, opts);
-                }
-            }
-            res.reason = Some(e);
-            results.push(res);
-            continue;
         }
         if opts.dry_run {
             res.status = "would-clean".into();

@@ -401,15 +401,15 @@ fn check_head(row: &mut Value, state: Lookup<()>) -> Check {
 }
 
 fn check_stash(evidence: &Value, repo: Option<&Path>, state: Lookup<()>) -> Check {
-    let repo = match check_repo("stash", repo, state) {
-        Ok(repo) => repo,
-        Err(check) => return check,
-    };
     let stash = evidence["stash"].as_str().filter(|oid| {
         evidence["stash_verified"] == true && git::is_oid(oid)
     });
     let Some(oid) = stash else {
         return Check::new("stash", "unverifiable", Some("no verified stash OID recorded"));
+    };
+    let repo = match check_repo("stash", repo, state) {
+        Ok(repo) => repo,
+        Err(check) => return check,
     };
     match Lookup::from(git::stash_by_oid(repo, oid)) {
         Lookup::Present(_) => Check::new("stash", "ok", None),
