@@ -258,7 +258,14 @@ notify = false
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        fs::remove_dir_all(&self.root).unwrap();
+        // A detached poo child can still be writing state; retry instead of panicking in drop.
+        for _ in 0..20 {
+            if fs::remove_dir_all(&self.root).is_ok() || !self.root.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!("left temp sandbox behind: {}", self.root.display());
     }
 }
 
