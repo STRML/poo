@@ -1697,7 +1697,7 @@ fn build_report(
         if let Some(k) = tool_kept.get(raw.path.to_string_lossy().as_ref()) {
             tool_keeps(k, sized.bytes, now(), &mut tier, &mut reasons, &mut risks);
         }
-        if tier.rank() < Tier::Review.rank() && risks.iter().any(|risk| risk.tag == "unpushed") {
+        if tier.rank() <= Tier::Idle.rank() && risks.iter().any(|risk| risk.tag == "unpushed") {
             tier = Tier::Review;
         }
         // Removing a whole checkout is more disruptive than deleting its build output:
