@@ -58,7 +58,7 @@ pub fn submit(
     note: Option<String>,
     no_gh: bool,
 ) -> Result<(), CliError> {
-    let report = poo::scan::load_report();
+    let report = poo::ops::cached_report(ctx);
     let opts = SubmitOptions { evidence, tools, note };
     let sub = contrib::prepare(&ctx.cfg, &ctx.cat, report.as_ref(), ids, &opts)?;
     let use_gh = !no_gh && poo::util::which("gh").is_some();
@@ -163,7 +163,7 @@ pub fn suggest(ctx: &Ctx, out: &Out, min: Option<String>, write: Option<String>,
         Some(m) => poo::util::parse_size(&m).map_err(|e| CliError::new("usage", 2, e).hint(poo::util::SIZE_HINT))?,
         None => 200_000_000,
     };
-    let report = poo::scan::load_report().ok_or_else(|| CliError::new("no_report", 3, "no scan yet: run `poo scan` first"))?;
+    let report = poo::ops::cached_report(ctx).ok_or_else(|| CliError::new("no_report", 3, "no scan yet: run `poo scan` first"))?;
     let prefix = prefix.or_else(|| write.clone()).unwrap_or_else(|| "local".into());
     let cands = contrib::suggest(&ctx.cat, &report, min, &prefix);
     let written = match &write {

@@ -1796,23 +1796,7 @@ fn build_report(
             groups: vec![],
         })
         .collect();
-    for it in &items {
-        if let Some(b) = buckets.iter_mut().find(|b| b.id == it.bucket) {
-            b.bytes += it.bytes;
-            b.count += 1;
-            *b.tiers.entry(it.tier.as_str().to_string()).or_default() += it.bytes;
-            match b.groups.iter_mut().find(|g| g.name == it.group) {
-                Some(g) => {
-                    g.bytes += it.bytes;
-                    g.count += 1;
-                }
-                None => b.groups.push(GroupSummary { name: it.group.clone(), bytes: it.bytes, count: 1 }),
-            }
-        }
-    }
-    for b in &mut buckets {
-        b.groups.sort_by(|a, b| b.bytes.cmp(&a.bytes));
-    }
+    summarize_buckets(&mut buckets, &items);
 
     // Projects.
     let mut projects: Vec<Project> = found
@@ -1868,12 +1852,6 @@ fn build_report(
     }
     detected.sort();
     detected.dedup();
-    let mut rule_hits: BTreeMap<String, (usize, u64)> = BTreeMap::new();
-    for it in &items {
-        let e = rule_hits.entry(it.rule.clone()).or_default();
-        e.0 += 1;
-        e.1 += it.bytes;
-    }
     let disk = crate::fsutil::disk_info(&home());
     let items_report_only_bytes: u64 = items.iter().filter(|i| i.report_only).map(|i| i.bytes).sum();
     let mut report = Report {
@@ -1888,15 +1866,51 @@ fn build_report(
         buckets,
         plans: vec![],
         projects,
+        rule_hits: rule_hits(&items),
         items,
         warnings,
         detected,
-        rule_hits,
         report_only_bytes: items_report_only_bytes,
         growth: None,
     };
     report.plans = crate::plan::summaries(cat, &report, &crate::clean::safe_configured_roots(&cfg.roots));
     report
+}
+
+pub(crate) fn summarize_buckets(buckets: &mut [BucketSummary], items: &[Item]) {
+    for b in buckets.iter_mut() {
+        b.bytes = 0;
+        b.count = 0;
+        b.tiers.clear();
+        b.groups.clear();
+    }
+    for it in items {
+        if let Some(b) = buckets.iter_mut().find(|b| b.id == it.bucket) {
+            b.bytes += it.bytes;
+            b.count += 1;
+            *b.tiers.entry(it.tier.as_str().to_string()).or_default() += it.bytes;
+            match b.groups.iter_mut().find(|g| g.name == it.group) {
+                Some(g) => {
+                    g.bytes += it.bytes;
+                    g.count += 1;
+                }
+                None => b.groups.push(GroupSummary { name: it.group.clone(), bytes: it.bytes, count: 1 }),
+            }
+        }
+    }
+    for b in buckets {
+        b.groups.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    }
+}
+
+pub(crate) fn rule_hits(items: &[Item]) -> BTreeMap<String, (usize, u64)> {
+    let mut hits: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+    for it in items {
+        let e = hits.entry(it.rule.clone()).or_default();
+        e.0 += 1;
+        e.1 += it.bytes;
+    }
+    hits
 }
 
 /// Plain sentences about what poo does before and while cleaning an item.

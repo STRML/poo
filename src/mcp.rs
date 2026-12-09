@@ -385,7 +385,7 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
         "catalog" => Ok(catalog(ctx, a)),
         "explain_path" => {
             let p = s(a, "path").ok_or_else(|| anyhow!("path is required"))?;
-            let r = crate::scan::load_report();
+            let r = ops::cached_report(ctx);
             Ok(ops::explain(ctx, r.as_ref(), &p))
         }
         "configure" => {

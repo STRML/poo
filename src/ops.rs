@@ -32,6 +32,47 @@ impl Ctx {
     }
 }
 
+/// The last report for reads that must not trigger a scan.
+pub fn cached_report(ctx: &Ctx) -> Option<Report> {
+    let mut r = scan::load_report()?;
+    if ctx.cfg.hints.enabled || !r.hints_enabled {
+        return Some(r);
+    }
+    r.items.retain(|i| {
+        let provider = ctx.cat.rule(&i.rule).and_then(|rule| rule.provider.as_deref());
+        !crate::hints::is_hint_rule(&i.rule, provider)
+            && !i.meta.contains_key("hint")
+            && !i.reasons.iter().any(|reason| {
+                // Checkout status can affect classification without a per-item artifact hint.
+                reason.contains(" marked the task done")
+                    || reason.contains(" (its poo.json says active)")
+                    || (reason.contains(" (pid ") && reason.ends_with(" working in this checkout"))
+            })
+    });
+    scan::summarize_buckets(&mut r.buckets, &r.items);
+    r.rule_hits = scan::rule_hits(&r.items);
+    r.total_bytes = r.items.iter().filter(|i| !i.report_only).map(|i| i.bytes).sum();
+    r.report_only_bytes = r.items.iter().filter(|i| i.report_only).map(|i| i.bytes).sum();
+    for p in &mut r.projects {
+        p.artifact_bytes = 0;
+        p.item_count = 0;
+        p.dirty = None;
+        p.merged = None;
+        for i in r.items.iter().filter(|i| i.project.as_deref() == Some(&p.path)) {
+            p.artifact_bytes += i.bytes;
+            p.item_count += 1;
+            if i.action.kind == ActionKind::WorktreeRemove {
+                p.dirty = i.meta.get("dirty").and_then(Value::as_bool);
+                p.merged = i.meta.get("merged").and_then(Value::as_bool);
+            }
+        }
+    }
+    r.projects.sort_by(|a, b| b.artifact_bytes.cmp(&a.artifact_bytes));
+    r.growth = None;
+    refresh_plans(ctx, &mut r);
+    Some(r)
+}
+
 /// The current report. Reads reuse a report from the last few seconds, otherwise update
 /// it from the file-change journal (only what changed is measured again). A full walk
 /// happens on `rescan`, when the journal cannot help, or when the report is too old.

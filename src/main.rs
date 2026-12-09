@@ -1564,7 +1564,7 @@ fn real_main(cli: Cli) -> R {
         },
         Cmd::Buckets { cmd } => match cmd.unwrap_or(BucketsCmd::Ls) {
             BucketsCmd::Ls => {
-                let r = poo::scan::load_report();
+                let r = ops::cached_report(&ctx);
                 if out.json {
                     emit(&out, &json!({"buckets": ctx.cat.buckets, "sizes": r.map(|r| r.buckets.iter().map(|b| (b.id.clone(), b.bytes)).collect::<std::collections::BTreeMap<_, _>>())}));
                 } else {
@@ -1589,7 +1589,7 @@ fn real_main(cli: Cli) -> R {
         },
         Cmd::Rules { cmd } => match cmd.unwrap_or(RulesCmd::Ls { bucket: None, tag: None, stack: None, hits: false }) {
             RulesCmd::Ls { bucket, tag, stack, hits } => {
-                let report = poo::scan::load_report();
+                let report = ops::cached_report(&ctx);
                 let hit = |id: &str| report.as_ref().and_then(|r| r.rule_hits.get(id).copied());
                 let keep = |r: &&poo::catalog::Rule| {
                     bucket.as_ref().map_or(true, |b| &r.bucket == b)
@@ -1686,7 +1686,7 @@ fn real_main(cli: Cli) -> R {
                 change_config(&ctx, &out, cfg, yes, &format!("reset {}", id))?;
             }
             RulesCmd::Explain { path } => {
-                let r = poo::scan::load_report();
+                let r = ops::cached_report(&ctx);
                 let v = ops::explain(&ctx, r.as_ref(), &path);
                 if out.json {
                     emit(&out, &v);
@@ -1836,7 +1836,7 @@ fn real_main(cli: Cli) -> R {
             }
         }
         Cmd::History { limit, rebuilt: true } => {
-            let r = poo::scan::load_report().ok_or_else(|| CliError::new("not_found", 3, "no report yet").hint("run `poo scan` first"))?;
+            let r = ops::cached_report(&ctx).ok_or_else(|| CliError::new("not_found", 3, "no report yet").hint("run `poo scan` first"))?;
             let mut back = ops::rebuilt_after_clean(&r, 14);
             back.truncate(limit);
             if out.json {

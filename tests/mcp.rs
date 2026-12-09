@@ -147,3 +147,77 @@ fn mcp_requires_approval_to_reenable_guard_escalation() {
 fn mcp_requires_approval_to_reenable_hints() {
     requires_approval_to_turn_back_on("hints.enabled");
 }
+
+#[test]
+fn cached_cli_and_mcp_answers_exclude_hints_after_disabling_them() {
+    let mut s = Session::start("cached-hints");
+    let home = s.home.clone();
+    let config = home.join(".poo/config/config.toml");
+    let root = home.join("dev");
+    let folder = root.join("folder-output");
+    let repo = root.join("repo");
+    let declared = repo.join("declared-output");
+    let checkout_output = repo.join("node_modules");
+    let ordinary = root.join("plain/node_modules");
+    for path in [&folder, &declared, &checkout_output, &ordinary] {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(path.join("blob"), vec![7u8; 300_000]).unwrap();
+    }
+    let init = Command::new("git").args(["init", "-q"]).env("HOME", &home).current_dir(&repo).output().unwrap();
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    for project in [repo.as_path(), ordinary.parent().unwrap()] {
+        std::fs::write(project.join("package.json"), "{}").unwrap();
+    }
+    std::fs::write(folder.join(".poo.json"), r#"{"kind":"folder"}"#).unwrap();
+    std::fs::write(repo.join(".git/poo.json"), r#"{"outputs":["declared-output","node_modules"]}"#).unwrap();
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let config_text = "roots = [\"~/dev\"]\n[scan]\nmin_item_bytes = 1\n";
+    std::fs::write(&config, config_text).unwrap();
+
+    let cli = |args: &[&str]| -> Value {
+        let out = poo(&home).env_remove("POO_ISOLATED").args(args).arg("--json").output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let cli_explain = |path: &Path| cli(&["rules", "explain", path.to_str().unwrap()]);
+    let mut mcp_explain = |path: &Path| {
+        let result = s.call("explain_path", json!({"path": path}));
+        assert_eq!(result["isError"], false, "{result}");
+        result["structuredContent"].clone()
+    };
+    cli(&["scan", "--root", root.to_str().unwrap()]);
+    let hinted = [
+        (&folder, "hint.folder", "build"),
+        (&declared, "hint.declared", "build"),
+        (&checkout_output, "node.modules", "deps"),
+    ];
+    let mut sizes = cli(&["buckets", "ls"])["sizes"].clone();
+    for (path, rule, bucket) in hinted {
+        let item = cli_explain(path)["in_report_as"].clone();
+        assert_eq!(item["rule"], rule, "{item}");
+        assert_eq!(mcp_explain(path)["in_report_as"], item);
+        sizes[bucket] = json!(sizes[bucket].as_u64().unwrap() - item["bytes"].as_u64().unwrap());
+    }
+    let plain = cli_explain(&ordinary)["in_report_as"].clone();
+    assert_eq!(plain["rule"], "node.modules");
+    let history = hinted.iter().map(|(path, rule, _)| {
+        json!({"at": poo::util::now() - 60, "path": path.canonicalize().unwrap(), "rule": rule, "tier": "cold", "bytes": 1})
+            .to_string() + "\n"
+    }).collect::<String>();
+    std::fs::write(home.join(".poo/state/history.jsonl"), history).unwrap();
+    assert_eq!(cli(&["history", "--rebuilt"])["rebuilt"].as_array().unwrap().len(), hinted.len());
+    std::fs::write(&config, format!("{config_text}\n[hints]\nenabled = false\n")).unwrap();
+
+    let answers: Vec<_> = hinted.iter().map(|(path, _, _)| {
+        let cli = cli_explain(path);
+        let mcp = mcp_explain(path);
+        assert!(cli["hints"]["artifact"].is_null() && cli["hints"]["checkout"].is_null());
+        (cli["in_report_as"].clone(), mcp["in_report_as"].clone())
+    }).collect();
+    assert_eq!(
+        (answers, cli(&["buckets", "ls"])["sizes"].clone(), cli(&["history", "--rebuilt"])["rebuilt"].clone()),
+        (vec![(Value::Null, Value::Null); hinted.len()], sizes, json!([]))
+    );
+    assert_eq!(cli_explain(&ordinary)["in_report_as"], plain);
+    assert_eq!(mcp_explain(&ordinary)["in_report_as"], plain);
+}
