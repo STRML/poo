@@ -7,6 +7,7 @@ use crate::fsutil::{names, read_entries};
 use crate::model::{ActionKind, Cost, Item, RiskLevel, RuleKind, Tier};
 use crate::procs::{self, Proc};
 use crate::providers::git;
+use crate::runs::{Outcome, Recorder};
 use crate::util::{expand, home, iso8601, now, run_capture, tilde};
 use serde::Serialize;
 use std::cell::OnceCell;
@@ -1357,6 +1358,43 @@ pub fn clean(items: &[Item], cat: &Catalog, opts: &CleanOptions) -> CleanResult 
 }
 
 pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: Option<&dyn Fn(&CleanProgress)>) -> CleanResult {
+    let before = crate::fsutil::disk_info(&home()).free;
+    clean_ordered(&ordered_items(items), cat, opts, progress, before, &mut Recorder::default())
+}
+
+#[derive(Default)]
+pub struct RunContext<'a> {
+    pub plan: Option<&'a str>,
+    pub low_disk_guard: bool,
+}
+
+/// Start the receipt before touching the clean's items. The caller holds the run lock.
+pub fn clean_recorded(
+    items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: Option<&dyn Fn(&CleanProgress)>, context: RunContext<'_>,
+) -> Result<(CleanResult, Option<String>), String> {
+    let before = crate::fsutil::disk_info(&home()).free;
+    let items = ordered_items(items);
+    let mut recorder = if opts.dry_run || read_only() {
+        Recorder::default()
+    } else {
+        Recorder::start(&items, &opts.actor, context.plan, before, opts.backup.auto_prune_days, context.low_disk_guard)?
+    };
+    let result = clean_ordered(&items, cat, opts, progress, before, &mut recorder);
+    recorder.finish(result.disk_free_after, result.cancelled);
+    Ok((result, recorder.warning))
+}
+
+fn ordered_items(items: &[Item]) -> Vec<&Item> {
+    // Nested artifacts first, worktrees last, so git worktree remove sees fewer files.
+    let mut ordered: Vec<_> = items.iter().collect();
+    ordered.sort_by_key(|i| (i.action.kind == ActionKind::WorktreeRemove, std::cmp::Reverse(i.path.len())));
+    ordered
+}
+
+fn clean_ordered(
+    items: &[&Item], cat: &Catalog, opts: &CleanOptions, progress: Option<&dyn Fn(&CleanProgress)>,
+    before: u64, recorder: &mut Recorder,
+) -> CleanResult {
     let forced;
     let opts = if read_only() && !opts.dry_run {
         forced = CleanOptions { dry_run: true, ..opts.clone() };
@@ -1372,7 +1410,6 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
         // Folders an interrupted clean moved aside go back (or to the reaper) first.
         crate::delete::recover_staging();
     }
-    let before = crate::fsutil::disk_info(&home()).free;
     // Unknown means skip: without the process list poo cannot tell whether a build or an
     // app is using an item.
     let procs_known = procs::try_list();
@@ -1388,10 +1425,10 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
         let prefix = format!("{}/", wt.path);
         items.iter().filter(|o| o.path.starts_with(&prefix)).map(|o| o.bytes).sum()
     };
-    // Nested artifacts first, worktrees last, so git worktree remove sees fewer files.
-    let mut ordered: Vec<&Item> = items.iter().collect();
-    ordered.sort_by_key(|i| (i.action.kind == ActionKind::WorktreeRemove, std::cmp::Reverse(i.path.len())));
-    for item in ordered {
+    for (idx, &item) in items.iter().enumerate() {
+        if !recorder.can_continue() {
+            break;
+        }
         if CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
             cancelled = true;
             break;
@@ -1415,6 +1452,10 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
             procs_list = fresh.unwrap_or_default();
             procs_at = Instant::now();
         }
+        let mut record = |evidence: &HistoryEvidence<'_>, outcome: HistoryOutcome<'_>| {
+            log_outcome(item, opts, evidence, &outcome, recorder.name());
+            recorder.record(idx, outcome.status(), outcome.reason(), outcome.bytes());
+        };
         let live = OnceCell::new();
         let admitted = if procs_unknown {
             Err("could not read the list of running processes, so poo cannot tell whether something is using this; skipped to be safe".to_string())
@@ -1424,7 +1465,7 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
         match admitted {
             Err(e) => {
                 if !opts.dry_run {
-                    log_outcome(item, opts, &history_evidence(item, cat, opts, &live), HistoryOutcome::Refused(&e));
+                    record(&history_evidence(item, cat, opts, &live), HistoryOutcome::Refused(&e));
                     if e.contains("could not tell") || procs_unknown {
                         crate::telemetry::clean_skipped(item, &e, opts);
                     }
@@ -1436,9 +1477,11 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
             Ok(w) => res.warnings = w,
         }
         if let Err(e) = probe_ok(item, cat) {
-            if !opts.dry_run && e.contains("could not tell") {
-                log_outcome(item, opts, &history_evidence(item, cat, opts, &live), HistoryOutcome::Skipped(&e));
-                crate::telemetry::clean_skipped(item, &e, opts);
+            if !opts.dry_run {
+                record(&history_evidence(item, cat, opts, &live), HistoryOutcome::Skipped(&e));
+                if e.contains("could not tell") {
+                    crate::telemetry::clean_skipped(item, &e, opts);
+                }
             }
             res.reason = Some(e);
             results.push(res);
@@ -1460,7 +1503,7 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
             Ok(Some(0)) if item.total_bytes > 0 && item.meta.get("measure").and_then(|m| m.as_str()) == Some("path") => {
                 let cmd = command_argv(item).map(|a| shown(&a)).unwrap_or_else(|| "its command".into());
                 let why = format!("`{}` ran but removed nothing; what is left is what the tool keeps for now", cmd);
-                log_outcome(item, opts, &evidence, HistoryOutcome::Skipped(&why));
+                record(&evidence, HistoryOutcome::Skipped(&why));
                 // Until the folder grows, scans stop offering what the tool will not let go.
                 remember_kept(&item.path, item.total_bytes, &cmd);
                 res.bytes = 0;
@@ -1476,14 +1519,15 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
                 if erasing {
                     erasing_bytes += res.bytes;
                 }
-                log_outcome(item, opts, &evidence, HistoryOutcome::Cleaned(res.bytes, &notes));
+                record(&evidence, HistoryOutcome::Cleaned(res.bytes, &notes));
             }
             Err(e) if e == GONE => {
+                record(&evidence, HistoryOutcome::Skipped(&e));
                 res.bytes = 0;
                 res.reason = Some(e);
             }
             Err(e) => {
-                log_outcome(item, opts, &evidence, HistoryOutcome::Failed(&e));
+                record(&evidence, HistoryOutcome::Failed(&e));
                 crate::telemetry::clean_failed(item, &e, opts);
                 res.status = "failed".into();
                 res.reason = Some(e);
@@ -1717,7 +1761,32 @@ enum HistoryOutcome<'a> {
     Failed(&'a str),
 }
 
-fn log_outcome(item: &Item, opts: &CleanOptions, evidence: &HistoryEvidence<'_>, outcome: HistoryOutcome<'_>) {
+impl HistoryOutcome<'_> {
+    fn status(&self) -> Outcome {
+        match self {
+            Self::Cleaned(..) => Outcome::Cleaned,
+            Self::Skipped(_) => Outcome::Skipped,
+            Self::Refused(_) => Outcome::Refused,
+            Self::Failed(_) => Outcome::Failed,
+        }
+    }
+
+    fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Cleaned(..) => None,
+            Self::Skipped(reason) | Self::Refused(reason) | Self::Failed(reason) => Some(reason),
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Cleaned(bytes, _) => *bytes,
+            _ => 0,
+        }
+    }
+}
+
+fn log_outcome(item: &Item, opts: &CleanOptions, evidence: &HistoryEvidence<'_>, outcome: &HistoryOutcome<'_>, run: Option<&str>) {
     let mut row = serde_json::json!({
         "at": now(),
         "actor": opts.actor,
@@ -1728,23 +1797,17 @@ fn log_outcome(item: &Item, opts: &CleanOptions, evidence: &HistoryEvidence<'_>,
         "rule": item.rule,
         "bucket": item.bucket,
         "tier": item.tier,
-        "bytes": 0,
+        "bytes": outcome.bytes(),
         "evidence": evidence,
     });
-    match outcome {
-        HistoryOutcome::Cleaned(bytes, notes) => {
-            row["bytes"] = serde_json::json!(bytes);
-            row["notes"] = serde_json::json!(notes);
-        }
-        HistoryOutcome::Skipped(reason) | HistoryOutcome::Refused(reason) | HistoryOutcome::Failed(reason) => {
-            let status = match outcome {
-                HistoryOutcome::Failed(_) => "failed",
-                HistoryOutcome::Refused(_) => "refused",
-                _ => "skipped",
-            };
-            row["status"] = serde_json::json!(status);
-            row["reason"] = serde_json::json!(reason);
-        }
+    if let Some(run) = run {
+        row["run"] = serde_json::json!(run);
+    }
+    if let HistoryOutcome::Cleaned(_, notes) = outcome {
+        row["notes"] = serde_json::json!(notes);
+    } else {
+        row["status"] = serde_json::json!(outcome.status());
+        row["reason"] = serde_json::json!(outcome.reason());
     }
     append_history(row);
 }

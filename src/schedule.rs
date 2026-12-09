@@ -563,20 +563,32 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
     }
     let mut opts = CleanOptions::from_config(&ctx.cfg, RiskLevel::Standard, dry_run, &format!("schedule:{}", s.id));
     opts.max_tier = Some(cap);
-    let res = clean::clean(&plan.items, &ctx.cat, &opts);
+    let guard = s.when_free_below.is_some();
+    let context = clean::RunContext { plan: Some(&s.plan), low_disk_guard: guard };
+    let (res, warning) = match clean::clean_recorded(&plan.items, &ctx.cat, &opts, None, context) {
+        Ok(result) => result,
+        Err(message) => {
+            log_line(&format!("{}: {}", s.id, message));
+            return Ok(RunRecord { at: now(), status: "error".into(), free_after: report.disk.free, message, ..Default::default() });
+        }
+    };
+    if let Some(message) = &warning {
+        log_line(&format!("{}: {}", s.id, message));
+    }
     let mut report = report;
     if !dry_run {
         crate::ops::forget_cleaned(ctx, &mut report, &res);
     }
+    let status = if dry_run { "dry-run" } else if warning.is_some() && !guard { "error" } else { "ran" };
     let rec = RunRecord {
         at: now(),
-        status: if dry_run { "dry-run".into() } else { "ran".into() },
+        status: status.into(),
         freed_bytes: res.freed_bytes,
         cleaned: res.cleaned,
         skipped: res.skipped,
         failed: res.failed,
         free_after: res.disk_free_after,
-        message: res.read_only.clone().or_else(|| res.snapshot_note.clone()).unwrap_or_else(|| {
+        message: warning.or(res.read_only.clone()).or_else(|| res.snapshot_note.clone()).unwrap_or_else(|| {
             if escalated {
                 format!("still below {} after cleaning what nothing uses, so it also cleaned items in use", s.when_free_below.as_deref().unwrap_or_default())
             } else {

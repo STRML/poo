@@ -1129,12 +1129,12 @@ fn save(cfg: &poo::config::Config, out: &Out, what: &str) -> R {
 
 #[allow(clippy::too_many_arguments)]
 fn run_clean(ctx: &Ctx, out: &Out, mut report: poo::model::Report, items: Vec<poo::model::Item>, dry: bool, yes: bool, trash: bool, mode: RiskLevel, max_tier: Option<Tier>) -> R {
-    run_clean_p(ctx, out, &mut report, items, dry, yes, trash, mode, max_tier, false, false)
+    run_clean_p(ctx, out, &mut report, items, dry, yes, trash, mode, max_tier, false, false, Some("emergency"))
 }
 
 /// `unattended`: an agent cleaning on its own (`--max-tier auto`): check-first items are refused.
 #[allow(clippy::too_many_arguments)]
-fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec<poo::model::Item>, dry: bool, yes: bool, trash: bool, mode: RiskLevel, max_tier: Option<Tier>, progress: bool, unattended: bool) -> R {
+fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec<poo::model::Item>, dry: bool, yes: bool, trash: bool, mode: RiskLevel, max_tier: Option<Tier>, progress: bool, unattended: bool, plan: Option<&str>) -> R {
     if items.is_empty() {
         if out.json {
             emit(out, &json!({"freed_bytes": 0, "results": []}));
@@ -1233,10 +1233,16 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
             }
         }
     };
-    let res = if not_started { clean::not_started(&opts) } else { clean::clean_with(&items, &ctx.cat, &opts, Some(&cb)) };
+    let context = clean::RunContext { plan, ..Default::default() };
+    let recorded = if not_started {
+        Ok((clean::not_started(&opts), None))
+    } else {
+        clean::clean_recorded(&items, &ctx.cat, &opts, Some(&cb), context)
+    };
     if human_progress {
         eprint!("\r\x1b[2K");
     }
+    let (res, warning) = recorded.map_err(|message| CliError::new("error", 1, message))?;
     if !dry {
         ops::forget_cleaned(ctx, report, &res);
     }
@@ -1261,6 +1267,9 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
         } else {
             render::clean_summary(&res);
         }
+    }
+    if let Some(message) = warning {
+        return Err(CliError::new("partial", 6, message));
     }
     if res.failed > 0 && !dry {
         return Err(CliError::new("partial", 6, format!("{} failed", plural(res.failed as u64, "item"))));
@@ -1474,19 +1483,20 @@ fn real_main(cli: Cli) -> R {
                     Some(ro) => CliError::new("report_only", 2, ro.0.clone()).hint("poo never cleans report-only items; manage them where the message says"),
                     None => CliError::new("not_found", 3, e.to_string()),
                 })?
-            } else if let Some(p) = plan {
+            } else if let Some(p) = plan.as_deref() {
                 for b in &bucket {
                     check_bucket(&ctx.cat, b)?;
                 }
                 let f = Filter { buckets: bucket, tags: tag, ..Default::default() };
                 let adm = Admission { mode, max_tier: Some(mt.unwrap_or(Tier::Warm)), ..Default::default() };
-                ops::make_plan(&ctx, &r, &p, target, &f, adm).map_err(|e| CliError::new("not_found", 3, e.to_string()))?.items
+                ops::make_plan(&ctx, &r, p, target, &f, adm).map_err(|e| CliError::new("not_found", 3, e.to_string()))?.items
             } else {
                 return Err(CliError::new("usage", 2, "pass item ids or --plan").hint("poo plan stale shows what --plan stale would clean"));
             };
             let mut r = r;
             let unattended = max_tier.as_deref() == Some("auto");
-            run_clean_p(&ctx, &out, &mut r, items, dry_run, yes, trash, mode, mt, progress, unattended)?;
+            let plan = plan.as_deref().filter(|_| ids.is_empty());
+            run_clean_p(&ctx, &out, &mut r, items, dry_run, yes, trash, mode, mt, progress, unattended, plan)?;
         }
         Cmd::Free { size, dry_run, yes, force } => {
             let target = self::size(&size)?;
