@@ -450,7 +450,13 @@ exec /usr/bin/git "$@"
     let mut refused = failed.clone();
     refused["status"] = json!("refused");
     fs::write(s.state.join("history.jsonl"), format!("{failed}\n{refused}\n")).unwrap();
-    assert_eq!(audit(&s, 0, &[])["summary"]["freed_bytes"], 0);
+    let intact = audit(&s, 0, &[]);
+    assert_eq!(intact["summary"]["freed_bytes"], 0);
+    assert_eq!(intact["summary"]["counts"], json!({}));
+    let text = audit_text(&s, 0);
+    for status in ["failed", "refused"] {
+        assert!(text.lines().any(|line| line.starts_with(&format!("{status} (ok)"))), "{text}");
+    }
 
     s.git(&s.repo, &["stash", "drop", "stash@{0}"]);
     let report = audit(&s, 3, &[]);
@@ -600,6 +606,90 @@ fn backups_prune_aborts_without_overwriting_an_unreadable_index() {
 }
 
 #[test]
+fn backups_prune_aborts_before_deleting_when_an_index_line_is_bad() {
+    let s = Sandbox::new("prune-corrupt-line");
+    let (_, branch) = clean_detached(&s, false);
+    let id = s.json(&["backups", "list"])["backups"][0]["id"].as_str().unwrap().to_owned();
+    let path = s.state.join("backups/index.jsonl");
+    let contents = format!("{}garbage\n", fs::read_to_string(&path).unwrap());
+    fs::write(&path, &contents).unwrap();
+
+    let out = s.cmd().args(["backups", "prune", &id, "--yes", "--json"]).output().unwrap();
+    assert!(!out.status.success(), "{}", describe(&out));
+    assert!(describe(&out).contains("index.jsonl line 2"), "{}", describe(&out));
+    assert_eq!(fs::read(&path).unwrap(), contents.as_bytes());
+    assert!(!s.git(&s.repo, &["rev-parse", "--verify", &branch]).is_empty());
+}
+
+#[test]
+fn backups_list_and_restore_report_bad_lines_and_use_valid_records() {
+    let s = Sandbox::new("read-corrupt-line");
+    let (_, branch) = clean_detached(&s, false);
+    let id = s.json(&["backups", "list"])["backups"][0]["id"].as_str().unwrap().to_owned();
+    let path = s.state.join("backups/index.jsonl");
+    let mut contents = b"garbage\n\xff\n".to_vec();
+    contents.extend(fs::read(&path).unwrap());
+    fs::write(&path, &contents).unwrap();
+
+    let list = s.json(&["backups", "list"]);
+    assert_eq!(list["backups"][0]["id"], id);
+    let restore = s.json(&["backups", "restore", &id, "--yes"]);
+    assert!(restore["message"].as_str().unwrap().contains(&branch));
+    for response in [list, restore] {
+        let warnings = response["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 2, "{response}");
+        for (n, warning) in warnings.iter().enumerate() {
+            assert!(warning.as_str().unwrap().contains(&format!("index.jsonl line {}", n + 1)));
+        }
+    }
+    assert_eq!(fs::read(&path).unwrap(), contents);
+}
+
+#[test]
+fn backups_forget_removes_only_the_confirmed_record() {
+    let s = Sandbox::new("forget-record");
+    let (head, branch) = clean_detached(&s, false);
+    let index = s.state.join("backups/index.jsonl");
+    let mut record: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    let id = record["id"].as_str().unwrap().to_owned();
+    record.as_object_mut().unwrap().remove("oid");
+    let keep = b"malformed bytes \xff\n";
+    let mut contents = format!("{record}\n").into_bytes();
+    contents.extend(keep);
+    fs::write(&index, &contents).unwrap();
+
+    let out = s.cmd().args(["backups", "forget", &id, "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(5), "{}", describe(&out));
+    assert_eq!(fs::read(&index).unwrap(), contents);
+    let result = s.json(&["backups", "forget", &id, "--yes"]);
+    assert_eq!(result["forgotten"], id);
+    assert_eq!(fs::read(&index).unwrap(), keep);
+    assert_eq!(s.git(&s.repo, &["rev-parse", &branch]), head);
+}
+
+#[test]
+fn backups_restore_fails_when_the_file_backup_folder_is_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let s = Sandbox::new("restore-unreadable-folder");
+    let backups = s.state.join("backups");
+    fs::create_dir(&backups).unwrap();
+    let path = backups.join("saved");
+    fs::create_dir(&path).unwrap();
+    let record = json!({"id":"saved", "at":0, "kind":"files", "label":"saved", "source":s.dev, "path":path});
+    fs::write(backups.join("index.jsonl"), format!("{record}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let out = s.cmd().args(["backups", "restore", "saved", "--yes", "--json"]).output().unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!out.status.success(), "{}", describe(&out));
+    assert!(describe(&out).contains("reading file backup"), "{}", describe(&out));
+    fs::remove_dir(&path).unwrap();
+    let missing = s.cmd().args(["backups", "restore", "saved", "--yes", "--json"]).output().unwrap();
+    assert!(!missing.status.success(), "{}", describe(&missing));
+    assert!(describe(&missing).contains("reading file backup"), "{}", describe(&missing));
+}
+
+#[test]
 fn backups_keep_an_unreadable_files_backup() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -656,6 +746,28 @@ fn clean_detached(s: &Sandbox, dirty: bool) -> (String, String) {
     let rescue = row["evidence"]["rescue_branch"].as_str().unwrap().to_owned();
     s.remote_ref("saved-elsewhere", &head);
     (head, rescue)
+}
+
+#[test]
+fn backups_prune_keeps_a_rescue_branch_with_a_new_tip() {
+    let s = Sandbox::new("prune-advanced-rescue");
+    let (head, branch) = clean_detached(&s, false);
+    let id = s.json(&["backups", "list"])["backups"][0]["id"].as_str().unwrap().to_owned();
+    s.git(&s.repo, &["switch", &branch]);
+    let newer = s.commit(&s.repo, "later.txt");
+    s.git(&s.repo, &["switch", "main"]);
+
+    for flag in ["--dry-run", "--yes"] {
+        let result = s.json(&["backups", "prune", &id, flag]);
+        assert_eq!(result["pruned"], json!([]), "{result}");
+        assert_eq!(result["failed"][0][0], id);
+        assert!(result["failed"][0][1].as_str().unwrap().contains("tip changed"), "{result}");
+        assert_eq!(s.git(&s.repo, &["rev-parse", &branch]), newer);
+        assert_eq!(s.json(&["backups", "list"])["backups"][0]["id"], id);
+    }
+    s.git(&s.repo, &["branch", "-f", &branch, &head]);
+    assert_eq!(s.json(&["backups", "prune", &id, "--yes"])["pruned"], json!([id]));
+    assert_eq!(s.git(&s.repo, &["branch", "--list", &branch]), "");
 }
 
 #[test]
