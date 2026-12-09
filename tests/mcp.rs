@@ -251,22 +251,23 @@ fn cached_cli_and_mcp_answers_keep_ordinary_items_after_disabling_hints() {
     let repo = root.join("repo");
     let declared = repo.join("declared-output");
     let checkout_output = repo.join("node_modules");
+    let deep_output = repo.join("packages/deep/node_modules");
     let ordinary = root.join("plain/node_modules");
-    for path in [&folder, &declared, &checkout_output, &ordinary] {
+    for path in [&folder, &declared, &checkout_output, &deep_output, &ordinary] {
         std::fs::create_dir_all(path).unwrap();
         std::fs::write(path.join("blob"), vec![7u8; 300_000]).unwrap();
     }
     let init = Command::new("git").args(["init", "-q"]).env("HOME", &home).current_dir(&repo).output().unwrap();
     assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
-    for project in [repo.as_path(), ordinary.parent().unwrap()] {
+    for project in [repo.as_path(), deep_output.parent().unwrap(), ordinary.parent().unwrap()] {
         std::fs::write(project.join("package.json"), "{}").unwrap();
     }
     std::fs::write(folder.join(".poo.json"), r#"{"kind":"folder"}"#).unwrap();
     std::fs::write(checkout_output.join(".poo.json"), r#"{"expires":1}"#).unwrap();
     std::fs::write(ordinary.join(".poo.json"), r#"{"cost":"data"}"#).unwrap();
-    std::fs::write(repo.join(".git/poo.json"), r#"{"status":"abandoned","outputs":["declared-output","node_modules"]}"#).unwrap();
+    std::fs::write(repo.join(".git/poo.json"), r#"{"status":"abandoned","outputs":["declared-output","node_modules","packages/deep/node_modules"]}"#).unwrap();
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    let config_text = "roots = [\"~/dev\"]\n[scan]\nhot_minutes = 0\nmin_item_bytes = 1\n";
+    let config_text = "roots = [\"~/dev\"]\n[scan]\nhot_minutes = 0\nmax_depth = 1\nmin_item_bytes = 1\n";
     std::fs::write(&config, config_text).unwrap();
 
     let cli = |args: &[&str]| -> Value {
@@ -285,13 +286,14 @@ fn cached_cli_and_mcp_answers_keep_ordinary_items_after_disabling_hints() {
         (&folder, "hint.folder", "build"),
         (&declared, "hint.declared", "build"),
         (&checkout_output, "node.modules", "deps"),
+        (&deep_output, "node.modules", "deps"),
     ];
     let mut sizes = cli(&["buckets", "ls"])["sizes"].clone();
     for (path, rule, bucket) in hinted {
         let item = cli_explain(path)["in_report_as"].clone();
         assert_eq!(item["rule"], rule, "{item}");
         assert_eq!(mcp_explain(path)["in_report_as"], item);
-        if rule == "node.modules" {
+        if path == &checkout_output {
             assert_eq!(item["tier"], "cold", "{item}");
         } else {
             sizes[bucket] = json!(sizes[bucket].as_u64().unwrap() - item["bytes"].as_u64().unwrap());
@@ -315,9 +317,10 @@ fn cached_cli_and_mcp_answers_keep_ordinary_items_after_disabling_hints() {
     assert!(cached["hints"]["checkout"]["outputs"].is_null(), "{cached}");
     assert!(cached["hints"]["checkout"]["status"].is_null(), "{cached}");
     assert_eq!(mcp_explain(&checkout_output), cached);
-    for path in [&folder, &declared] {
-        assert!(cli_explain(path)["in_report_as"].is_null());
-        assert!(mcp_explain(path)["in_report_as"].is_null());
+    for path in [&folder, &declared, &deep_output] {
+        let item = cli_explain(path)["in_report_as"].clone();
+        assert!(item.is_null(), "cached report kept {}: {item}", path.display());
+        assert!(mcp_explain(path)["in_report_as"].is_null(), "{}", path.display());
     }
     assert_eq!(cli(&["buckets", "ls"])["sizes"], sizes);
     let history = cli(&["history", "--rebuilt"]);
@@ -326,4 +329,7 @@ fn cached_cli_and_mcp_answers_keep_ordinary_items_after_disabling_hints() {
     assert_eq!(rebuilt[0]["path"], json!(checkout_output.canonicalize().unwrap()));
     assert_eq!(cli_explain(&ordinary)["in_report_as"], plain);
     assert_eq!(mcp_explain(&ordinary)["in_report_as"], plain);
+    cli(&["scan", "--root", root.to_str().unwrap()]);
+    assert!(cli_explain(&deep_output)["in_report_as"].is_null());
+    assert_eq!(cli_explain(&checkout_output)["in_report_as"]["rule"], "node.modules");
 }

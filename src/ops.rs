@@ -54,7 +54,7 @@ pub fn cached_report(ctx: &Ctx) -> Option<Report> {
     }
     r.items.retain(|i| {
         let provider = ctx.cat.rule(&i.rule).and_then(|rule| rule.provider.as_deref());
-        !crate::hints::is_hint_rule(&i.rule, provider)
+        !crate::hints::discovered_via_hint(i, provider)
     });
     for i in &mut r.items {
         discard_cached_cleanup_hints(i);

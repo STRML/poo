@@ -377,12 +377,37 @@ fn dedupe_roots(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
+struct PathCandidate<'a> {
+    path: PathBuf,
+    rule: &'a Rule,
+    each: bool,
+    registered: bool,
+}
+
+impl PathCandidate<'_> {
+    fn raw(&self, sized: (Sized, Vec<Child>)) -> Raw {
+        let mut raw = Raw {
+            path: self.path.clone(),
+            name: path_label(&self.path, self.rule),
+            rule: self.rule.id.clone(),
+            sized: Some(sized),
+            disjoint: true,
+            origin: "global".into(),
+            ..Default::default()
+        };
+        if self.registered {
+            raw.meta.insert(crate::hints::VIA_HINT.into(), Value::Bool(true));
+        }
+        raw
+    }
+}
+
 /// Expands every enabled path rule into candidate paths. Exact paths beat `each` children.
-fn path_candidates(cat: &Catalog) -> Vec<(PathBuf, &Rule, bool)> {
+fn path_candidates(cat: &Catalog) -> Vec<PathCandidate<'_>> {
     let rules: Vec<&Rule> = cat.enabled_rules().filter(|r| r.kind == RuleKind::Path).collect();
     // Rules expand in parallel; collecting keeps catalog order, which the dedupe below relies on.
-    let per_rule: Vec<Vec<(PathBuf, &Rule, bool)>> = rules.par_iter().map(|rule| rule_candidates(rule)).collect();
-    let mut found: Vec<(PathBuf, &Rule, bool)> = per_rule.into_iter().flatten().collect();
+    let per_rule: Vec<_> = rules.par_iter().map(|rule| rule_candidates(rule)).collect();
+    let mut found: Vec<_> = per_rule.into_iter().flatten().collect();
     // Children of `each` rules that opt in: what an artifact rule recognises below one becomes
     // its own item, and the child keeps the rest (a tool cache holding DerivedData per worktree).
     // A child that is itself one (an agent's `-derivedDataPath $TMPDIR/x`) takes that rule.
@@ -398,23 +423,23 @@ fn path_candidates(cat: &Catalog) -> Vec<(PathBuf, &Rule, bool)> {
             let parent = p.parent().map(|d| names(&read_entries_lite(d))).unwrap_or_default();
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let rule = artifacts.iter().find(|a| a.matches_artifact(&name, &p, &parent, &children)).copied().unwrap_or(declared);
-            found.push((p, rule, false));
+            found.push(PathCandidate { path: p, rule, each: false, registered: true });
         }
     }
     let depth_of = |r: &Rule| r.param_u64("artifacts_below").unwrap_or(0).min(MAX_ARTIFACTS_BELOW);
-    let opted: Vec<usize> = (0..found.len()).filter(|&i| found[i].2 && depth_of(found[i].1) > 0).collect();
+    let opted: Vec<usize> = (0..found.len()).filter(|&i| found[i].each && depth_of(found[i].rule) > 0).collect();
     if opted.is_empty() || artifacts.is_empty() {
         return dedupe_candidates(found);
     }
-    let parents: HashSet<PathBuf> = opted.iter().filter_map(|&i| found[i].0.parent().map(Path::to_path_buf)).collect();
+    let parents: HashSet<PathBuf> = opted.iter().filter_map(|&i| found[i].path.parent().map(Path::to_path_buf)).collect();
     let parent_names: HashMap<PathBuf, Vec<String>> = parents.into_par_iter().map(|p| {
         let n = names(&read_entries_lite(&p));
         (p, n)
     }).collect();
-    let looked: Vec<(usize, Option<&Rule>, Vec<(PathBuf, &Rule, bool)>)> = opted
+    let looked: Vec<_> = opted
         .par_iter()
         .map(|&i| {
-            let (p, r, _) = &found[i];
+            let PathCandidate { path: p, rule: r, .. } = &found[i];
             let Some(dev) = std::fs::symlink_metadata(p).ok().filter(|m| m.is_dir()).map(|m| std::os::unix::fs::MetadataExt::dev(&m)) else {
                 return (i, None, vec![]);
             };
@@ -433,7 +458,7 @@ fn path_candidates(cat: &Catalog) -> Vec<(PathBuf, &Rule, bool)> {
         .collect();
     for (i, own, below) in looked {
         if let Some(own) = own {
-            found[i].1 = own;
+            found[i].rule = own;
         }
         found.extend(below);
     }
@@ -446,7 +471,7 @@ const MAX_ARTIFACTS_BELOW: u64 = 4;
 /// Folders below an `each` child (whose entries are `entries`) that an artifact rule matches,
 /// looking `depth` levels down. A match ends the descent; checkouts and other volumes are left
 /// alone, as the walk of dev roots does.
-fn artifacts_below<'a>(entries: &[Entry], rules: &[&'a Rule], depth: u64, dev: u64) -> Vec<(PathBuf, &'a Rule, bool)> {
+fn artifacts_below<'a>(entries: &[Entry], rules: &[&'a Rule], depth: u64, dev: u64) -> Vec<PathCandidate<'a>> {
     let mut out = vec![];
     let here = names(entries);
     if depth == 0 || here.iter().any(|n| n == ".git") {
@@ -462,15 +487,15 @@ fn artifacts_below<'a>(entries: &[Entry], rules: &[&'a Rule], depth: u64, dev: u
             continue;
         }
         match rules.iter().find(|r| r.matches_artifact(&e.name, &e.path, &here, &child_names)) {
-            Some(r) => out.push((e.path.clone(), *r, false)),
+            Some(r) => out.push(PathCandidate { path: e.path.clone(), rule: r, each: false, registered: false }),
             None => out.extend(artifacts_below(&child, rules, depth - 1, dev)),
         }
     }
     out
 }
 
-fn rule_candidates(rule: &Rule) -> Vec<(PathBuf, &Rule, bool)> {
-    let mut found: Vec<(PathBuf, &Rule, bool)> = vec![];
+fn rule_candidates(rule: &Rule) -> Vec<PathCandidate<'_>> {
+    let mut found = vec![];
     {
         for p in &rule.paths {
             let pattern = expand(p);
@@ -516,14 +541,14 @@ fn rule_candidates(rule: &Rule) -> Vec<(PathBuf, &Rule, bool)> {
                                 }
                             }
                         }
-                        found.push((e.path, rule, true));
+                        found.push(PathCandidate { path: e.path, rule, each: true, registered: false });
                     }
                 } else {
                     let name = m.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                     if rule.exclude.matches(&name) {
                         continue;
                     }
-                    found.push((m, rule, false));
+                    found.push(PathCandidate { path: m, rule, each: false, registered: false });
                 }
             }
         }
@@ -531,14 +556,14 @@ fn rule_candidates(rule: &Rule) -> Vec<(PathBuf, &Rule, bool)> {
     found
 }
 
-fn dedupe_candidates<'a>(found: Vec<(PathBuf, &'a Rule, bool)>) -> Vec<(PathBuf, &'a Rule, bool)> {
+fn dedupe_candidates(found: Vec<PathCandidate<'_>>) -> Vec<PathCandidate<'_>> {
     // Same path claimed twice: an exact rule wins over a generic `each` expansion.
     let mut best: HashMap<PathBuf, usize> = HashMap::new();
-    for (i, (p, _, each)) in found.iter().enumerate() {
-        match best.get(p) {
-            Some(&j) if !(found[j].2 && !each) => {}
+    for (i, c) in found.iter().enumerate() {
+        match best.get(&c.path) {
+            Some(&j) if !(found[j].each && !c.each) => {}
             _ => {
-                best.insert(p.clone(), i);
+                best.insert(c.path.clone(), i);
             }
         }
     }
@@ -649,8 +674,8 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
         trace(&started, "cheap providers");
         // A provider item is more specific than a generic path rule for the same folder.
         let provider_paths: HashSet<PathBuf> = provider_items.iter().filter(|r| !r.is_virtual).map(|r| r.path.clone()).collect();
-        let candidates: Vec<_> = candidates.into_iter().filter(|(p, _, _)| !provider_paths.contains(p)).collect();
-        let mut claimed: HashSet<PathBuf> = candidates.iter().map(|(p, _, _)| p.clone()).collect();
+        let candidates: Vec<_> = candidates.into_iter().filter(|c| !provider_paths.contains(&c.path)).collect();
+        let mut claimed: HashSet<PathBuf> = candidates.iter().map(|c| c.path.clone()).collect();
         claimed.extend(provider_paths.iter().cloned());
 
         // Exclusions for root walks.
@@ -697,19 +722,11 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
                 let all_paths = PathIndex::new(claimed.iter().map(|p| p.as_path()));
                 let mut globals: Vec<Raw> = candidates
                     .par_iter()
-                    .filter_map(|(path, rule, _)| {
-                        let excl: HashSet<PathBuf> = all_paths.below(path).map(|p| p.to_path_buf()).collect();
-                        let (s, children) = ctx.size_path(path, &excl)?;
+                    .filter_map(|c| {
+                        let excl: HashSet<PathBuf> = all_paths.below(&c.path).map(|p| p.to_path_buf()).collect();
+                        let sized = ctx.size_path(&c.path, &excl)?;
                         item_count.fetch_add(1, Ordering::Relaxed);
-                        Some(Raw {
-                            path: path.clone(),
-                            name: path_label(path, rule),
-                            rule: rule.id.clone(),
-                            sized: Some((s, children)),
-                            disjoint: true,
-                            origin: "global".into(),
-                            ..Default::default()
-                        })
+                        Some(c.raw(sized))
                     })
                     .collect();
                 let sized_providers: Vec<Raw> = provider_items
@@ -1636,6 +1653,9 @@ fn build_report(
     let mut items: Vec<Item> = vec![];
     for mut raw in kept {
         let Some(rule) = cat.rule(&raw.rule) else { continue };
+        if raw.origin == "hint" || rule.id == "hint.folder" {
+            raw.meta.insert(crate::hints::VIA_HINT.into(), Value::Bool(true));
+        }
         let (sized, children) = raw.sized.take().unwrap_or((Sized::default(), vec![]));
         let size_unknown = raw.meta.get("size_unknown").and_then(|v| v.as_bool()) == Some(true);
         if sized.bytes < cfg.scan.min_item_bytes.max(rule.min_bytes) && raw.action != Some(ActionKind::WorktreeRemove) && !size_unknown {
@@ -2750,8 +2770,8 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     trace(&started, "cheap providers");
     let mut provider_paths: HashSet<PathBuf> = cheap.iter().filter(|r| !r.is_virtual).map(|r| r.path.clone()).collect();
     provider_paths.extend(raws.iter().filter(|r| r.origin == "slow" && !r.is_virtual).map(|r| r.path.clone()));
-    let candidates: Vec<_> = all_candidates.into_iter().filter(|(p, _, _)| !provider_paths.contains(p)).collect();
-    let mut claimed: HashSet<PathBuf> = candidates.iter().map(|(p, _, _)| p.clone()).collect();
+    let candidates: Vec<_> = all_candidates.into_iter().filter(|c| !provider_paths.contains(&c.path)).collect();
+    let mut claimed: HashSet<PathBuf> = candidates.iter().map(|c| c.path.clone()).collect();
     claimed.extend(provider_paths.iter().cloned());
     let old_global: HashMap<PathBuf, Raw> = raws.iter().filter(|r| r.origin == "global").map(|r| (r.path.clone(), r.clone())).collect();
     let old_provider: HashMap<(String, PathBuf), Raw> = raws.iter().filter(|r| r.origin == "provider").map(|r| ((r.rule.clone(), r.path.clone()), r.clone())).collect();
@@ -2760,17 +2780,15 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     trace(&started, "candidates");
     let globals: Vec<Raw> = candidates
         .par_iter()
-        .filter_map(|(path, rule, _)| {
+        .filter_map(|c| {
             // Reuse the old size unless an item appeared inside it since: that one is counted
             // on its own now (a new DerivedData folder in a tool's cache).
-            let excl: HashSet<PathBuf> = all_claimed.below(path).map(|p| p.to_path_buf()).collect();
-            if let Some(old) = old_global.get(path) {
-                if old.rule == rule.id && excl.iter().all(|p| known.contains(p)) {
-                    return Some(old.clone());
-                }
-            }
-            let (s, children) = ctx.size_path(path, &excl)?;
-            Some(Raw { path: path.clone(), name: path_label(path, rule), rule: rule.id.clone(), sized: Some((s, children)), disjoint: true, origin: "global".into(), ..Default::default() })
+            let excl: HashSet<PathBuf> = all_claimed.below(&c.path).map(|p| p.to_path_buf()).collect();
+            let sized = old_global.get(&c.path)
+                .filter(|old| old.rule == c.rule.id && excl.iter().all(|p| known.contains(p)))
+                .and_then(|old| old.sized.clone())
+                .or_else(|| ctx.size_path(&c.path, &excl))?;
+            Some(c.raw(sized))
         })
         .collect();
     raws.extend(globals);
