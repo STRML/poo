@@ -258,7 +258,10 @@ notify = false
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        // A detached poo child can still be writing state; retry instead of panicking in drop.
+        // Every clean spawns the detached `poo gc` reaper (src/delete.rs), which can still be
+        // writing state here. `poo gc` waits for a reaper already at work; then retry the
+        // removal instead of panicking in drop. Best effort: a late reaper can recreate the root.
+        let _ = self.cmd().arg("gc").output();
         for _ in 0..20 {
             if fs::remove_dir_all(&self.root).is_ok() || !self.root.exists() {
                 return;

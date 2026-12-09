@@ -288,7 +288,12 @@ fn head_note_does_not_replace_the_backup_note() {
     let item = &audit(&s, 0, &[])["items"][0];
     assert_eq!(item["verdict"], "unverifiable", "{item}");
     assert_eq!(item["backup_note"], "could not verify Git backups", "{item}");
-    assert_eq!(item["verdict_note"], "landed, branch since deleted or moved", "{item}");
+    assert_eq!(item["head_note"], "landed, branch since deleted or moved", "{item}");
+    assert_eq!(item["head_verdict"], "ok", "{item}");
+    let text = s.cmd().args(["audit", "--text"]).output().unwrap();
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("  head: landed, branch since deleted or moved"), "{text}");
+    assert!(text.contains("  backup: could not verify Git backups"), "{text}");
 }
 
 #[test]
