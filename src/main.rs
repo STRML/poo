@@ -1871,7 +1871,7 @@ fn real_main(cli: Cli) -> R {
                 print!("{}", report.text());
             }
             if report.exit_code != 0 {
-                return Err(CliError::new("audit_findings", report.exit_code, "audit found lost commits, missing backups or interrupted runs"));
+                return Err(CliError::new("audit_findings", report.exit_code, "audit found issues in the clean records"));
             }
         }
         Cmd::History { limit, rebuilt: true, .. } => {
