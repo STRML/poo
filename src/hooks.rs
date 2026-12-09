@@ -75,13 +75,19 @@ fn ag_remove_ours(v: &mut Value, event: &str) {
 }
 
 fn ag_add_ours(v: &mut Value, event: &str, command: String) -> Result<()> {
-    ag_remove_ours(v, event);
+    let installed = ag_has_ours(v, event);
     let root = v.as_object_mut().ok_or_else(|| anyhow!("Antigravity's hooks.json is not a JSON object"))?;
-    let hook = root.entry(AG_NAME).or_insert_with(|| json!({}));
-    if !hook.is_object() {
-        return Err(anyhow!("Antigravity's hooks.json has a `{}` entry poo did not write; rename it first", AG_NAME));
+    if installed && !root.contains_key(AG_NAME) {
+        return Ok(());
     }
-    hook[event] = json!([{"type": "command", "command": command, "timeout": 10}]);
+    let hook = root.entry(AG_NAME).or_insert_with(|| json!({})).as_object_mut()
+        .ok_or_else(|| anyhow!("Antigravity's hooks.json has a `{}` entry poo did not write; rename it first", AG_NAME))?;
+    let handlers = hook.entry(event).or_insert_with(|| json!([])).as_array_mut()
+        .ok_or_else(|| anyhow!("Antigravity's hooks.json needs an array at `{}.{event}`", AG_NAME))?;
+    if !installed && !handlers.iter().any(is_ours) {
+        handlers.push(json!({"type": "command", "command": command, "timeout": 10}));
+    }
+    hook.insert("enabled".into(), json!(true));
     Ok(())
 }
 
@@ -262,6 +268,7 @@ const HOOK_WAIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 /// Called by the agent. Returns at once; the work happens in a detached poo.
 pub fn agent_done(agent: &str, cwd: Option<String>, detached: bool) -> Result<()> {
+    let agent = crate::agent::canonical_id(agent);
     if !detached {
         let mut input = String::new();
         let _ = std::io::stdin().read_to_string(&mut input);

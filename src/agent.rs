@@ -22,7 +22,7 @@ pub fn agent_context() -> Option<String> {
         Some("claude".into())
     } else if set("CODEX_THREAD_ID") || set("CODEX_SANDBOX") {
         Some("codex".into())
-    } else if set("ANTIGRAVITY_CONVERSATION_ID") {
+    } else if set("ANTIGRAVITY_CONVERSATION_ID") || set("ANTIGRAVITY_AGENT") {
         // Set by the Antigravity CLI and App for the commands their agent runs.
         Some("antigravity".into())
     } else if let Ok(v) = std::env::var("AI_AGENT") {
