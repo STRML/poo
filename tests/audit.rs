@@ -72,6 +72,14 @@ fn audit(s: &Sandbox, code: i32, extra: &[&str]) -> Value {
     output_json(&out)
 }
 
+fn failed_clean(s: &Sandbox, item: &Value) -> Value {
+    let out = s.cmd()
+        .args(["clean", item["id"].as_str().unwrap(), "--yes", "--include-in-use", "--json"])
+        .output().unwrap();
+    assert_eq!(out.status.code(), Some(6), "{}", describe(&out));
+    output_json(&out)
+}
+
 fn checked_worktree(name: &str, pushed: bool, squashed: bool) -> Sandbox {
     let s = Sandbox::new(name);
     s.init_repo(true);
@@ -296,6 +304,118 @@ fn audit_flags_dropped_stash_even_when_the_head_is_landed() {
     assert_eq!(report["summary"]["counts"]["backup-missing"], 1);
     assert_eq!(report["items"][0]["verdict"], "backup-missing");
     audit_with_backup_noted_only(&s, "stash");
+}
+
+#[test]
+fn audit_requires_the_recorded_oid_when_another_stash_reuses_its_message() {
+    let s = Sandbox::new("replacement-stash");
+    s.init_repo(true);
+    let wt = s.worktree();
+    fs::write(wt.join("base.txt"), "original changes").unwrap();
+    s.scan();
+    assert_eq!(s.clean(&s.item(&wt), true)["cleaned"], 1);
+    let original = s.git(&s.repo, &["rev-parse", "refs/stash"]);
+    let subject = s.git(&s.repo, &["stash", "list", "--format=%gs", "-1"]);
+    let (_, message) = subject.split_once(": ").unwrap();
+    fs::write(s.repo.join("base.txt"), "replacement changes").unwrap();
+    s.git(&s.repo, &["stash", "push", "-m", message]);
+    assert_ne!(s.git(&s.repo, &["rev-parse", "refs/stash"]), original);
+    s.git(&s.repo, &["stash", "drop", "stash@{1}"]);
+    assert_eq!(audit(&s, 3, &[])["items"][0]["verdict"], "backup-missing");
+}
+
+#[test]
+fn audit_checks_stashes_created_by_failed_and_refused_cleans() {
+    let s = Sandbox::new("failed-and-refused-stash");
+    s.init_repo(true);
+    let wt = s.worktree();
+    fs::write(wt.join("base.txt"), "saved before worktree removal").unwrap();
+    s.scan();
+    s.wrap_git(r#"#!/bin/sh
+case " $* " in *" worktree remove "*) exit 1;; esac
+exec /usr/bin/git "$@"
+"#);
+    let clean = failed_clean(&s, &s.item(&wt));
+    assert_eq!(clean["failed"], 1, "{clean}");
+    assert!(wt.exists());
+    let failed = s.history().remove(0);
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["evidence"]["stash"], s.git(&s.repo, &["rev-parse", "refs/stash"]));
+    let mut refused = failed.clone();
+    refused["status"] = json!("refused");
+    fs::write(s.state.join("history.jsonl"), format!("{failed}\n{refused}\n")).unwrap();
+    assert_eq!(audit(&s, 0, &[])["summary"]["freed_bytes"], 0);
+
+    s.git(&s.repo, &["stash", "drop", "stash@{0}"]);
+    let report = audit(&s, 3, &[]);
+    assert_eq!(report["summary"]["counts"]["backup-missing"], 2);
+    assert_eq!(report["items"][0]["status"], "refused");
+    assert_eq!(report["items"][1]["status"], "failed");
+    assert_eq!(report["summary"]["freed_bytes"], 0);
+}
+
+#[test]
+fn failed_stash_verification_keeps_the_index_and_recovery_receipt() {
+    let s = Sandbox::new("stash-list-failed");
+    s.init_repo(true);
+    let wt = s.worktree();
+    fs::write(wt.join("base.txt"), "tracked changes").unwrap();
+    fs::write(wt.join("notes.txt"), "untracked work").unwrap();
+    s.scan();
+    let item = s.item(&wt);
+    s.wrap_git(r#"#!/bin/sh
+case " $* " in
+  *" stash push "*) /usr/bin/git "$@" && touch "$TMPDIR/stashed"; exit $?;;
+  *" stash list "*) [ ! -f "$TMPDIR/stashed" ] || exit 128;;
+esac
+exec /usr/bin/git "$@"
+"#);
+    let clean = failed_clean(&s, &item);
+    assert_eq!(clean["failed"], 1, "{clean}");
+    assert!(wt.is_dir() && !wt.join("notes.txt").exists());
+    let oid = s.git(&s.repo, &["rev-parse", "refs/stash"]);
+    assert_eq!(s.git(&s.repo, &["show", &format!("{oid}^3:notes.txt")]), "untracked work");
+    let row = s.history().remove(0);
+    assert_eq!(row["evidence"]["stash"], oid);
+    assert!(row["notes"].to_string().contains(&oid), "{row}");
+    assert!(clean["results"][0]["notes"].to_string().contains(&oid), "{clean}");
+
+    fs::remove_file(s.root.join("tmp/stashed")).unwrap();
+    let list = s.json(&["backups", "list"]);
+    assert_eq!(list["backups"][0]["oid"], oid);
+    assert_eq!(list["backups"][0]["exists"], true);
+}
+
+#[test]
+fn backups_keep_legacy_records_with_ambiguous_stash_messages() {
+    let s = Sandbox::new("ambiguous-legacy-stashes");
+    s.init_repo(true);
+    let message = "same stash label";
+    for contents in ["first changes", "second changes"] {
+        fs::write(s.repo.join("base.txt"), contents).unwrap();
+        s.git(&s.repo, &["stash", "push", "-m", message]);
+    }
+    let stashes = s.git(&s.repo, &["stash", "list", "--format=%H"]);
+    assert_eq!(stashes.lines().count(), 2);
+    let dir = s.state.join("backups");
+    fs::create_dir(&dir).unwrap();
+    let first = json!({"id": "legacy1", "at": 1, "kind": "stash", "label": "first",
+        "source": s.dev.join("first"), "repo": s.repo, "ref": message});
+    let second = json!({"id": "legacy2", "at": 2, "kind": "stash", "label": "second",
+        "source": s.dev.join("second"), "repo": s.repo, "ref": message});
+    fs::write(dir.join("index.jsonl"), format!("{first}\n{second}\n")).unwrap();
+
+    let prune = s.json(&["backups", "prune", "legacy1", "legacy2", "--yes"]);
+    assert_eq!(prune["pruned"], json!([]), "{prune}");
+    assert_eq!(prune["failed"].as_array().unwrap().len(), 2);
+    let list = s.json(&["backups", "list"]);
+    let listed = list["backups"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{list}");
+    for entry in listed {
+        assert_eq!(entry["exists"], false);
+        assert_eq!(entry["unverified"], true);
+    }
+    assert_eq!(s.git(&s.repo, &["stash", "list", "--format=%H"]), stashes);
 }
 
 #[test]
