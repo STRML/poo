@@ -259,6 +259,27 @@ fn unverifiable_backup_still_reports_a_lost_head() {
 }
 
 #[test]
+fn lost_head_and_dropped_stash_are_both_reported() {
+    let s = Sandbox::new("lost-and-stash");
+    s.init_repo(true);
+    let wt = s.worktree();
+    s.commit(&wt, "prelude.txt");
+    let head = s.commit(&wt, "feature.txt");
+    fs::write(wt.join("base.txt"), "uncommitted work").unwrap();
+    s.scan();
+    assert_eq!(s.clean(&s.item(&wt), true)["cleaned"], 1);
+    assert!(s.history()[0]["evidence"]["stash"].is_string());
+    s.git(&s.repo, &["branch", "-D", "feature"]);
+    s.git(&s.repo, &["stash", "drop"]);
+    assert!(s.git(&s.repo, &["for-each-ref", "--contains", &head]).is_empty());
+    let report = audit(&s, 3, &[]);
+    let item = &report["items"][0];
+    assert_eq!(item["verdict"], "LOST", "{report}");
+    assert_eq!(item["backup_verdict"], "backup-missing", "{report}");
+    assert_eq!(report["summary"]["counts"]["backup-missing"], 1, "{report}");
+}
+
+#[test]
 fn audit_fails_loudly_on_malformed_history_and_keeps_valid_rows() {
     let s = Sandbox::new("malformed-history");
     let history = s.state.join("history.jsonl");
