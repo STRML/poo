@@ -124,7 +124,7 @@ notify = false
     }
 
     pub fn history(&self) -> Vec<Value> {
-        self.json(&["history"])["history"]
+        self.json(&["history", "--all"])["history"]
             .as_array()
             .unwrap()
             .clone()

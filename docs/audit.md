@@ -39,7 +39,8 @@ History rows in the state directory's `history.jsonl` include tier reasons, the
 last use time, and the rule's rebuild cost. Worktree rows also capture the live
 branch, head, and landing status. A refusal records its reason with zero freed
 bytes. The audit counts refusals by reason and lists paths that failed in at
-least two recorded runs.
+least two recorded runs. Use `poo history --all` to include refusals in history
+or `poo history --status refused` to list only refusals.
 
 Scheduled, hook, command-line, MCP, and terminal UI cleans save their selected items in
 `runs/<timestamp>-<actor>.json` before deleting them. The run snapshot records

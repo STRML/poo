@@ -494,7 +494,7 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
         }
         "history" => {
             let limit = a.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
-            Ok(json!({"history": clean::history(limit)}))
+            Ok(json!({"history": clean::history(limit, clean::HistoryRows::All)}))
         }
         _ => Err(anyhow!("unknown tool `{}`; tools: {}", name, tools().as_array().map(|t| t.iter().filter_map(|x| x["name"].as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default())),
     }

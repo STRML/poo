@@ -1816,8 +1816,24 @@ pub(crate) fn read_history() -> std::io::Result<Vec<serde_json::Value>> {
     Ok(text.lines().rev().filter_map(|line| serde_json::from_str(line).ok()).collect())
 }
 
-pub fn history(limit: usize) -> Vec<serde_json::Value> {
-    let mut rows = read_history().unwrap_or_default();
-    rows.truncate(limit);
-    rows
+pub enum HistoryRows<'a> {
+    All,
+    WithoutRefusals,
+    Status(&'a str),
+}
+
+pub fn history(limit: usize, selection: HistoryRows<'_>) -> Vec<serde_json::Value> {
+    read_history()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| {
+            let status = row["status"].as_str().unwrap_or("cleaned");
+            match selection {
+                HistoryRows::All => true,
+                HistoryRows::WithoutRefusals => status != "refused",
+                HistoryRows::Status(expected) => status == expected,
+            }
+        })
+        .take(limit)
+        .collect()
 }
