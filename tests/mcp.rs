@@ -128,11 +128,18 @@ fn requires_approval_to_turn_back_on(key: &str) {
     assert_eq!(approved["structuredContent"]["ok"], true, "{approved}");
     assert!(value());
 
-    // A person can tighten the config from outside an already-running MCP session.
+    // An external editor can replace the file while preserving its size and mtime.
     let (table, field) = key.split_once('.').unwrap();
+    std::fs::write(&config, format!("[{table}]\n{field} = true \n")).unwrap();
+    assert_eq!(s.call("history", json!({}))["isError"], false, "{key}");
+    let before = std::fs::metadata(&config).unwrap();
     let edited = config.with_extension("edited");
     std::fs::write(&edited, format!("[{table}]\n{field} = false\n")).unwrap();
+    std::fs::File::open(&edited).unwrap().set_modified(before.modified().unwrap()).unwrap();
     std::fs::rename(edited, &config).unwrap();
+    let after = std::fs::metadata(&config).unwrap();
+    assert_eq!(after.len(), before.len());
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
     let refused = s.call("configure", set("true"));
     assert_eq!(refused["structuredContent"]["status"], "needs_approval", "{refused}");
     assert!(!value());

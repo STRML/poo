@@ -1,7 +1,7 @@
 //! Operations shared by the CLI, MCP and the app (through the CLI's JSON).
 
 use crate::catalog::{self, Catalog};
-use crate::config::Config;
+use crate::config::{Config, ConfigFile};
 use crate::fsutil::{names, read_entries};
 use crate::model::*;
 use crate::plan::{self, Filter, PlanResult};
@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 pub struct Ctx {
     pub cfg: Config,
     pub cat: Catalog,
+    config_file: ConfigFile,
     /// `cfg.roots` on external volumes (`clean::safe_configured_roots`), for plans. A clean
     /// computes its own when it starts.
     pub allowed_roots: Vec<PathBuf>,
@@ -21,13 +22,26 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn load() -> Result<Ctx> {
-        let cfg = Config::load()?;
+        Self::from_config_file(ConfigFile::read()?)
+    }
+
+    fn from_config_file(config_file: ConfigFile) -> Result<Ctx> {
+        let cfg = config_file.parse()?;
         let cat = catalog::load(&cfg);
         let allowed_roots = crate::clean::safe_configured_roots(&cfg.roots);
-        Ok(Ctx { cfg, cat, allowed_roots })
+        Ok(Ctx { cfg, cat, config_file, allowed_roots })
     }
+
     pub fn reload(&mut self) -> Result<()> {
         *self = Ctx::load()?;
+        Ok(())
+    }
+
+    pub(crate) fn reload_if_config_changed(&mut self) -> Result<()> {
+        let config_file = ConfigFile::read()?;
+        if config_file != self.config_file {
+            *self = Self::from_config_file(config_file)?;
+        }
         Ok(())
     }
 }

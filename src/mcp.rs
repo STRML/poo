@@ -646,8 +646,6 @@ fn error_json(msg: &str) -> Value {
 }
 
 pub fn serve() -> Result<()> {
-    let config = crate::config::config_path();
-    let mut config_modified = None;
     let mut ctx: Option<Ctx> = None;
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
@@ -683,13 +681,15 @@ pub fn serve() -> Result<()> {
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                let modified = std::fs::metadata(&config).and_then(|m| m.modified()).ok();
                 let res = (|| {
-                    if ctx.is_none() || config_modified != modified {
-                        ctx = Some(Ctx::load()?);
-                        config_modified = modified;
-                    }
-                    call(ctx.as_mut().unwrap(), &name, &args)
+                    let ctx = match &mut ctx {
+                        Some(ctx) => {
+                            ctx.reload_if_config_changed()?;
+                            ctx
+                        }
+                        slot @ None => slot.insert(Ctx::load()?),
+                    };
+                    call(ctx, &name, &args)
                 })();
                 let r = match res {
                     Ok(v) => {

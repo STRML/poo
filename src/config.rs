@@ -3,7 +3,9 @@ use crate::util::{expand, home};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::{ErrorKind, Read};
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 /// `~/.config/poo` unless `POO_CONFIG_DIR` or `POO_HOME` says otherwise.
 pub fn config_dir() -> PathBuf {
@@ -496,15 +498,40 @@ pub const CANDIDATE_ROOTS: &[&str] = &[
     "~/Documents/Code",
 ];
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct ConfigFile {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    text: Option<String>,
+}
+
+impl ConfigFile {
+    pub(crate) fn read() -> Result<Self> {
+        let path = config_path();
+        let mut file = match std::fs::File::open(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok(Self { path, modified: None, text: None });
+            }
+            opened => opened.with_context(|| format!("reading {}", path.display()))?,
+        };
+        let modified = file.metadata().and_then(|m| m.modified()).ok();
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .with_context(|| format!("reading {}", path.display()))?;
+        Ok(Self { path, modified, text: Some(text) })
+    }
+
+    pub(crate) fn parse(&self) -> Result<Config> {
+        match &self.text {
+            Some(text) => toml::from_str(text).with_context(|| format!("parsing {}", self.path.display())),
+            None => Ok(Config::default()),
+        }
+    }
+}
+
 impl Config {
     pub fn load() -> Result<Config> {
-        let path = config_path();
-        if !path.exists() {
-            return Ok(Config::default());
-        }
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        ConfigFile::read()?.parse()
     }
 
     pub fn save(&self) -> Result<()> {
