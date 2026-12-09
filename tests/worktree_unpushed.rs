@@ -1,0 +1,177 @@
+#![cfg(unix)]
+
+mod audit_support;
+
+use audit_support::{output_json, Sandbox};
+use serde_json::{json, Value};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+fn reason(item: &Value, text: &str) {
+    assert!(
+        item["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.as_str().unwrap().contains(text)),
+        "{item}"
+    );
+}
+
+#[test]
+fn idle_agent_worktree_with_unpushed_commits_stays_out_of_stale_plan() {
+    let s = Sandbox::new("unpushed");
+    s.init_repo(true);
+    let wt = s.worktree();
+    s.commit(&wt, "unpublished.txt");
+    s.scan();
+    let item = s.item(&wt);
+    assert_eq!(item["tier"], "review", "{item}");
+    assert!(
+        item["risks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["tag"] == "unpushed"),
+        "{item}"
+    );
+    reason(&item, "1 commits on no remote");
+    let plan = s.json(&["plan", "stale"]);
+    assert!(plan["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|i| i["id"] != item["id"]));
+}
+
+#[test]
+fn idle_agent_worktree_with_pushed_commits_stays_idle() {
+    let s = Sandbox::new("pushed");
+    s.init_repo(true);
+    let wt = s.worktree();
+    let head = s.commit(&wt, "published.txt");
+    s.remote_ref("feature", &head);
+    s.scan();
+    assert_eq!(s.item(&wt)["tier"], "idle");
+}
+
+fn squash_with_leftover(s: &Sandbox) -> (std::path::PathBuf, String) {
+    s.init_repo(true);
+    let wt = s.worktree();
+    let merged_head = s.commit(&wt, "landed.txt");
+    s.squash(&merged_head);
+    let head = s.commit(&wt, "leftover.txt");
+    // A previously discovered merged PR supplies the head from before the squash.
+    fs::write(
+        s.state.join("prs.json"),
+        json!({
+            format!("{}\tfeature", s.repo.display()): {"checked_at": 0, "merged": [42, merged_head]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    s.scan();
+    assert_eq!(s.item(&wt)["meta"]["landed_by"], "pr");
+    (wt, head)
+}
+
+#[test]
+fn worktree_with_unpushed_commits_after_a_squash_needs_review() {
+    let s = Sandbox::new("leftover");
+    let (wt, _) = squash_with_leftover(&s);
+    let item = s.item(&wt);
+    assert_eq!(item["tier"], "review", "{item}");
+    reason(&item, "1 commits on no remote");
+}
+
+#[test]
+fn worktree_with_pushed_commits_after_a_squash_stays_idle() {
+    let s = Sandbox::new("leftover-pushed");
+    let (wt, head) = squash_with_leftover(&s);
+    s.remote_ref("feature", &head);
+    s.scan();
+    assert_eq!(s.item(&wt)["tier"], "idle");
+}
+
+#[test]
+fn local_commit_made_after_scan_refuses_standard_clean() {
+    let s = Sandbox::new("late");
+    s.init_repo(true);
+    let wt = s.worktree();
+    s.scan();
+    let item = s.item(&wt);
+    assert_eq!(item["tier"], "cold");
+    let head = s.commit(&wt, "late.txt");
+    let clean = s.clean(&item, false);
+    assert_eq!(clean["freed_bytes"], 0, "{clean}");
+    assert!(
+        clean["results"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("1 commits on no remote"),
+        "{clean}"
+    );
+    assert_eq!(s.git(&wt, &["rev-parse", "HEAD"]), head);
+}
+
+#[test]
+fn failed_remote_reachability_check_needs_review() {
+    let s = Sandbox::new("git-error");
+    s.init_repo(true);
+    let wt = s.worktree();
+    s.commit(&wt, "unpublished.txt");
+    let bin = s.root.join("bin");
+    let git = bin.join("git");
+    fs::write(&git, "#!/bin/sh\nfor arg do\n  [ \"$arg\" != --remotes ] || exit 128\ndone\nexec /usr/bin/git \"$@\"\n").unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = bin.into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap());
+    let out = s
+        .cmd()
+        .env("PATH", path)
+        .args([
+            "scan",
+            "--root",
+            s.dev.to_str().unwrap(),
+            "--json",
+            "--progress",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", audit_support::describe(&out));
+    let report = output_json(&out);
+    let item = report["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["path"] == json!(wt))
+        .unwrap();
+    assert_eq!(item["tier"], "review", "{item}");
+    reason(item, "could not verify");
+}
+
+fn without_remote(name: &str, change: bool) -> (Sandbox, Value) {
+    let s = Sandbox::new(name);
+    s.init_repo(false);
+    let wt = s.worktree();
+    if change {
+        s.commit(&wt, "local.txt");
+    }
+    s.scan();
+    let item = s.item(&wt);
+    (s, item)
+}
+
+#[test]
+fn unlanded_worktree_without_a_remote_needs_review() {
+    let (_s, item) = without_remote("no-remote", true);
+    assert_eq!(item["tier"], "review", "{item}");
+    reason(&item, "repo has no remote");
+}
+
+#[test]
+fn worktree_on_local_main_without_a_remote_stays_cold() {
+    let (_s, item) = without_remote("local-main", false);
+    assert_eq!(item["tier"], "cold", "{item}");
+}
