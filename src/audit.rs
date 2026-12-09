@@ -102,6 +102,11 @@ pub fn report(since: i64, all: bool) -> Result<Report> {
                 summary.freed_bytes = summary.freed_bytes.saturating_add(freed);
                 let item_verdict = audit_item(&mut row);
                 let mut clean_verdict = verdict.map_or(item_verdict, |v| worst(v, item_verdict));
+                if let Some(backup) = verdict.filter(|v| *v != clean_verdict) {
+                    // Both losses stay visible: the row keeps the worse verdict, the backup one is counted too.
+                    row["backup_verdict"] = json!(backup);
+                    *summary.counts.entry(backup).or_default() += 1;
+                }
                 if freed > 0 {
                     let rebuilt = measured
                         .entry(path.clone())
