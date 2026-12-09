@@ -231,6 +231,7 @@ Poo still honors `keep`, `keep_until`, cost increases (`rebuild` → `redownload
 live `pid` and `process` hints, checkout status `active` or `keep`, and `keep_paths`.
 Cost increases in checkout output entries still apply to items a regular rule finds.
 Turning hints off also blocks `poo hint` writes. Get approval before turning hints back on.
+Changing `hints.enabled` discards the cached report until the next scan.
 
 `poo hint` writes these files for you (`poo hint --help`); the JSON below is what it writes.
 

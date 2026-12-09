@@ -243,13 +243,6 @@ pub(crate) fn is_hint_rule(id: &str, provider: Option<&str>) -> bool {
     matches!(id, "hint.folder" | "hint.declared") || provider == Some("hints")
 }
 
-pub(crate) const VIA_HINT: &str = "via_hint";
-
-pub(crate) fn discovered_via_hint(item: &crate::model::Item, provider: Option<&str>) -> bool {
-    item.meta.get(VIA_HINT).and_then(Value::as_bool)
-        .unwrap_or_else(|| is_hint_rule(&item.rule, provider))
-}
-
 /// Every entry in the registry: one object with a `path` per file, or an array of them.
 /// Entries whose path is gone are left out; nothing here is ever deleted by poo.
 pub fn registry() -> Vec<(PathBuf, ArtifactHint)> {

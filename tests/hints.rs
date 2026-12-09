@@ -10,7 +10,6 @@ use poo::model::*;
 use poo::providers::git::git;
 use poo::scan::{self, ScanOptions};
 use std::path::Path;
-use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 /// Sets the mtime of a path and everything inside it to `days` ago.
@@ -192,24 +191,6 @@ fn hints_inform_but_never_decide_alone() {
     std::fs::write(&config_path, format!("{enabled_config}\n[hints]\nenabled = false\n")).unwrap();
     let disabled = Config::load().unwrap();
     let disabled_cat = catalog::load(&disabled);
-    let cached_item = |p: &Path| {
-        let out = Command::new(env!("CARGO_BIN_EXE_poo"))
-            .args(["rules", "explain", p.to_str().unwrap(), "--json"])
-            .output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["in_report_as"].clone()
-    };
-    scan::save_report(&report).unwrap();
-    assert!(cached_item(&dd).is_null(), "cached report kept registry output");
-
-    let mut legacy = report.clone();
-    for item in &mut legacy.items {
-        item.meta.remove("via_hint");
-    }
-    scan::save_report(&legacy).unwrap();
-    assert_eq!(cached_item(&dd)["rule"], "xcode.custom-derived-data");
-    assert!(cached_item(&scratch.join("expired")).is_null());
-
     let quiet = scan::scan(&disabled, &disabled_cat, &opts);
     for p in [dd, scratch.join("expired"), done.join("out")] {
         assert!(!quiet.items.iter().any(|i| Path::new(&i.path) == p), "hint still found {}", p.display());

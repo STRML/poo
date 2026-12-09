@@ -381,12 +381,11 @@ struct PathCandidate<'a> {
     path: PathBuf,
     rule: &'a Rule,
     each: bool,
-    registered: bool,
 }
 
 impl PathCandidate<'_> {
     fn raw(&self, sized: (Sized, Vec<Child>)) -> Raw {
-        let mut raw = Raw {
+        Raw {
             path: self.path.clone(),
             name: path_label(&self.path, self.rule),
             rule: self.rule.id.clone(),
@@ -394,11 +393,7 @@ impl PathCandidate<'_> {
             disjoint: true,
             origin: "global".into(),
             ..Default::default()
-        };
-        if self.registered {
-            raw.meta.insert(crate::hints::VIA_HINT.into(), Value::Bool(true));
         }
-        raw
     }
 }
 
@@ -423,7 +418,7 @@ fn path_candidates(cat: &Catalog) -> Vec<PathCandidate<'_>> {
             let parent = p.parent().map(|d| names(&read_entries_lite(d))).unwrap_or_default();
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let rule = artifacts.iter().find(|a| a.matches_artifact(&name, &p, &parent, &children)).copied().unwrap_or(declared);
-            found.push(PathCandidate { path: p, rule, each: false, registered: true });
+            found.push(PathCandidate { path: p, rule, each: false });
         }
     }
     let depth_of = |r: &Rule| r.param_u64("artifacts_below").unwrap_or(0).min(MAX_ARTIFACTS_BELOW);
@@ -487,7 +482,7 @@ fn artifacts_below<'a>(entries: &[Entry], rules: &[&'a Rule], depth: u64, dev: u
             continue;
         }
         match rules.iter().find(|r| r.matches_artifact(&e.name, &e.path, &here, &child_names)) {
-            Some(r) => out.push(PathCandidate { path: e.path.clone(), rule: r, each: false, registered: false }),
+            Some(r) => out.push(PathCandidate { path: e.path.clone(), rule: r, each: false }),
             None => out.extend(artifacts_below(&child, rules, depth - 1, dev)),
         }
     }
@@ -541,14 +536,14 @@ fn rule_candidates(rule: &Rule) -> Vec<PathCandidate<'_>> {
                                 }
                             }
                         }
-                        found.push(PathCandidate { path: e.path, rule, each: true, registered: false });
+                        found.push(PathCandidate { path: e.path, rule, each: true });
                     }
                 } else {
                     let name = m.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                     if rule.exclude.matches(&name) {
                         continue;
                     }
-                    found.push(PathCandidate { path: m, rule, each: false, registered: false });
+                    found.push(PathCandidate { path: m, rule, each: false });
                 }
             }
         }
@@ -1653,9 +1648,6 @@ fn build_report(
     let mut items: Vec<Item> = vec![];
     for mut raw in kept {
         let Some(rule) = cat.rule(&raw.rule) else { continue };
-        if raw.origin == "hint" || rule.id == "hint.folder" {
-            raw.meta.insert(crate::hints::VIA_HINT.into(), Value::Bool(true));
-        }
         let (sized, children) = raw.sized.take().unwrap_or((Sized::default(), vec![]));
         let size_unknown = raw.meta.get("size_unknown").and_then(|v| v.as_bool()) == Some(true);
         if sized.bytes < cfg.scan.min_item_bytes.max(rule.min_bytes) && raw.action != Some(ActionKind::WorktreeRemove) && !size_unknown {
@@ -1897,13 +1889,7 @@ fn build_report(
     report
 }
 
-pub(crate) fn summarize_buckets(buckets: &mut [BucketSummary], items: &[Item]) {
-    for b in buckets.iter_mut() {
-        b.bytes = 0;
-        b.count = 0;
-        b.tiers.clear();
-        b.groups.clear();
-    }
+fn summarize_buckets(buckets: &mut [BucketSummary], items: &[Item]) {
     for it in items {
         if let Some(b) = buckets.iter_mut().find(|b| b.id == it.bucket) {
             b.bytes += it.bytes;
@@ -1923,7 +1909,7 @@ pub(crate) fn summarize_buckets(buckets: &mut [BucketSummary], items: &[Item]) {
     }
 }
 
-pub(crate) fn rule_hits(items: &[Item]) -> BTreeMap<String, (usize, u64)> {
+fn rule_hits(items: &[Item]) -> BTreeMap<String, (usize, u64)> {
     let mut hits: BTreeMap<String, (usize, u64)> = BTreeMap::new();
     for it in items {
         let e = hits.entry(it.rule.clone()).or_default();

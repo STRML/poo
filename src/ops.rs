@@ -46,71 +46,9 @@ impl Ctx {
     }
 }
 
-/// The last report for reads that must not trigger a scan.
+/// The last report for reads that must not trigger a scan, if its hints setting matches.
 pub fn cached_report(ctx: &Ctx) -> Option<Report> {
-    let mut r = scan::load_report()?;
-    if ctx.cfg.hints.enabled || !r.hints_enabled {
-        return Some(r);
-    }
-    r.items.retain(|i| {
-        let provider = ctx.cat.rule(&i.rule).and_then(|rule| rule.provider.as_deref());
-        !crate::hints::discovered_via_hint(i, provider)
-    });
-    for i in &mut r.items {
-        discard_cached_cleanup_hints(i);
-    }
-    scan::summarize_buckets(&mut r.buckets, &r.items);
-    r.rule_hits = scan::rule_hits(&r.items);
-    r.total_bytes = r.items.iter().filter(|i| !i.report_only).map(|i| i.bytes).sum();
-    r.report_only_bytes = r.items.iter().filter(|i| i.report_only).map(|i| i.bytes).sum();
-    for p in &mut r.projects {
-        p.artifact_bytes = 0;
-        p.item_count = 0;
-        p.dirty = None;
-        p.merged = None;
-        for i in r.items.iter().filter(|i| i.project.as_deref() == Some(&p.path)) {
-            p.artifact_bytes += i.bytes;
-            p.item_count += 1;
-            if i.action.kind == ActionKind::WorktreeRemove {
-                p.dirty = i.meta.get("dirty").and_then(Value::as_bool);
-                p.merged = i.meta.get("merged").and_then(Value::as_bool);
-            }
-        }
-    }
-    r.projects.sort_by(|a, b| b.artifact_bytes.cmp(&a.artifact_bytes));
-    r.growth = None;
-    refresh_plans(ctx, &mut r);
-    Some(r)
-}
-
-fn discard_cached_cleanup_hints(item: &mut Item) {
-    let mut stale = false;
-    item.reasons.retain(|reason| {
-        let used_cleanup_hint = reason.contains(" marked the task done")
-            || reason.contains(" said it could go after ")
-            || (reason.contains(" says it can go after ") && reason.ends_with("h idle"))
-            || (reason.starts_with("its owner ") && reason.contains(" no longer exists ("));
-        stale |= used_cleanup_hint;
-        !used_cleanup_hint && !reason.starts_with("its poo.json says the task is done, but ")
-    });
-    if let Some(hint) = item.meta.get_mut("hint").and_then(Value::as_object_mut) {
-        hint.remove("expires");
-        hint.remove("idle_hours");
-        if let Some(v) = hint.get_mut("delete_with_owner") {
-            *v = Value::Bool(false);
-        }
-        if matches!(hint.get("status").and_then(Value::as_str), Some("done" | "abandoned")) {
-            hint.remove("status");
-        }
-        if hint.remove("outputs").is_some() {
-            stale = true;
-            item.meta.remove("dirty");
-        }
-    }
-    if stale {
-        item.tier = item.tier.max(Tier::Review);
-        item.reasons.push("scan again to refresh this item after disabling cleanup hints".into());
-    }
+    scan::load_report().filter(|r| r.hints_enabled == ctx.cfg.hints.enabled)
 }
 
 /// The current report. Reads reuse a report from the last few seconds, otherwise update

@@ -242,94 +242,101 @@ fn setup_brief_and_skill_explain_guard_and_hint_switches() {
 }
 
 #[test]
-fn cached_cli_and_mcp_answers_keep_ordinary_items_after_disabling_hints() {
-    let mut s = Session::start("cached-hints");
+fn disabling_hints_invalidates_cached_cli_and_mcp_answers() {
+    check_cached_hint_transition("hints-off", true, false);
+}
+
+#[test]
+fn enabling_hints_invalidates_cached_cli_and_mcp_answers() {
+    check_cached_hint_transition("hints-on", false, false);
+}
+
+#[test]
+fn a_report_without_a_hints_setting_counts_as_hints_enabled() {
+    check_cached_hint_transition("legacy-hints", true, true);
+}
+
+fn check_cached_hint_transition(name: &str, before: bool, legacy: bool) {
+    let mut s = Session::start(name);
     let home = s.home.clone();
-    let config = home.join(".poo/config/config.toml");
+    let config_dir = home.join(".poo/config");
+    let report_path = home.join(".poo/state/report.json");
     let root = home.join("dev");
-    let folder = root.join("folder-output");
     let repo = root.join("repo");
-    let declared = repo.join("declared-output");
-    let checkout_output = repo.join("node_modules");
-    let deep_output = repo.join("packages/deep/node_modules");
-    let ordinary = root.join("plain/node_modules");
-    for path in [&folder, &declared, &checkout_output, &deep_output, &ordinary] {
+    let registered = repo.join("node_modules");
+    let declared = repo.join("packages/deep/node_modules");
+    for path in [&registered, &declared] {
         std::fs::create_dir_all(path).unwrap();
         std::fs::write(path.join("blob"), vec![7u8; 300_000]).unwrap();
+        std::fs::write(path.parent().unwrap().join("package.json"), "{}").unwrap();
     }
     let init = Command::new("git").args(["init", "-q"]).env("HOME", &home).current_dir(&repo).output().unwrap();
     assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
-    for project in [repo.as_path(), deep_output.parent().unwrap(), ordinary.parent().unwrap()] {
-        std::fs::write(project.join("package.json"), "{}").unwrap();
-    }
-    std::fs::write(folder.join(".poo.json"), r#"{"kind":"folder"}"#).unwrap();
-    std::fs::write(checkout_output.join(".poo.json"), r#"{"expires":1}"#).unwrap();
-    std::fs::write(ordinary.join(".poo.json"), r#"{"cost":"data"}"#).unwrap();
-    std::fs::write(repo.join(".git/poo.json"), r#"{"status":"abandoned","outputs":["declared-output","node_modules","packages/deep/node_modules"]}"#).unwrap();
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    let config_text = "roots = [\"~/dev\"]\n[scan]\nhot_minutes = 0\nmax_depth = 1\nmin_item_bytes = 1\n";
-    std::fs::write(&config, config_text).unwrap();
+    std::fs::write(repo.join(".git/poo.json"), r#"{"outputs":["packages/deep/node_modules"]}"#).unwrap();
+    std::fs::create_dir_all(config_dir.join("hints")).unwrap();
+    std::fs::write(config_dir.join("hints/test.json"), json!({"path": registered, "kind": "registered dependency"}).to_string()).unwrap();
 
+    let run = |args: &[&str]| {
+        poo(&home).env_remove("POO_ISOLATED").args(args).arg("--json").output().unwrap()
+    };
     let cli = |args: &[&str]| -> Value {
-        let out = poo(&home).env_remove("POO_ISOLATED").args(args).arg("--json").output().unwrap();
+        let out = run(args);
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         serde_json::from_slice(&out.stdout).unwrap()
     };
-    let cli_explain = |path: &Path| cli(&["rules", "explain", path.to_str().unwrap()]);
-    let mut mcp_explain = |path: &Path| {
-        let result = s.call("explain_path", json!({"path": path}));
-        assert_eq!(result["isError"], false, "{result}");
-        result["structuredContent"].clone()
+    // A configured-root scan enables the hints provider. Disable global paths so it measures only the fixture.
+    let path_rules: Vec<_> = cli(&["rules", "ls"])["rules"].as_array().unwrap().iter()
+        .filter(|r| r["kind"] == "path").map(|r| r["id"].as_str().unwrap().to_owned()).collect();
+    let set_hints = |enabled| {
+        std::fs::write(config_dir.join("config.toml"), format!("roots = [\"~/dev\"]\ndisabled_rules = {path_rules:?}\n[scan]\npr_lookup = false\nhot_minutes = 0\nmax_depth = 1\nmin_item_bytes = 1\n[hints]\nenabled = {enabled}\n")).unwrap();
     };
-    cli(&["scan", "--root", root.to_str().unwrap()]);
-    let hinted = [
-        (&folder, "hint.folder", "build"),
-        (&declared, "hint.declared", "build"),
-        (&checkout_output, "node.modules", "deps"),
-        (&deep_output, "node.modules", "deps"),
-    ];
-    let mut sizes = cli(&["buckets", "ls"])["sizes"].clone();
-    for (path, rule, bucket) in hinted {
-        let item = cli_explain(path)["in_report_as"].clone();
-        assert_eq!(item["rule"], rule, "{item}");
-        assert_eq!(mcp_explain(path)["in_report_as"], item);
-        if path == &checkout_output {
-            assert_eq!(item["tier"], "cold", "{item}");
-        } else {
-            sizes[bucket] = json!(sizes[bucket].as_u64().unwrap() - item["bytes"].as_u64().unwrap());
+    let explain = |s: &mut Session, path: &Path| {
+        let cli_answer = cli(&["rules", "explain", path.to_str().unwrap()]);
+        let mcp_answer = s.call("explain_path", json!({"path": path}));
+        assert_eq!(mcp_answer["isError"], false, "{mcp_answer}");
+        assert_eq!(mcp_answer["structuredContent"], cli_answer, "{}", path.display());
+        cli_answer
+    };
+    let no_scan = |s: &mut Session| {
+        assert!(cli(&["buckets", "ls"])["sizes"].is_null());
+        assert_eq!(cli(&["rules", "ls", "--hits"])["rules"], json!([]));
+        for path in [&registered, &declared] {
+            let answer = explain(s, path);
+            assert!(answer["in_report_as"].is_null(), "{answer}");
+            assert!(answer["matching_rules"].as_array().unwrap().iter().any(|r| r["rule"] == "node.modules"), "{answer}");
         }
-    }
-    let plain = cli_explain(&ordinary)["in_report_as"].clone();
-    assert_eq!(plain["rule"], "node.modules");
-    assert_eq!(plain["tier"], "protected");
-    let history = hinted.iter().map(|(path, rule, _)| {
-        json!({"at": poo::util::now() - 60, "path": path.canonicalize().unwrap(), "rule": rule, "tier": "cold", "bytes": 1})
-            .to_string() + "\n"
-    }).collect::<String>();
-    std::fs::write(home.join(".poo/state/history.jsonl"), history).unwrap();
-    assert_eq!(cli(&["history", "--rebuilt"])["rebuilt"].as_array().unwrap().len(), hinted.len());
-    std::fs::write(&config, format!("{config_text}\n[hints]\nenabled = false\n")).unwrap();
+        for args in [&["history", "--rebuilt"][..], &["suggest"][..]] {
+            let out = poo(&home).args(args).arg("--text").output().unwrap();
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(3), "{args:?}: {error}");
+            assert!(error.contains("run `poo scan` first"), "{args:?}: {error}");
+        }
+    };
+    let assert_scan = |s: &mut Session, hints_enabled| {
+        let nearby = explain(s, &registered);
+        assert_eq!(nearby["in_report_as"]["rule"], "node.modules", "{nearby}");
+        let deep = explain(s, &declared);
+        if hints_enabled {
+            assert_eq!(deep["in_report_as"]["rule"], "node.modules", "{deep}");
+        } else {
+            assert!(deep["in_report_as"].is_null(), "{deep}");
+        }
+        let bytes = |answer: Value| answer["in_report_as"]["bytes"].as_u64().unwrap_or(0);
+        assert_eq!(cli(&["buckets", "ls"])["sizes"]["deps"], bytes(nearby) + bytes(deep));
+    };
 
-    let cached = cli_explain(&checkout_output);
-    assert_eq!(cached["in_report_as"]["rule"], "node.modules", "{cached}");
-    assert_ne!(cached["in_report_as"]["tier"], "cold", "{cached}");
-    assert!(cached["hints"]["artifact"]["expires"].is_null(), "{cached}");
-    assert!(cached["hints"]["checkout"]["outputs"].is_null(), "{cached}");
-    assert!(cached["hints"]["checkout"]["status"].is_null(), "{cached}");
-    assert_eq!(mcp_explain(&checkout_output), cached);
-    for path in [&folder, &declared, &deep_output] {
-        let item = cli_explain(path)["in_report_as"].clone();
-        assert!(item.is_null(), "cached report kept {}: {item}", path.display());
-        assert!(mcp_explain(path)["in_report_as"].is_null(), "{}", path.display());
+    set_hints(!before);
+    no_scan(&mut s);
+    set_hints(before);
+    cli(&["scan", "--no-providers"]);
+    if legacy {
+        let mut report: Value = serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
+        assert_eq!(report.as_object_mut().unwrap().remove("hints_enabled"), Some(json!(true)));
+        std::fs::write(&report_path, report.to_string()).unwrap();
     }
-    assert_eq!(cli(&["buckets", "ls"])["sizes"], sizes);
-    let history = cli(&["history", "--rebuilt"]);
-    let rebuilt = history["rebuilt"].as_array().unwrap();
-    assert_eq!(rebuilt.len(), 1, "{history}");
-    assert_eq!(rebuilt[0]["path"], json!(checkout_output.canonicalize().unwrap()));
-    assert_eq!(cli_explain(&ordinary)["in_report_as"], plain);
-    assert_eq!(mcp_explain(&ordinary)["in_report_as"], plain);
-    cli(&["scan", "--root", root.to_str().unwrap()]);
-    assert!(cli_explain(&deep_output)["in_report_as"].is_null());
-    assert_eq!(cli_explain(&checkout_output)["in_report_as"]["rule"], "node.modules");
+    assert_scan(&mut s, before);
+    set_hints(!before);
+    no_scan(&mut s);
+    cli(&["scan", "--no-providers"]);
+    assert_scan(&mut s, !before);
 }
