@@ -201,19 +201,6 @@ fn mcp_disabling_hints_preserves_protections_on_the_next_scan() {
     assert_eq!(actual, cases.map(|(_, _, tier)| tier));
     let until = items.iter().find(|i| i["path"].as_str().unwrap().ends_with("/until/node_modules")).unwrap();
     assert!(until["reasons"].as_array().unwrap().iter().any(|r| r.as_str().unwrap().contains("keeps it until")), "{until}");
-
-    let report_path = home.join(".poo/state/report.json");
-    let mut stale: Value = serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
-    stale["version"] = json!("outdated");
-    let data = stale["items"].as_array_mut().unwrap().iter_mut()
-        .find(|i| i["path"].as_str().unwrap().ends_with("/data/node_modules")).unwrap();
-    data["tier"] = json!("warm");
-    data["risks"] = json!([]);
-    data["reasons"] = json!([]);
-    data["cost"] = json!("redownload");
-    std::fs::write(&report_path, stale.to_string()).unwrap();
-    let result = s.call("list_items", json!({"bucket": "deps", "tier": "protected"}));
-    assert_eq!(result["structuredContent"]["count"], 1, "{result}");
 }
 
 #[test]

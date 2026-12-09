@@ -839,7 +839,7 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
         }).collect::<Vec<_>>());
         found_projects = walker.projects.into_inner().unwrap();
 
-        add_declared_outputs(cat, &found_projects, &mut raws, &ctx, &HashMap::new());
+        add_declared_outputs(cat, &artifacts, &found_projects, &mut raws, &ctx, &HashMap::new());
         // Whole worktrees.
         *phase.lock().unwrap() = "checking worktrees".into();
         if let Some(rule) = rule_with_provider(cat, "git-worktrees").into_iter().next() {
@@ -849,7 +849,7 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
         trace(&started, "worktree items");
         // Save what this scan saw, so the next one only re-measures what changed.
         if opts.roots.is_none() && !opts.no_providers && !opts.roots_only {
-            let parts = fingerprint_parts(cfg, cat, &roots, &artifacts.registered);
+            let parts = fingerprint_parts(cfg, cat, &roots);
             save_index(&Index {
                 version: INDEX_VERSION,
                 fingerprint: fingerprint_of(&parts),
@@ -861,6 +861,7 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
                 full_at: now(),
                 updated_at: now(),
                 roots: roots.clone(),
+                registered: artifacts.registered,
                 raws: raws.clone(),
                 projects: found_projects.clone(),
                 slow_at: now(),
@@ -892,7 +893,7 @@ fn path_label(path: &Path, rule: &Rule) -> String {
 /// checked before poo believes it. An item poo already has at that path keeps its rule, except
 /// an unexplained git-ignored folder, which the declaration explains. Sizes of declared items
 /// from the last scan are reused (`old`); changed ones were re-measured before this.
-fn add_declared_outputs(cat: &Catalog, projects: &[FoundProject], raws: &mut Vec<Raw>, ctx: &SizeCtx, old: &HashMap<PathBuf, Raw>) {
+fn add_declared_outputs(cat: &Catalog, artifacts: &ArtifactWalk<'_>, projects: &[FoundProject], raws: &mut Vec<Raw>, ctx: &SizeCtx, old: &HashMap<PathBuf, Raw>) {
     let Some(declared) = rule_with_provider(cat, "hints").into_iter().next() else { return };
     let found: Vec<(crate::hints::Output, &FoundProject)> = projects
         .par_iter()
@@ -927,7 +928,6 @@ fn add_declared_outputs(cat: &Catalog, projects: &[FoundProject], raws: &mut Vec
         take.push((o, p));
     }
     raws.retain(|r| !(r.origin == "ignored" && replace.contains(&r.path)));
-    let artifacts: Vec<&Rule> = cat.enabled_rules().filter(|r| r.kind == RuleKind::Artifact && !r.ignored).collect();
     let mut all: Vec<&Path> = raws.iter().filter(|r| !r.is_virtual).map(|r| r.path.as_path()).collect();
     all.extend(take.iter().map(|(o, _)| o.path.as_path()));
     let index = PathIndex::new(all);
@@ -944,7 +944,7 @@ fn add_declared_outputs(cat: &Catalog, projects: &[FoundProject], raws: &mut Vec
             let name = o.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let parent = o.path.parent().map(|d| names(&read_entries_lite(d))).unwrap_or_default();
             let children = names(&read_entries_lite(&o.path));
-            let rule = artifacts.iter().find(|a| a.matches_artifact(&name, &o.path, &parent, &children)).copied().unwrap_or(declared);
+            let rule = artifacts.matching_rule(&name, &o.path, &parent, &children, false).unwrap_or(declared);
             let pname = p.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             let rel = o.path.strip_prefix(&p.path).unwrap_or(&o.path).display().to_string();
             Some(Raw {
@@ -2359,7 +2359,7 @@ fn brew_signature() -> String {
 // Scan index and incremental rescans
 // ---------------------------------------------------------------------------
 
-const INDEX_VERSION: u32 = 3;
+const INDEX_VERSION: u32 = 4;
 /// Slow providers (Docker, Homebrew, app leftovers, runtimes) are reused this long.
 const SLOW_TTL: i64 = 15 * 60;
 /// A full walk at least this often catches anything the journal cannot tell.
@@ -2373,6 +2373,8 @@ pub struct Index {
     pub full_at: i64,
     pub updated_at: i64,
     pub roots: Vec<PathBuf>,
+    #[serde(default)]
+    registered: HashSet<PathBuf>,
     pub raws: Vec<Raw>,
     pub projects: Vec<FoundProject>,
     pub slow_at: i64,
@@ -2443,11 +2445,9 @@ pub fn forget_in_index(paths: &[String]) {
 /// A rule that needs Full Disk Access counts as the config leaves it, not as this process's
 /// access makes it: the app, a terminal and launchd jobs differ in access, and the rules
 /// it gates are path rules and leftovers, which incremental scans list afresh anyway.
-fn fingerprint_parts(cfg: &Config, cat: &Catalog, roots: &[PathBuf], registered: &HashSet<PathBuf>) -> std::collections::BTreeMap<String, String> {
+fn fingerprint_parts(cfg: &Config, cat: &Catalog, roots: &[PathBuf]) -> std::collections::BTreeMap<String, String> {
     let rules: Vec<(&str, &RuleSpec)> = cat.rules.iter().map(|r| (r.id.as_str(), &r.spec)).collect();
     let enabled: Vec<(&str, bool)> = cat.rules.iter().map(|r| (r.id.as_str(), configured_enabled(cfg, r))).collect();
-    let mut registered: Vec<_> = registered.iter().collect();
-    registered.sort_unstable();
     let parts = [
         ("v", serde_json::json!(crate::VERSION)),
         ("rules", serde_json::json!(rules)),
@@ -2457,7 +2457,6 @@ fn fingerprint_parts(cfg: &Config, cat: &Catalog, roots: &[PathBuf], registered:
         ("depth", serde_json::json!(cfg.scan.max_depth)),
         ("exclude", serde_json::json!(cfg.scan.exclude)),
         ("hints", serde_json::json!(cfg.hints.enabled)),
-        ("registered hint paths", serde_json::json!(registered)),
         ("backup", serde_json::json!([cfg.backup.config_files, cfg.backup.ignored_data, cfg.backup.max_file_bytes, cfg.backup.max_total_bytes])),
         // An isolated scan finds less; it must not seed a normal scan's index, or the reverse.
         ("isolated", serde_json::json!(isolated())),
@@ -2574,7 +2573,7 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     // Same roots and rules as when the index was built.
     let (roots, homes, detected) = scan_roots(cfg, cat);
     let artifacts = ArtifactWalk::new(cat, !rule_with_provider(cat, "hints").is_empty());
-    let parts = fingerprint_parts(cfg, cat, &roots, &artifacts.registered);
+    let parts = fingerprint_parts(cfg, cat, &roots);
     if fingerprint_of(&parts) != idx.fingerprint {
         let changed: Vec<&str> = parts.iter().filter(|(k, v)| idx.parts.get(*k) != Some(v)).map(|(k, _)| k.as_str()).collect();
         let what = if idx.parts.is_empty() { "index from an older poo".to_string() } else { changed.join(", ") };
@@ -2644,13 +2643,16 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     trace(&started, "retain gone");
     let known: HashSet<PathBuf> = raws.iter().filter(|r| !r.is_virtual).map(|r| r.path.clone()).collect();
     let known_index = PathIndex::new(known.iter().map(|k| k.as_path()));
-    // A newly hinted parent can cover artifacts that were already indexed.
-    for path in changed.iter().flat_map(|p| path_forms(p)) {
-        if let Some(barrier) = artifacts.hidden_ancestor(&path) {
-            if known.contains(barrier) || known_index.below(barrier).next().is_some() {
-                return full_walk_because(&started, format!("hint now covers an indexed item under {}", barrier.display()));
-            }
-        }
+    let covers_indexed = |path: &Path| known.contains(path) || known_index.below(path).next().is_some();
+    // Registry edits can land outside the watched roots. Only newly covering paths need a walk.
+    let new_registration = artifacts.registered.difference(&idx.registered)
+        .map(PathBuf::as_path)
+        .find(|p| covers_indexed(p));
+    let folder_barrier = || changed_set.iter()
+        .filter_map(|p| artifacts.hidden_ancestor(p))
+        .find(|p| !artifacts.registered.contains(*p) && covers_indexed(p));
+    if let Some(barrier) = new_registration.or_else(folder_barrier) {
+        return full_walk_because(&started, format!("hint now covers an indexed item under {}", barrier.display()));
     }
     let project_paths: HashSet<PathBuf> = projects.iter().map(|p| p.path.clone()).collect();
 
@@ -2876,7 +2878,7 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     // Declared outputs: hints change without the folders changing, so ask again every time.
     let old_declared: HashMap<PathBuf, Raw> = raws.iter().filter(|r| r.origin == "hint").map(|r| (r.path.clone(), r.clone())).collect();
     raws.retain(|r| r.origin != "hint");
-    add_declared_outputs(cat, &projects, &mut raws, &ctx, &old_declared);
+    add_declared_outputs(cat, &artifacts, &projects, &mut raws, &ctx, &old_declared);
     // Worktrees: recompute the ones with changes inside, refresh nested sizes of the rest.
     let wt_rule = rule_with_provider(cat, "git-worktrees").into_iter().next();
     let existing_wt: HashSet<PathBuf> = raws.iter().filter(|r| r.origin == "worktree").map(|r| r.path.clone()).collect();
@@ -2944,6 +2946,7 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
         full_at: idx.full_at,
         updated_at: now(),
         roots: roots.clone(),
+        registered: artifacts.registered,
         raws: raws.clone(),
         projects: projects.clone(),
         slow_at,

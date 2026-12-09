@@ -3,9 +3,14 @@
 #![cfg(target_os = "macos")]
 
 use poo::model::RuleKind;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 struct Env {
     dir: PathBuf,
@@ -48,23 +53,32 @@ impl Env {
     }
 
     fn poo_with(&self, args: &[&str], envs: &[(&str, String)]) -> (serde_json::Value, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_poo"))
+        let out = self.command()
             .args(args)
             .envs(envs.iter().map(|(k, v)| (k, v)))
-            .env("HOME", self.dir.join("home"))
-            .env("TMPDIR", self.dir.join("tmp"))
-            .env("POO_HOME", self.dir.join("poo"))
-            .env("POO_TRACE", "1")
-            .env("NO_COLOR", "1")
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("XDG_STATE_HOME")
-            .env_remove("POO_CONFIG_DIR")
-            .env_remove("POO_STATE_DIR")
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
         assert!(out.status.success(), "poo {:?} failed: {}", args, stderr);
         (serde_json::from_slice(&out.stdout).unwrap_or(serde_json::Value::Null), stderr)
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_poo"));
+        cmd
+            .env("HOME", self.dir.join("home"))
+            .env("TMPDIR", self.dir.join("tmp"))
+            .env("POO_HOME", self.dir.join("poo"))
+            .env("POO_NO_UPDATE_CHECK", "1")
+            .env("POO_NO_TELEMETRY", "1")
+            .env("POO_CLEAN_ONLY_UNDER", self.dir.join("home"))
+            .env("POO_TRACE", "1")
+            .env("NO_COLOR", "1")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("POO_CONFIG_DIR")
+            .env_remove("POO_STATE_DIR");
+        cmd
     }
 
     /// Scans (incrementally unless `full`) and returns item path -> MB under the test root.
@@ -84,6 +98,339 @@ impl Env {
         }
         (m, incremental)
     }
+}
+
+impl Env {
+    fn hint_fixture(name: &str, enabled: bool) -> Self {
+        let env = Self::new(name);
+        let cat = poo::catalog::load(&poo::config::Config::default());
+        let off: Vec<_> = cat.rules.iter().filter(|r| {
+            (r.kind == RuleKind::Path && r.id != "system.xdg-cache")
+                || (r.kind == RuleKind::Provider && r.id != "hint.declared")
+        }).map(|r| r.id.as_str()).collect();
+        fs::write(env.config(), format!(
+            "roots = [{:?}]\ndisabled_rules = {off:?}\n[scan]\nmin_item_bytes = 1\npr_lookup = false\n[hints]\nenabled = {enabled}\n[hooks]\nnotify = false\n",
+            env.root().to_string_lossy(),
+        )).unwrap();
+        env
+    }
+
+    fn config(&self) -> PathBuf {
+        self.dir.join("poo/config/config.toml")
+    }
+
+    fn report_path(&self) -> PathBuf {
+        self.dir.join("poo/state/report.json")
+    }
+
+    fn report(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.report_path()).unwrap()).unwrap()
+    }
+
+    fn scan(&self, full: bool) -> String {
+        let args = if full { &["scan", "--json", "--full"][..] } else { &["scan", "--json"][..] };
+        self.poo(args).1
+    }
+
+    fn register(&self, path: &Path) {
+        let registry = self.dir.join("poo/config/hints");
+        fs::create_dir_all(&registry).unwrap();
+        fs::write(registry.join(format!("{}.json", path.file_name().unwrap().to_string_lossy())), json!({"path": path}).to_string()).unwrap();
+    }
+}
+
+fn item<'a>(report: &'a Value, path: &Path) -> Option<&'a Value> {
+    report["items"].as_array().unwrap().iter().find(|i| i["path"] == json!(path))
+}
+
+fn assert_incremental(trace: &str) {
+    assert!(trace.contains("ms  replay") && !trace.contains("full walk:"), "{trace}");
+}
+
+fn node_modules(project: &Path) -> PathBuf {
+    let modules = project.join("node_modules");
+    write_mb(&modules.join("blob"), 1);
+    fs::write(project.join("package.json"), "{}").unwrap();
+    modules
+}
+
+#[test]
+fn registered_output_churn_stays_incremental() {
+    for enabled in [true, false] {
+        let env = Env::hint_fixture(&format!("registry-churn-{enabled}"), enabled);
+        let output = env.root().join("registered");
+        write_mb(&output.join("blob"), 1);
+        env.register(&output);
+        env.scan(true);
+        assert_eq!(item(&env.report(), &output).is_some(), enabled);
+
+        fs::remove_dir_all(&output).unwrap();
+        settle();
+        assert_incremental(&env.scan(false));
+        assert!(item(&env.report(), &output).is_none());
+
+        write_mb(&output.join("blob"), 1);
+        settle();
+        assert_incremental(&env.scan(false));
+        assert_eq!(item(&env.report(), &output).is_some(), enabled);
+    }
+}
+
+#[test]
+fn new_registry_entry_rewalks_an_indexed_descendant() {
+    for enabled in [true, false] {
+        let env = Env::hint_fixture(&format!("registry-overlap-{enabled}"), enabled);
+        let output = env.root().join("registered");
+        let modules = node_modules(&output.join("project"));
+        env.scan(true);
+        assert!(item(&env.report(), &modules).is_some());
+
+        env.register(&output);
+        let trace = env.scan(false);
+        assert!(trace.contains("full walk: hint now covers an indexed item under"), "{trace}");
+        let report = env.report();
+        assert!(item(&report, &modules).is_none());
+        assert_eq!(item(&report, &output).is_some(), enabled);
+        assert_incremental(&env.scan(false));
+    }
+}
+
+#[test]
+fn incremental_new_folder_hint_hides_indexed_descendants() {
+    let env = Env::hint_fixture("indexed-folder-hint", false);
+    let output = env.root().join("output");
+    let modules = node_modules(&output.join("app"));
+    env.scan(true);
+    assert!(item(&env.report(), &modules).is_some());
+
+    fs::write(output.join(".poo.json"), "{}").unwrap();
+    settle();
+    let trace = env.scan(false);
+    assert!(trace.contains("full walk: hint now covers an indexed item under"), "{trace}");
+    assert!(item(&env.report(), &modules).is_none());
+}
+
+#[test]
+fn incremental_walk_skips_changed_folders_inside_existing_hints() {
+    let env = Env::hint_fixture("inside-folder-hint", false);
+    let output = env.root().join("output");
+    let hidden_project = output.join("app");
+    let visible_project = env.root().join("app");
+    for dir in [&hidden_project, &visible_project] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(output.join(".poo.json"), "{}").unwrap();
+    env.scan(true);
+
+    let hidden = node_modules(&hidden_project);
+    let visible = node_modules(&visible_project);
+    settle();
+    assert_incremental(&env.scan(false));
+    let report = env.report();
+    assert!(item(&report, &visible).is_some());
+    assert!(item(&report, &hidden).is_none(), "replay entered a hidden hinted folder");
+}
+
+#[test]
+fn incremental_shallow_walk_respects_hint_rule_order() {
+    let env = Env::hint_fixture("shallow-hint", false);
+    let mods = env.dir.join("poo/config/mods");
+    fs::create_dir_all(&mods).unwrap();
+    fs::write(mods.join("fallback.toml"), r#"
+[[rule]]
+id = "test.output"
+name = "Fallback output"
+kind = "artifact"
+bucket = "build"
+names = ["hidden", "visible"]
+tags = ["fallback"]
+cost = "rebuild"
+"#).unwrap();
+    env.scan(true);
+
+    let hidden = env.root().join("hidden");
+    let visible = env.root().join("visible");
+    for dir in [&hidden, &visible] {
+        write_mb(&dir.join("blob"), 1);
+    }
+    fs::write(hidden.join(".poo.json"), "{}").unwrap();
+    settle();
+    assert_incremental(&env.scan(false));
+    let report = env.report();
+    assert_eq!(item(&report, &visible).unwrap()["rule"], "test.output");
+    assert!(item(&report, &hidden).is_none(), "shallow walk bypassed the disabled hint match");
+}
+
+fn init_repo(repo: &Path) {
+    fs::create_dir_all(repo).unwrap();
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["-c", "commit.gpgsign=false", "commit", "-qm", "init", "--allow-empty"]);
+}
+
+fn add_worktree(repo: &Path, worktree: &Path) {
+    git(repo, &["worktree", "add", "-q", "--detach", worktree.to_str().unwrap()]);
+}
+
+#[test]
+fn extra_worktree_walk_respects_hint_ancestors() {
+    let env = Env::hint_fixture("extra-worktree-hint", false);
+    let repo = env.root().join("repo");
+    init_repo(&repo);
+    let output = env.dir.join("home/output");
+    fs::create_dir(&output).unwrap();
+    fs::write(output.join(".poo.json"), "{}").unwrap();
+    let hidden = output.join("worktree");
+    let visible = env.dir.join("home/worktree");
+    for wt in [&hidden, &visible] {
+        add_worktree(&repo, wt);
+        node_modules(wt);
+    }
+    env.scan(true);
+    let report = env.report();
+    assert!(item(&report, &visible.join("node_modules")).is_some());
+    assert!(item(&report, &hidden.join("node_modules")).is_none(), "extra worktree walk entered hinted output");
+}
+
+#[test]
+fn incremental_path_candidates_skip_registered_cache_containers() {
+    let env = Env::hint_fixture("cache-candidates", false);
+    let cache = env.dir.join("home/.cache/tool");
+    let output = cache.join("registered");
+    let visible = env.dir.join("home/.cache/other");
+    for dir in [&output, &visible] {
+        write_mb(&dir.join("blob"), 1);
+    }
+    env.scan(true);
+    assert!(item(&env.report(), &cache).is_some());
+
+    env.register(&output);
+    assert_incremental(&env.scan(false));
+    let report = env.report();
+    assert!(item(&report, &visible).is_some());
+    assert!(item(&report, &cache).is_none(), "generic cache would delete registered output");
+}
+
+#[test]
+fn incremental_path_candidates_do_not_split_registered_output() {
+    let env = Env::hint_fixture("registered-cache-child", true);
+    let cache = env.dir.join("home/.cache/registered");
+    write_mb(&cache.join("blob"), 1);
+    env.register(&cache);
+    env.scan(true);
+    assert_eq!(item(&env.report(), &cache).unwrap()["rule"], "hint.declared");
+
+    let modules = node_modules(&cache.join("app"));
+    settle();
+    assert_incremental(&env.scan(false));
+    let report = env.report();
+    assert_eq!(item(&report, &cache).unwrap()["rule"], "hint.declared");
+    assert!(item(&report, &modules).is_none(), "path rule split a registered output");
+}
+
+#[test]
+fn hook_keeps_the_report_from_a_different_hints_setting() {
+    let env = Env::hint_fixture("hook-current-report", true);
+    let repo = env.root().join("repo");
+    let worktree = env.dir.join("home/worktree");
+    init_repo(&repo);
+    add_worktree(&repo, &worktree);
+    let modules = node_modules(&worktree);
+    env.scan(true);
+    assert!(item(&env.report(), &modules).is_some());
+    let old = fs::read(env.report_path()).unwrap();
+
+    let config = fs::read_to_string(env.config()).unwrap().replace("enabled = true", "enabled = false");
+    fs::write(env.config(), config).unwrap();
+    env.poo(&["hook", "agent-done", "--agent", "claude", "--cwd", worktree.to_str().unwrap(), "--detached"]);
+    let log = fs::read_to_string(env.dir.join("poo/state/hooks.log")).unwrap_or_default();
+    assert!(!modules.exists(), "hook did not clean the fixture: {log}");
+    assert!(fs::read(env.report_path()).unwrap() == old, "hook rewrote a report from the previous hints setting");
+}
+
+struct Watch {
+    child: Child,
+    events: mpsc::Receiver<Value>,
+}
+
+impl Watch {
+    fn start(env: &Env) -> Self {
+        let mut child = env.command().args(["watch", "--debounce", "0.2", "--every", "1800", "--json"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, events) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let event = serde_json::from_str(&line.unwrap()).unwrap();
+                if tx.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { child, events }
+    }
+
+    fn wait_for(&self, kind: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let event = self.events.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|e| panic!("watch did not emit {kind}: {e}"));
+            if event["event"] == kind {
+                return event;
+            }
+        }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn watch_reloads_a_same_size_same_mtime_config() {
+    let env = Env::hint_fixture("watch-config-content", true);
+    let output = env.root().join("output");
+    write_mb(&output.join("blob"), 1);
+    fs::write(output.join(".poo.json"), "{}").unwrap();
+    let config = env.config();
+    let before = fs::read_to_string(&config).unwrap().replace("enabled = true\n", "enabled = true \n");
+    fs::write(&config, &before).unwrap();
+    let watch = Watch::start(&env);
+    watch.wait_for("report");
+    assert!(item(&env.report(), &output).is_some());
+
+    let modified = fs::metadata(&config).unwrap().modified().unwrap();
+    let replacement = config.with_extension("next");
+    fs::write(&replacement, before.replace("enabled = true ", "enabled = false")).unwrap();
+    fs::File::options().write(true).open(&replacement).unwrap().set_modified(modified).unwrap();
+    fs::rename(&replacement, &config).unwrap();
+    let after = fs::metadata(&config).unwrap();
+    assert_eq!(after.len(), before.len() as u64);
+    assert_eq!(after.modified().unwrap(), modified);
+    watch.wait_for("report");
+    let report = env.report();
+    assert_eq!(report["hints_enabled"], false);
+    assert!(item(&report, &output).is_none());
+}
+
+#[test]
+fn watch_keeps_scanning_with_the_last_valid_config() {
+    let env = Env::hint_fixture("watch-invalid-config", true);
+    let project = env.root().join("app");
+    fs::create_dir_all(&project).unwrap();
+    let watch = Watch::start(&env);
+    watch.wait_for("report");
+    fs::write(env.config(), "[hints\nenabled = false").unwrap();
+    let error = watch.wait_for("error");
+    assert!(error["message"].as_str().unwrap().contains("config.toml"), "{error}");
+
+    let modules = node_modules(&project);
+    watch.wait_for("report");
+    let report = env.report();
+    assert_eq!(report["hints_enabled"], true);
+    assert!(item(&report, &modules).is_some(), "watch missed output while the config was invalid");
 }
 
 impl Drop for Env {

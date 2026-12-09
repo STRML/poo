@@ -94,7 +94,6 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
                     emit(o.json, json!({"event": "error", "message": message}), &format!("config: {}", message));
                     config_error = Some(message);
                 }
-                continue;
             }
         }
         let dev_due = first_dev.map_or(false, |f| last_dev.elapsed() >= o.debounce || f.elapsed() >= MAX_WAIT);
