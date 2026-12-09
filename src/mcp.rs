@@ -97,8 +97,9 @@ fn tools() -> Value {
          }, "required": ["action"]}},
         {"name": "growth", "description": "What grew since a point in time (per bucket and group), unusual growth such as a cache that grew many GB today, and a free-space forecast (days until full). Read-only.",
          "inputSchema": {"type": "object", "properties": {"since": {"type": "string", "description": "24h, 7d (default), 2w"}}}},
-        {"name": "audit", "description": "Check past cleans for lost Git commits, rebuilt files, refusals and interrupted runs. exit_code is 3 for lost commits or interrupted runs.",
-         "inputSchema": {"type": "object", "properties": {"since": {"type": "string", "default": crate::audit::DEFAULT_SINCE, "description": "A duration like 7d or a UTC date (YYYY-MM-DD)."}}}},
+        {"name": "audit", "description": "Check past cleans for lost Git commits, missing backups, rebuilt files, refusals and unfinished runs. Returns a summary and any rows that need attention by default.",
+         "inputSchema": {"type": "object", "properties": {"since": {"type": "string", "default": crate::audit::DEFAULT_SINCE, "description": "A duration like 7d or a UTC date (YYYY-MM-DD)."},
+         "all": {"type": "boolean", "default": false, "description": "Include successful cleans and finished runs."}}}},
         {"name": "history", "description": "What poo cleaned before, newest first.",
          "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 50}}}}
     ]);
@@ -488,7 +489,8 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
         "audit" => {
             let since = a.get("since").and_then(Value::as_str).unwrap_or(crate::audit::DEFAULT_SINCE);
             let since = crate::audit::since(since).ok_or_else(|| anyhow!(crate::audit::SINCE_HELP))?;
-            Ok(serde_json::to_value(crate::audit::report(since)?)?)
+            let all = a.get("all").and_then(Value::as_bool).unwrap_or(false);
+            Ok(serde_json::to_value(crate::audit::report(since, all)?)?)
         }
         "history" => {
             let limit = a.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;

@@ -490,6 +490,19 @@ pub fn holder() -> Option<Holder> {
     serde_json::from_str(text.trim()).ok()
 }
 
+pub(crate) fn snapshot_is_running(name: &str) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let Some(holder) = holder().filter(|h| h.snapshot.as_deref() == Some(name)) else {
+        return false;
+    };
+    if holder.pid == 0 || unsafe { libc::kill(holder.pid as libc::pid_t, 0) } != 0 {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(run_lock_path()) else { return false };
+    (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0)
+        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+}
+
 /// Why a clean could not take the run lock.
 #[derive(Debug, Clone)]
 pub struct Busy {

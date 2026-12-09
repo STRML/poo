@@ -106,6 +106,30 @@ fn schedule_records_its_plan_before_first_delete_and_joins_history() {
 }
 
 #[test]
+fn audit_reports_a_live_clean_as_running() {
+    let s = Sandbox::new("running");
+    let cache = observed_cleanup(&s, None);
+    s.scan();
+    let out = s
+        .cmd()
+        .args(["schedule", "run", "nightly", "--json"])
+        .env("POO_TEST_AUDIT", env!("CARGO_BIN_EXE_poo"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", describe(&out));
+    assert_eq!(output_json(&out)["cleaned"], 1);
+    assert!(!cache.exists());
+    let observed = s.root.join("seen-before-delete");
+    let report: Value =
+        serde_json::from_slice(&fs::read(observed.with_extension("audit")).unwrap()).unwrap();
+    assert_eq!(report["exit_code"], 0, "{report}");
+    assert_eq!(fs::read_to_string(observed.with_extension("exit")).unwrap().trim(), "0");
+    assert_eq!(report["summary"]["counts"]["running"], 1);
+    assert_eq!(report["runs"][0]["status"], "running");
+    assert_eq!(report["runs"][0]["interrupted"], false);
+}
+
+#[test]
 fn guard_retries_snapshot_after_cleanup_unblocks_directory() {
     let s = Sandbox::new("guard-recovers");
     let cache = observed_cleanup(&s, None);

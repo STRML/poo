@@ -109,3 +109,26 @@ fn mcp_clean_writes_finished_snapshot() {
     assert!(run["finished_at"].is_i64());
     assert_eq!(s.history()[0]["run"], *name);
 }
+
+#[test]
+fn mcp_audit_defaults_to_summary_and_accepts_all() {
+    let s = Sandbox::new("mcp-audit");
+    let build = s.build(&s.dev.join("app"));
+    s.scan();
+    assert_eq!(s.clean(&s.item(&build), false)["cleaned"], 1);
+    let mut mcp = Session::start(s.cmd());
+    let listed = mcp.send("tools/list", json!({}));
+    let summary = mcp.call("audit", json!({}));
+    let report = &summary["structuredContent"];
+    assert_eq!(summary["isError"], false, "{summary}");
+    assert_eq!(report["summary"]["counts"]["ok"], 1);
+    assert_eq!(report["items"], json!([]));
+    assert_eq!(report["runs"], json!([]));
+    let full = mcp.call("audit", json!({"all": true}));
+    assert_eq!(full["structuredContent"]["summary"], report["summary"]);
+    assert_eq!(full["structuredContent"]["items"][0]["verdict"], "ok");
+    assert_eq!(full["structuredContent"]["runs"].as_array().unwrap().len(), 1);
+    let tool = listed["result"]["tools"].as_array().unwrap().iter()
+        .find(|tool| tool["name"] == "audit").unwrap();
+    assert_eq!(tool["inputSchema"]["properties"]["all"]["type"], "boolean");
+}

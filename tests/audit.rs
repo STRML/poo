@@ -106,15 +106,135 @@ fn audit_flags_lost_head_after_branch_deletion() {
 #[test]
 fn audit_accepts_head_still_on_a_remote_ref() {
     let s = checked_worktree("audit-pushed", true, false);
-    assert_eq!(audit(&s, 0, &[])["items"][0]["verdict"], "ok");
+    assert_eq!(audit(&s, 0, &["--all"])["items"][0]["verdict"], "ok");
 }
 
 #[test]
 fn audit_accepts_squashed_head_after_branch_deletion() {
     let s = checked_worktree("audit-squashed", false, true);
-    let item = &audit(&s, 0, &[])["items"][0];
+    let item = &audit(&s, 0, &["--all"])["items"][0];
     assert_eq!(item["verdict"], "ok");
     assert_eq!(item["evidence"]["landed"], "tree");
+}
+
+#[test]
+fn audit_flags_local_commits_after_a_squash_merged_pr() {
+    let s = Sandbox::new("lost-after-pr");
+    s.init_repo(true);
+    let wt = s.worktree();
+    s.commit(&wt, "prelude.txt");
+    let merged_head = s.commit(&wt, "merged.txt");
+    s.squash(&merged_head);
+    s.commit(&wt, "later-one.txt");
+    let head = s.commit(&wt, "later-two.txt");
+    fs::write(
+        s.state.join("prs.json"),
+        json!({
+            format!("{}\tfeature", s.repo.display()): {"checked_at": 0, "merged": [42, merged_head]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    s.scan();
+    assert_eq!(s.clean(&s.item(&wt), true)["cleaned"], 1);
+    let rows = s.history();
+    assert_eq!(rows[0]["evidence"]["landed"], "pr");
+    assert_eq!(rows[0]["evidence"]["ahead"], 2);
+    s.git(&s.repo, &["branch", "-D", "feature"]);
+    assert!(s.git(&s.repo, &["for-each-ref", "--contains", &head]).is_empty());
+    let report = audit(&s, 3, &[]);
+    assert_eq!(report["items"][0]["verdict"], "LOST");
+}
+
+#[test]
+fn audit_flags_dropped_stash_even_when_the_head_is_landed() {
+    let s = Sandbox::new("dropped-stash");
+    s.init_repo(true);
+    let wt = s.worktree();
+    fs::write(wt.join("base.txt"), "uncommitted work").unwrap();
+    s.scan();
+    assert_eq!(s.clean(&s.item(&wt), true)["cleaned"], 1);
+    assert!(s.history()[0]["evidence"]["stash"].is_string());
+    fs::write(s.repo.join("base.txt"), "more uncommitted work").unwrap();
+    s.git(&s.repo, &["stash", "push", "-m", "newer stash"]);
+    assert_eq!(audit(&s, 0, &[])["summary"]["counts"]["ok"], 1);
+    s.git(&s.repo, &["stash", "drop", "stash@{1}"]);
+    let report = audit(&s, 3, &[]);
+    assert_eq!(report["summary"]["counts"]["backup-missing"], 1);
+    assert_eq!(report["items"][0]["verdict"], "backup-missing");
+    audit_with_backup_noted_only(&s, "stash");
+}
+
+#[test]
+fn audit_flags_deleted_rescue_branch_even_when_head_is_reachable() {
+    let s = Sandbox::new("deleted-rescue");
+    s.init_repo(true);
+    let wt = s.worktree();
+    s.git(&wt, &["switch", "--detach"]);
+    let head = s.commit(&wt, "detached.txt");
+    s.scan();
+    let item = s.item(&wt);
+    let clean = s.json(&["clean", item["id"].as_str().unwrap(), "--yes", "--dangerously-include-protected"]);
+    assert_eq!(clean["cleaned"], 1, "{clean}");
+    let rows = s.history();
+    let rescue = rows[0]["evidence"]["rescue_branch"].as_str().unwrap();
+    s.remote_ref("saved-elsewhere", &head);
+    assert_eq!(audit(&s, 0, &[])["summary"]["counts"]["ok"], 1);
+    s.git(&s.repo, &["branch", "-D", rescue]);
+    assert_eq!(audit(&s, 3, &[])["items"][0]["verdict"], "backup-missing");
+    audit_with_backup_noted_only(&s, "rescue_branch");
+}
+
+fn audit_with_backup_noted_only(s: &Sandbox, field: &str) {
+    let mut row = s.history().remove(0);
+    row["evidence"].as_object_mut().unwrap().remove(field).unwrap();
+    fs::write(s.state.join("history.jsonl"), format!("{row}\n")).unwrap();
+    assert_eq!(audit(s, 3, &[])["items"][0]["verdict"], "backup-missing");
+}
+
+#[test]
+fn audit_accepts_work_landed_on_local_main_before_push() {
+    let s = Sandbox::new("landed-local-main");
+    s.init_repo(true);
+    let wt = s.worktree();
+    let head = s.commit(&wt, "local.txt");
+    s.git(&s.repo, &["merge", "--ff-only", "feature"]);
+    s.scan();
+    assert_eq!(s.clean(&s.item(&wt), false)["cleaned"], 1);
+    s.git(&s.repo, &["branch", "-d", "feature"]);
+    let row = &audit(&s, 0, &["--all"])["items"][0];
+    assert_eq!(row["evidence"]["head"], head);
+    assert_eq!(row["evidence"]["pushed"], false);
+    assert_eq!(row["verdict"], "ok");
+}
+
+#[test]
+fn audit_summary_omits_ok_rows_in_json_and_text_unless_all() {
+    let s = Sandbox::new("audit-summary");
+    let build = s.build(&s.dev.join("successful-clean"));
+    s.scan();
+    assert_eq!(s.clean(&s.item(&build), false)["cleaned"], 1);
+    let legacy = json!({"at": poo::util::now(), "path": s.dev.join("old-clean"), "bytes": 10});
+    let history = s.state.join("history.jsonl");
+    fs::write(&history, format!("{}{legacy}\n", fs::read_to_string(&history).unwrap())).unwrap();
+
+    let summary = audit(&s, 0, &[]);
+    assert_eq!(summary["items"].as_array().unwrap().len(), 1);
+    let full = audit(&s, 0, &["--all"]);
+    assert_eq!(summary["summary"], full["summary"]);
+    assert_eq!(summary["summary"]["counts"]["ok"], 1);
+    assert_eq!(summary["items"][0]["verdict"], "unverifiable");
+    assert_eq!(summary["runs"], json!([]));
+    assert_eq!(full["items"].as_array().unwrap().len(), 2);
+    assert_eq!(full["runs"].as_array().unwrap().len(), 1);
+    for (extra, shows_ok) in [(&[][..], false), (&["--all"][..], true)] {
+        let out = s.cmd().args(["audit", "--text"]).args(extra).output().unwrap();
+        assert!(out.status.success(), "{}", describe(&out));
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("old-clean"), "{text}");
+        assert_eq!(text.contains("successful-clean"), shows_ok, "{text}");
+        assert_eq!(text.contains("-cli.json"), shows_ok, "{text}");
+    }
 }
 
 #[test]
