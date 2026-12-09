@@ -77,14 +77,21 @@ fn ag_remove_ours(v: &mut Value, event: &str) {
 fn ag_add_ours(v: &mut Value, event: &str, command: String) -> Result<()> {
     let installed = ag_has_ours(v, event);
     let root = v.as_object_mut().ok_or_else(|| anyhow!("Antigravity's hooks.json is not a JSON object"))?;
-    if installed && !root.contains_key(AG_NAME) {
+    for handlers in root.values_mut().filter_map(|h| h.get_mut(event)?.as_array_mut()) {
+        for handler in handlers.iter_mut().filter(|h| is_ours(h)) {
+            if handler["command"] != command.as_str() {
+                handler["command"] = json!(command);
+            }
+        }
+    }
+    if installed {
         return Ok(());
     }
     let hook = root.entry(AG_NAME).or_insert_with(|| json!({})).as_object_mut()
         .ok_or_else(|| anyhow!("Antigravity's hooks.json has a `{}` entry poo did not write; rename it first", AG_NAME))?;
     let handlers = hook.entry(event).or_insert_with(|| json!([])).as_array_mut()
         .ok_or_else(|| anyhow!("Antigravity's hooks.json needs an array at `{}.{event}`", AG_NAME))?;
-    if !installed && !handlers.iter().any(is_ours) {
+    if !handlers.iter().any(is_ours) {
         handlers.push(json!({"type": "command", "command": command, "timeout": 10}));
     }
     hook.insert("enabled".into(), json!(true));

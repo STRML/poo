@@ -61,6 +61,34 @@ fn antigravity_install_preserves_other_stop_handlers() {
 }
 
 #[test]
+fn antigravity_reinstall_refreshes_existing_commands_in_place() {
+    let home = hook_home("refresh");
+    let file = home.join(".gemini/config/hooks.json");
+    let other = json!({"type": "command", "command": "other"});
+    let stale = json!({
+        "type": "command",
+        "command": "\"/old location/poo\" hook agent-done --agent agy",
+        "timeout": 47
+    });
+    let cmd = format!(
+        "\"{}\" hook agent-done --agent antigravity",
+        std::fs::canonicalize(env!("CARGO_BIN_EXE_poo")).unwrap().display()
+    );
+    for name in ["poo", "custom-name"] {
+        let mut settings = json!({});
+        settings[name] = json!({"enabled": true, "Stop": [other, stale, other]});
+        std::fs::write(&file, settings.to_string()).unwrap();
+
+        let out = poo(&home).args(["hooks", "install", "antigravity", "--yes"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        settings[name]["Stop"][1]["command"] = json!(cmd);
+        let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved, settings, "reinstall should update the existing handler in {name}");
+    }
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn antigravity_install_reenables_a_disabled_entry() {
     let home = hook_home("enable");
     let file = home.join(".gemini/config/hooks.json");
