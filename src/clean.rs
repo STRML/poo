@@ -889,6 +889,8 @@ struct WorktreeRecovery {
     stash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stash_message: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stash_verified: bool,
 }
 
 enum CleanFailure {
@@ -942,6 +944,7 @@ fn stash_worktree(
     };
 
     recovery.stash = oid.clone();
+    recovery.stash_verified = oid.is_some();
     if oid.is_none() {
         recovery.stash_message = Some(msg.clone());
     }

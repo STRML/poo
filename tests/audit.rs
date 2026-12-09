@@ -235,6 +235,30 @@ fn audit_marks_legacy_stash_evidence_without_oid_unverifiable() {
 }
 
 #[test]
+fn audit_does_not_trust_stash_oids_from_rows_without_verified_identity() {
+    let s = Sandbox::new("legacy-stash-oid");
+    s.init_repo(true);
+    let wt = s.worktree();
+    fs::write(wt.join("base.txt"), "uncommitted work").unwrap();
+    s.scan();
+    assert_eq!(s.clean(&s.item(&wt), true)["cleaned"], 1);
+    let mut row = s.history().remove(0);
+    assert!(row["evidence"]["stash"].is_string(), "{row}");
+    row["evidence"].as_object_mut().unwrap().remove("stash_verified");
+    fs::write(s.state.join("history.jsonl"), format!("{row}\n")).unwrap();
+    assert_eq!(audit(&s, 0, &["--all"])["items"][0]["verdict"], "unverifiable");
+}
+
+#[test]
+fn unverifiable_backup_still_reports_a_lost_head() {
+    let s = checked_worktree("lost-with-legacy-stash", false, false);
+    let mut row = s.history().remove(0);
+    row["evidence"]["stash_message"] = json!("poo: legacy label");
+    fs::write(s.state.join("history.jsonl"), format!("{row}\n")).unwrap();
+    assert_eq!(audit(&s, 3, &[])["items"][0]["verdict"], "LOST");
+}
+
+#[test]
 fn audit_fails_loudly_on_malformed_history_and_keeps_valid_rows() {
     let s = Sandbox::new("malformed-history");
     let history = s.state.join("history.jsonl");
