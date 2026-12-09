@@ -366,11 +366,16 @@ pub fn agent_done(agent: &str, cwd: Option<String>, detached: bool) -> Result<()
         &ScanOptions { roots: Some(vec![wt.clone()]), no_providers: true, roots_only: true, full: false, on_progress: None },
     );
     let prefix = format!("{}/", wt.to_string_lossy());
+    let checkout = wt.to_string_lossy();
     let items: Vec<_> = report
         .items
         .iter()
-        .filter(|i| i.path.starts_with(&prefix) || (i.path == wt.to_string_lossy() && i.action.kind == ActionKind::WorktreeRemove))
+        .filter(|i| i.path.starts_with(&prefix) || (i.path == checkout && i.action.kind == ActionKind::WorktreeRemove))
         .filter(|i| {
+            if let Some(risk) = i.risks.iter().find(|r| r.tag == "unpushed") {
+                log(&format!("{} {}: {}; left alone", agent, tilde(Path::new(&i.path)), risk.message));
+                return false;
+            }
             if i.action.kind == ActionKind::WorktreeRemove {
                 ctx.cfg.hooks.remove_landed_worktrees && landed && !i.risks.iter().any(|r| r.tag == "dirty")
             } else {
@@ -392,6 +397,11 @@ pub fn agent_done(agent: &str, cwd: Option<String>, detached: bool) -> Result<()
         })?;
     if let Some(message) = &res.snapshot_warning {
         log(&format!("{} {}: {}", agent, tilde(&wt), message));
+    }
+    for result in res.results.iter().filter(|r| r.path == checkout) {
+        if let Some(reason) = &result.reason {
+            log(&format!("{} {}: {}", agent, tilde(&wt), reason));
+        }
     }
     let label = wt.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     log(&format!("{} {}: freed {} ({} cleaned, {} skipped)", agent, tilde(&wt), bytes(res.freed_bytes), res.cleaned, res.skipped));

@@ -1,0 +1,136 @@
+#![cfg(unix)]
+
+mod audit_support;
+
+#[test]
+fn hook_fails_closed_when_snapshot_is_blocked() {
+    let s = audit_support::Sandbox::new("hook-unwritable");
+    let wt = hook_worktree(&s);
+    let build = s.build(&wt);
+    std::fs::write(s.state.join("runs"), "blocked").unwrap();
+    let out = done_hook(&s, &wt).output().unwrap();
+    assert!(out.status.success(), "{}", audit_support::describe(&out));
+    assert!(build.exists() && wt.exists());
+    assert!(s.history().is_empty());
+    let log = std::fs::read_to_string(s.state.join("hooks.log")).unwrap();
+    assert!(log.contains("snapshot unwritable"), "{log}");
+}
+
+#[test]
+fn hook_excludes_unpushed_worktree_if_commit_arrives_after_landed_check() {
+    let s = audit_support::Sandbox::new("hook-scan-race");
+    let wt = hook_worktree(&s);
+    let counter = s.root.join("merge-base-count");
+    install_hook_script(&s.root.join("bin/git"), r#"#!/bin/sh
+case "$*" in
+  *"merge-base --is-ancestor"*)
+    /usr/bin/git "$@" || exit $?
+    if [ ! -f "$POO_TEST_COUNTER" ]; then
+      touch "$POO_TEST_COUNTER"
+    elif [ ! -f "$POO_TEST_WORKTREE/late.txt" ]; then
+      /bin/sh "$POO_TEST_COMMIT"
+    fi
+    exit $?
+    ;;
+esac
+exec /usr/bin/git "$@"
+"#);
+    let out = done_hook(&s, &wt)
+        .env("POO_TEST_COUNTER", counter)
+        .output().unwrap();
+    assert!(out.status.success(), "{}", audit_support::describe(&out));
+    assert!(wt.join("late.txt").exists());
+    assert_eq!(s.git(&wt, &["log", "-1", "--format=%s"]), "late commit");
+    let log = std::fs::read_to_string(s.state.join("hooks.log")).unwrap();
+    assert!(log.contains("1 commits on no remote"), "{log}");
+    assert!(s.history().is_empty());
+}
+
+#[test]
+fn hook_refuses_unpushed_worktree_if_commit_arrives_during_clean() {
+    hook_with_commit_during_clean("hook-clean-race", None, "1 commits on no remote");
+}
+
+#[test]
+fn hook_refuses_worktree_when_clean_time_remote_check_fails() {
+    let git = r#"#!/bin/sh
+if [ -f "$POO_TEST_WORKTREE/late.txt" ]; then
+  for arg do
+    [ "$arg" != --remotes ] || exit 128
+  done
+fi
+exec /usr/bin/git "$@"
+"#;
+    hook_with_commit_during_clean("hook-clean-git-failure", Some(git), "could not verify");
+}
+
+fn hook_with_commit_during_clean(name: &str, git: Option<&str>, reason: &str) {
+    let s = audit_support::Sandbox::new(name);
+    let wt = hook_worktree(&s);
+    if let Some(git) = git {
+        install_hook_script(&s.root.join("bin/git"), git);
+    }
+    let scratch = wt.join("hook-cache");
+    std::fs::create_dir(&scratch).unwrap();
+    std::fs::write(scratch.join("blob"), vec![0; 8192]).unwrap();
+    let mods = s.root.join("poo/config/mods");
+    std::fs::create_dir_all(&mods).unwrap();
+    std::fs::write(mods.join("hook-fixture.toml"), r#"
+[[rule]]
+id = "fixture.hook.cache"
+name = "Hook cache"
+bucket = "caches"
+kind = "artifact"
+names = ["hook-cache"]
+cost = "none"
+clean_command = ["commit-and-clean", "{path}"]
+"#).unwrap();
+    install_hook_script(&s.root.join("bin/commit-and-clean"), r#"#!/bin/sh
+/bin/sh "$POO_TEST_COMMIT" && rm -r -- "$1"
+"#);
+    let out = done_hook(&s, &wt).output().unwrap();
+    assert!(out.status.success(), "{}", audit_support::describe(&out));
+    assert!(!scratch.exists());
+    assert!(wt.join("late.txt").exists());
+    assert_eq!(s.git(&wt, &["log", "-1", "--format=%s"]), "late commit");
+    let log = std::fs::read_to_string(s.state.join("hooks.log")).unwrap();
+    assert!(log.contains(reason), "{log}");
+    let runs = s.snapshots();
+    assert_eq!(runs[0].1["items"][1]["outcome"], "refused");
+}
+
+fn hook_worktree(s: &audit_support::Sandbox) -> std::path::PathBuf {
+    s.init_repo(true);
+    let config = s.root.join("poo/config/config.toml");
+    let cfg = std::fs::read_to_string(&config).unwrap()
+        .replace("[hooks]", "[hooks]\nremove_landed_worktrees = true");
+    std::fs::write(config, cfg).unwrap();
+    std::fs::write(s.repo.join(".gitignore"), "hook-cache/\nnode_modules/\n").unwrap();
+    std::fs::write(s.repo.join("package.json"), "{}").unwrap();
+    s.git(&s.repo, &["add", "--", ".gitignore", "package.json"]);
+    s.git(&s.repo, &["commit", "-qm", "hook fixture"]);
+    s.remote_ref("main", "HEAD");
+    let wt = s.worktree();
+    install_hook_script(&s.root.join("bin/late-commit"), r#"#!/bin/sh
+set -e
+cd "$POO_TEST_WORKTREE"
+echo late > late.txt
+/usr/bin/git add -- late.txt
+/usr/bin/git -c user.name=poo -c user.email=poo@example.invalid -c commit.gpgsign=false commit -qm "late commit"
+"#);
+    wt
+}
+
+fn done_hook(s: &audit_support::Sandbox, wt: &std::path::Path) -> std::process::Command {
+    let mut cmd = s.cmd();
+    cmd.args(["hook", "agent-done", "--agent", "claude", "--cwd", wt.to_str().unwrap(), "--detached"])
+        .env("POO_TEST_WORKTREE", wt)
+        .env("POO_TEST_COMMIT", s.root.join("bin/late-commit"));
+    cmd
+}
+
+fn install_hook_script(path: &std::path::Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}

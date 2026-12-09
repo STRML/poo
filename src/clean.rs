@@ -805,12 +805,13 @@ fn worktree_admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &
         }
         warnings.push(format!("agent-active: {}", e));
     }
-    if mode < RiskLevel::Force {
+    let hook = opts.actor.starts_with("hook:");
+    if mode < RiskLevel::Force || hook {
         let repo = item.repo.as_deref().map(Path::new).ok_or("worktree has no repo")?;
         let checkout = live.get_or_init(|| LiveCheckout::read(item)).as_ref()
             .ok_or("could not verify that the worktree's commits are on a remote (could not read HEAD)")?;
         if let Some(reason) = git::unpushed_reason(repo, &checkout.head, &checkout.landing) {
-            return Err(format!("{reason} (needs --include-in-use)"));
+            return Err(if hook { reason } else { format!("{reason} (needs --include-in-use)") });
         }
     }
     let hot_secs = opts.hot_minutes as i64 * 60;
