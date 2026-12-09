@@ -11172,6 +11172,7 @@
       }
     },
     "Bigger ignored files are usually build output or data that can be regenerated.": {
+      "extractionState": "stale",
       "localizations": {
         "de": {
           "stringUnit": {
@@ -11231,6 +11232,70 @@
           "stringUnit": {
             "state": "translated",
             "value": "較大的忽略檔案通常是建置輸出或可重新產生的資料。"
+          }
+        }
+      }
+    },
+    "Bigger ignored files count as data, below.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Größere ignorierte Dateien zählen unten als Daten."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Los archivos ignorados más grandes cuentan como datos, abajo."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les fichiers ignorés plus volumineux comptent comme des données, ci-dessous."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I file ignorati più grandi contano come dati, qui sotto."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "それより大きい無視ファイルは、下のデータとして扱われます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "더 큰 무시된 파일은 아래에서 데이터로 취급됩니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Arquivos ignorados maiores contam como dados, abaixo."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Более крупные игнорируемые файлы считаются данными, см. ниже."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更大的被忽略文件按数据处理，见下方。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更大的被忽略檔案會當作資料處理，見下方。"
           }
         }
       }
@@ -16289,6 +16354,70 @@
           "stringUnit": {
             "state": "translated",
             "value": "拷貝並打開 GitHub"
+          }
+        }
+      }
+    },
+    "Copy ignored data no rule explains before removing a worktree": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ignorierte Daten, die keine Regel erklärt, vor dem Entfernen eines Worktrees kopieren"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copiar los datos ignorados que ninguna regla explica antes de eliminar un worktree"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copier les données ignorées qu’aucune règle n’explique avant de supprimer un worktree"
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copia i dati ignorati che nessuna regola spiega prima di rimuovere un worktree"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ワークツリーを削除する前に、どのルールにも当てはまらない無視データをコピーする"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "워크트리를 제거하기 전에 어떤 규칙으로도 설명되지 않는 무시된 데이터를 복사"
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copiar dados ignorados que nenhuma regra explica antes de remover um worktree"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Копировать игнорируемые данные, которые не объясняет ни одно правило, перед удалением worktree"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除 worktree 前，复制没有规则能解释的被忽略数据"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "移除 worktree 前，複製沒有規則能解釋的被忽略資料"
           }
         }
       }
@@ -37941,6 +38070,70 @@
           "stringUnit": {
             "state": "translated",
             "value": "重新執行設定…"
+          }
+        }
+      }
+    },
+    "Run output, notes and saves git ignores; off, they go with the worktree. On, a worktree with more than %@ of them stays until you remove it yourself.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Laufausgaben, Notizen und Spielstände, die git ignoriert; aus: Sie verschwinden mit dem Worktree. An: Ein Worktree mit mehr als %@ davon bleibt, bis du ihn selbst entfernst."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salidas de ejecución, notas y partidas guardadas que git ignora; desactivado, se van con el worktree. Activado, un worktree con más de %@ de ellos se queda hasta que lo elimines tú."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sorties d’exécution, notes et sauvegardes que git ignore ; désactivé, elles partent avec le worktree. Activé, un worktree qui en contient plus de %@ reste jusqu’à ce que vous le supprimiez vous-même."
+          }
+        },
+        "it": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Output delle esecuzioni, note e salvataggi che git ignora; disattivato, se ne vanno con il worktree. Attivato, un worktree con più di %@ di questi resta finché non lo rimuovi tu."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "git が無視する実行結果、メモ、セーブデータ。オフにするとワークツリーと一緒に消えます。オンにすると、それが %@ を超えるワークツリーは自分で削除するまで残ります。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "git이 무시하는 실행 결과, 메모, 저장 파일입니다. 끄면 워크트리와 함께 사라집니다. 켜면 이런 파일이 %@보다 많은 워크트리는 직접 제거할 때까지 남습니다."
+          }
+        },
+        "pt-BR": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saídas de execução, notas e saves que o git ignora; desligado, eles vão junto com o worktree. Ligado, um worktree com mais de %@ deles fica até você removê-lo."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Результаты запусков, заметки и сохранения, которые игнорирует git; если выключено, они удаляются вместе с worktree. Если включено, worktree, где их больше %@, остаётся, пока вы не удалите его сами."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "git 忽略的运行输出、笔记和存档；关闭时它们随 worktree 一起删除。开启时，这类文件超过 %@ 的 worktree 会保留，直到你自己移除。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "git 忽略的執行輸出、筆記和存檔；關閉時它們會隨 worktree 一起刪除。開啟時，這類檔案超過 %@ 的 worktree 會保留，直到你自己移除。"
           }
         }
       }

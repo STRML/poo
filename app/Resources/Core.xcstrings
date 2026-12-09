@@ -1041,67 +1041,67 @@
         }
       }
     },
-    "Everything nothing is using right now: old or orphaned builds, landed worktrees, and builds of checkouts you moved on from. No data is touched; you rebuild only if you go back.": {
+    "Everything nothing is using right now: old or orphaned builds, landed worktrees, and builds of checkouts you moved on from. Removing a worktree also erases what git ignores in it (backup.ignored_data backs up what no rule explains); you rebuild only if you go back.": {
       "extractionState": "manual",
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Alles, was gerade nichts nutzt: alte oder verwaiste Builds, übernommene Worktrees und Builds von Checkouts, an denen du nicht mehr arbeitest. Daten bleiben unberührt; neu bauen musst du nur, wenn du zurückkehrst."
+            "value": "Alles, was gerade nichts nutzt: alte oder verwaiste Builds, übernommene Worktrees und Builds von Checkouts, an denen du nicht mehr arbeitest. Wird ein Worktree entfernt, verschwindet auch, was git darin ignoriert (backup.ignored_data sichert, was keine Regel erklärt); neu bauen musst du nur, wenn du zurückkehrst."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Todo lo que nada está usando ahora mismo: compilaciones antiguas o huérfanas, worktrees integrados y compilaciones de checkouts que ya dejaste. No se toca ningún dato; solo recompilas si vuelves."
+            "value": "Todo lo que nada está usando ahora mismo: compilaciones antiguas o huérfanas, worktrees integrados y compilaciones de checkouts que ya dejaste. Al eliminar un worktree también se borra lo que git ignora en él (backup.ignored_data respalda lo que ninguna regla explica); solo recompilas si vuelves."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tout ce que rien n’utilise en ce moment : compilations anciennes ou orphelines, worktrees fusionnés et compilations de checkouts que vous avez laissés. Aucune donnée n’est touchée ; vous ne recompilez que si vous y revenez."
+            "value": "Tout ce que rien n’utilise en ce moment : compilations anciennes ou orphelines, worktrees fusionnés et compilations de checkouts que vous avez laissés. Supprimer un worktree efface aussi ce que git y ignore (backup.ignored_data sauvegarde ce qu’aucune règle n’explique) ; vous ne recompilez que si vous y revenez."
           }
         },
         "it": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tutto ciò che al momento nulla sta usando: build vecchie o orfane, worktree integrati e build di checkout che hai lasciato. Nessun dato viene toccato; ricompili solo se ci torni."
+            "value": "Tutto ciò che al momento nulla sta usando: build vecchie o orfane, worktree integrati e build di checkout che hai lasciato. Rimuovere un worktree cancella anche ciò che git vi ignora (backup.ignored_data salva ciò che nessuna regola spiega); ricompili solo se ci torni."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "今は何も使っていないものすべてです：古いビルドや孤立したビルド、マージ済みのワークツリー、離れたチェックアウトのビルド。データには触れません。戻るときだけ再ビルドが必要です。"
+            "value": "今は何も使っていないものすべてです：古いビルドや孤立したビルド、マージ済みのワークツリー、離れたチェックアウトのビルド。ワークツリーを削除すると、その中で git が無視しているものも消えます（どのルールにも当てはまらないものは backup.ignored_data でバックアップできます）。戻るときだけ再ビルドが必要です。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "지금 아무것도 사용하지 않는 모든 항목입니다: 오래되었거나 고아 상태인 빌드, 병합된 워크트리, 더 이상 작업하지 않는 체크아웃의 빌드. 데이터는 건드리지 않으며, 다시 돌아갈 때만 다시 빌드하면 됩니다."
+            "value": "지금 아무것도 사용하지 않는 모든 항목입니다: 오래되었거나 고아 상태인 빌드, 병합된 워크트리, 더 이상 작업하지 않는 체크아웃의 빌드. 워크트리를 제거하면 그 안에서 git이 무시하는 것도 함께 지워집니다(어떤 규칙으로도 설명되지 않는 것은 backup.ignored_data가 백업합니다). 다시 돌아갈 때만 다시 빌드하면 됩니다."
           }
         },
         "pt-BR": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tudo o que nada está usando agora: builds antigos ou órfãos, worktrees já integrados e builds de checkouts que você deixou para trás. Nenhum dado é tocado; você só recompila se voltar."
+            "value": "Tudo o que nada está usando agora: builds antigos ou órfãos, worktrees já integrados e builds de checkouts que você deixou para trás. Remover um worktree também apaga o que o git ignora nele (backup.ignored_data faz backup do que nenhuma regra explica); você só recompila se voltar."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Всё, что сейчас ничто не использует: старые или осиротевшие сборки, worktree с влитой работой и сборки копий, с которыми вы закончили. Данные не затрагиваются; пересобирать придётся, только если вернётесь."
+            "value": "Всё, что сейчас ничто не использует: старые или осиротевшие сборки, worktree с влитой работой и сборки копий, с которыми вы закончили. Удаление worktree стирает и то, что git в нём игнорирует (backup.ignored_data сохраняет то, что не объясняет ни одно правило); пересобирать придётся, только если вернётесь."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "当前没有任何东西在使用的内容：旧的或孤立的构建产物、已合入的 worktree，以及你已不再使用的检出中的构建产物。不会动任何数据；只有回头再用时才需要重新构建。"
+            "value": "当前没有任何东西在使用的内容：旧的或孤立的构建产物、已合入的 worktree，以及你已不再使用的检出中的构建产物。移除 worktree 也会删除其中被 git 忽略的内容（backup.ignored_data 会备份没有规则能解释的部分）；只有回头再用时才需要重新构建。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "目前沒有東西在使用的項目：舊的或孤立的建置、已合併的 worktree，以及你已不再使用之 checkout 的建置。不會動到任何資料；只有回頭再用時才需要重新建置。"
+            "value": "目前沒有東西在使用的項目：舊的或孤立的建置、已合併的 worktree，以及你已不再使用之 checkout 的建置。移除 worktree 也會刪除其中被 git 忽略的內容（backup.ignored_data 會備份沒有規則能解釋的部分）；只有回頭再用時才需要重新建置。"
           }
         }
       }

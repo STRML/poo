@@ -69,7 +69,10 @@ jobs:
       - run: swift build --package-path app
       - run: swift test --package-path app
       - name: every UI string is in the catalog, translated, with its placeholders
-        run: scripts/sync-strings.sh && git diff --exit-code app/Resources/Localizable.xcstrings
+        run: |
+          cp app/Resources/Localizable.xcstrings "$RUNNER_TEMP/before.xcstrings"
+          scripts/sync-strings.sh
+          python3 -c 'import json,sys; a,b=(json.load(open(p)) for p in sys.argv[1:]); sys.exit(0 if a==b else "the catalog is out of sync with the code: run scripts/sync-strings.sh and translate the new entries")' "$RUNNER_TEMP/before.xcstrings" app/Resources/Localizable.xcstrings
       - name: release scripts parse
         run: for f in scripts/*.sh; do bash -n "$f"; done && sh -n install.sh
 

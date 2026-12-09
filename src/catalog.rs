@@ -146,6 +146,12 @@ pub struct Rule {
 }
 
 impl Rule {
+    /// Whether an artifact rule could match a folder of this name (the cheap first test of
+    /// `matches_artifact`; the folder and its parent need no reading for it).
+    pub fn artifact_name_matches(&self, name: &str) -> bool {
+        self.kind == RuleKind::Artifact && self.names.matches(name)
+    }
+
     /// Whether a directory found while walking matches this artifact rule.
     pub fn matches_artifact(&self, name: &str, path: &Path, parent: &[String], children: &[String]) -> bool {
         if self.kind != RuleKind::Artifact || !self.names.matches(name) {

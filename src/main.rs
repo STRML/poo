@@ -585,6 +585,9 @@ enum BackupsCmd {
     /// Copy a file backup back into its folder (never overwrites).
     Restore {
         id: String,
+        /// Copy into this folder instead (the worktree recreated elsewhere, say).
+        #[arg(long, value_name = "DIR")]
+        to: Option<std::path::PathBuf>,
         #[arg(long, short)]
         yes: bool,
     },
@@ -2386,7 +2389,7 @@ fn backups_cmd(ctx: &Ctx, out: &Out, cmd: BackupsCmd) -> R {
             if out.json {
                 emit(out, &json!({"backups": list, "total_bytes": total, "dir": backup::dir(), "budget_bytes": ctx.cfg.backup.max_backup_bytes, "auto_prune_days": ctx.cfg.backup.auto_prune_days}));
             } else if list.is_empty() {
-                println!("No backups. poo saves small ignored files, stashes and rescue branches here before removing worktrees.");
+                println!("No backups. poo saves ignored config files and data, stashes and rescue branches here before removing worktrees.");
             } else {
                 render::backups(&list, total, &ctx.cfg.backup);
             }
@@ -2419,15 +2422,15 @@ fn backups_cmd(ctx: &Ctx, out: &Out, cmd: BackupsCmd) -> R {
             }
             Ok(())
         }
-        BackupsCmd::Restore { id, yes } => {
+        BackupsCmd::Restore { id, to, yes } => {
             // An unknown id fails before asking for --yes.
             if !backup::list().iter().any(|b| b.id == id) {
                 return Err(CliError::new("not_found", 3, format!("no backup `{}`", id)).hint("ids come from `poo backups`"));
             }
             if !yes && !is_tty(0) {
-                return Err(CliError::new("needs_approval", 5, "restoring writes files into the original folder").hint("pass --yes"));
+                return Err(CliError::new("needs_approval", 5, "restoring writes files into the original folder (or --to)").hint("pass --yes"));
             }
-            let (msg, n) = backup::restore(&id)?;
+            let (msg, n) = backup::restore(&id, to.as_deref())?;
             if out.json {
                 emit(out, &json!({"ok": true, "message": msg, "files": n}));
             } else {

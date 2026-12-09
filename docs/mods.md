@@ -175,10 +175,19 @@ first (review), kept (protected).
 ## Backups
 
 Before removing a worktree poo copies small ignored files (`.env`, `Local.xcconfig`) into a
-dated folder (`~/.local/state/poo/backups/2026-11-15/194407-<name>`), stashes uncommitted
-work when you chose `--include-in-use`, and saves detached commits to a `poo/` branch.
-Every one is recorded: `poo backups` lists them, `poo backups restore <id>` copies files
-back, `poo backups prune <id>|--older-than 30d` removes them. File backups have a budget
+dated folder (`~/.local/state/poo/backups/2026-11-15/194407-<name>`). Other ignored content
+goes with the worktree. With `backup.ignored_data = true` (off by default) poo also copies
+ignored folders and ignored files no artifact rule calls build output (run output, notes,
+saves, and what checkouts inside ignored folders ignore); with `backup.config_files` on, the
+small top-level files are the config backup's, otherwise they count here too. Together they
+must fit in `backup.max_total_bytes` (50 MB), and a worktree holding more, or holding an
+ignored folder poo cannot read, stays (risk `ignored-data`) until
+`--dangerously-include-protected` erases it, so give recurring tool or scratch folders a rule
+in your mod. It also stashes uncommitted work when you chose `--include-in-use`, and saves
+detached commits to a `poo/` branch. Every one is recorded: `poo backups` lists them,
+`poo backups restore <id>` copies files back into the worktree (never overwriting); once the
+worktree is gone, recreate it and pass `--to <folder>`, or copy them from the backup folder
+`poo backups` shows. `poo backups prune <id>|--older-than 30d` removes them. File backups have a budget
 (`backup.max_backup_bytes`, 2 GB) and an age limit (`backup.auto_prune_days`, 90); stashes
 and branches stay until you prune them unless `backup.auto_prune_git = true`.
 `backup.use_trash = true` moves deleted folders to the Trash instead.
