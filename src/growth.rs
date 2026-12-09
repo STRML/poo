@@ -271,7 +271,7 @@ pub fn parse_since(s: &str) -> Option<i64> {
         "w" => 7 * DAY,
         _ => return None,
     };
-    (n > 0).then_some(n * mult)
+    n.checked_mul(mult).filter(|_| n > 0)
 }
 
 #[cfg(test)]

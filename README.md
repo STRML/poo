@@ -133,6 +133,7 @@ Schedules and the low-disk guard stop at `idle` by default. Nothing automatic ev
   The one exception is a root you added on an external drive (`poo roots add
   /Volumes/SSD/dev`): build output and dependencies inside it clean as they do in home.
 - Every clean is logged (`poo history`).
+- Run `poo audit` to check past cleans for lost commits, rebuilt files, and interrupted runs. [Audit guide](docs/audit.md)
 - No account. Error reports are off unless you turn them on, and never include paths or names.
 
 ## Routine cleanups
