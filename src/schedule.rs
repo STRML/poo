@@ -425,23 +425,25 @@ impl RunLock {
         }
         let holder = Holder { pid: std::process::id(), actor: actor.to_string(), since: now(), snapshot: None };
         let lock = RunLock { file, holder };
-        lock.write_holder(&lock.holder);
+        let _ = lock.write_holder(&lock.holder);
         Some(lock)
     }
 
-    pub(crate) fn set_snapshot(&self, name: &str) {
+    pub(crate) fn set_snapshot(&self, name: &str) -> std::io::Result<()> {
         let holder = Holder { snapshot: Some(name.to_string()), ..self.holder.clone() };
-        self.write_holder(&holder);
+        self.write_holder(&holder)
     }
 
-    fn write_holder(&self, holder: &Holder) {
+    fn write_holder(&self, holder: &Holder) -> std::io::Result<()> {
         use std::io::Seek;
         let mut file = &self.file;
-        if let Ok(note) = serde_json::to_vec(holder) {
-            if file.set_len(0).is_ok() && file.rewind().is_ok() {
-                let _ = file.write_all(&note);
-            }
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("run.lock is not a regular file"));
         }
+        let note = serde_json::to_vec(holder)?;
+        file.set_len(0)?;
+        file.rewind()?;
+        file.write_all(&note)
     }
 
     /// Waits up to `timeout` for the lock, calling `waiting` with the holder about once a
@@ -532,8 +534,8 @@ pub fn busy_message() -> String {
 pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
     let dry_run = dry_run || crate::clean::read_only();
     let disk = crate::fsutil::disk_info(&crate::util::home());
-    if let Some(b) = &s.when_free_below {
-        let threshold = parse_amount(b, disk.total)?;
+    let threshold = s.when_free_below.as_deref().map(|b| parse_amount(b, disk.total)).transpose()?;
+    if let Some((b, threshold)) = s.when_free_below.as_deref().zip(threshold) {
         if disk.free >= threshold {
             return Ok(RunRecord {
                 at: now(),
@@ -570,8 +572,7 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
     // to the cap is a disk about to fill, and builds failing for lack of space cost more than
     // rebuilding caches. Then the plan goes on, least regret first, as far as it allows.
     let mut escalated = false;
-    if let (Some(below), true) = (&s.when_free_below, cap.rank() < Tier::Warm.rank()) {
-        let threshold = parse_amount(below, disk.total)?;
+    if let Some(threshold) = threshold.filter(|_| cap.rank() < Tier::Warm.rank()) {
         if report.disk.free + plan.bytes < threshold {
             let wider = crate::ops::make_plan(ctx, &report, &s.plan, target, &filter, adm(Tier::Warm))?;
             if wider.bytes > plan.bytes {
@@ -597,7 +598,8 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
     let context = clean::RunContext {
         plan: Some(&s.plan),
         lock: Some(&lock),
-        allow_snapshot_failure: s.plan == "emergency",
+        allow_snapshot_failure: threshold.is_some_and(|limit| report.disk.free < limit)
+            && s.plan == "emergency",
     };
     let res = match clean::clean_recorded(&plan.items, &ctx.cat, &opts, None, context) {
         Ok(result) => result,

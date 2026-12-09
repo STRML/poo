@@ -190,6 +190,59 @@ fn conditional_non_emergency_schedule_fails_closed_when_snapshot_is_blocked() {
 }
 
 #[test]
+fn routine_emergency_plan_requires_a_receipt() {
+    let s = Sandbox::new("routine-emergency");
+    let config = s.root.join("poo/config/config.toml");
+    let mut cfg = fs::read_to_string(&config).unwrap();
+    cfg.push_str("\n[[schedule]]\nid = \"routine\"\nplan = \"emergency\"\nevery = \"1d\"\ntarget_free = \"100%\"\nnotify = false\n");
+    fs::write(config, cfg).unwrap();
+    let cache = observed_cleanup(&s, None);
+    s.scan();
+    fs::write(s.state.join("runs"), "blocked").unwrap();
+    let record = s.json(&["schedule", "run", "routine"]);
+    assert_eq!(record["status"], "error", "{record}");
+    assert!(cache.exists());
+    assert!(s.history().is_empty());
+}
+
+#[test]
+fn unusable_lock_note_prevents_unattended_cleanup() {
+    let s = Sandbox::new("lock-note");
+    let cache = observed_cleanup(&s, None);
+    s.scan();
+    std::os::unix::fs::symlink("/dev/null", s.state.join("run.lock")).unwrap();
+    let out = s.cmd()
+        .args(["schedule", "run", "nightly", "--json"])
+        .env("POO_TEST_AUDIT", env!("CARGO_BIN_EXE_poo"))
+        .output().unwrap();
+    assert!(out.status.success(), "{}", describe(&out));
+    let record = output_json(&out);
+    assert_eq!(record["status"], "error", "{record}");
+    assert!(record["message"].as_str().unwrap().contains("lock note"), "{record}");
+    assert!(cache.exists());
+    assert!(!s.state.join("runs").exists());
+}
+
+#[test]
+fn history_append_failure_warns_and_leaves_a_snapshot_note() {
+    let s = Sandbox::new("blocked-history");
+    let cache = s.build(&s.dev.join("app"));
+    s.scan();
+    let item = s.item(&cache);
+    fs::create_dir(s.state.join("history.jsonl")).unwrap();
+    let out = s.cmd()
+        .args(["clean", item["id"].as_str().unwrap(), "--yes", "--json"])
+        .output().unwrap();
+    assert!(out.status.success(), "{}", describe(&out));
+    assert_eq!(output_json(&out)["cleaned"], 1);
+    assert!(!cache.exists());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("could not append clean history"), "{}", describe(&out));
+    let runs = s.snapshots();
+    assert_eq!(runs[0].1["items"][0]["outcome"], "cleaned");
+    assert!(runs[0].1["items"][0]["note"].as_str().unwrap().contains("could not append clean history"));
+}
+
+#[test]
 fn clean_records_two_thousand_items_without_per_item_snapshot_rewrites() {
     let s = Sandbox::new("large-run");
     let observed = observed_cleanup(&s, None);

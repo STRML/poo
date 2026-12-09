@@ -24,6 +24,30 @@ pub fn git(dir: &Path, args: &[&str], timeout: u64) -> Option<String> {
     run_capture(&cmd, timeout)
 }
 
+pub(crate) struct StashEntry {
+    pub selector: String,
+    pub oid: String,
+    pub message: Option<String>,
+}
+
+pub(crate) fn stash_entries(repo: &Path) -> Option<Vec<StashEntry>> {
+    let output = git(repo, &["stash", "list", "--format=%gd%x00%H%x00%gs"], 5)?;
+    output.lines().map(|line| {
+        let (selector, entry) = line.split_once('\0')?;
+        let (oid, subject) = entry.split_once('\0')?;
+        let message = subject.strip_prefix("On ").and_then(|s| s.split_once(": "))
+            .map(|(_, message)| message.to_string());
+        Some(StashEntry { selector: selector.to_string(), oid: oid.to_string(), message })
+    }).collect()
+}
+
+pub(crate) fn stash_by_message(repo: &Path, message: &str) -> Option<StashEntry> {
+    let mut matches = stash_entries(repo)?.into_iter()
+        .filter(|entry| entry.message.as_deref() == Some(message));
+    let entry = matches.next()?;
+    matches.next().is_none().then_some(entry)
+}
+
 pub fn worktrees(repo: &Path) -> Vec<WorktreeInfo> {
     let Some(out) = git(repo, &["worktree", "list", "--porcelain"], 10) else { return vec![] };
     let mut list = vec![];
@@ -379,57 +403,101 @@ pub fn landed(repo: &Path, head: &str, default: &str, branch: Option<&str>) -> O
 /// `landed` against default branch refs already resolved (`default_targets`), so a scan
 /// asks once per repository rather than once per worktree.
 pub fn landed_on(repo: &Path, head: &str, targets: &[String], branch: Option<&str>) -> Option<Landed> {
+    match check_landing(repo, head, targets, branch) {
+        Some(LandingCheck::Evidence(landed)) => Some(landed),
+        _ => None,
+    }
+}
+
+enum LandingCheck {
+    Evidence(Landed),
+    Unlanded,
+}
+
+fn check_landing(repo: &Path, head: &str, targets: &[String], branch: Option<&str>) -> Option<LandingCheck> {
     if targets.iter().any(|t| succeeds(repo, &["merge-base", "--is-ancestor", head, t])) {
-        return Some(Landed::Ancestor);
+        return Some(LandingCheck::Evidence(Landed::Ancestor));
     }
     let target = targets.first()?;
     // Commits only on this branch. Huge counts mean an unrelated or very old base: skip
     // the content checks rather than make git chew on them.
     let ahead: u64 = git(repo, &["rev-list", "--count", &format!("{}..{}", target, head)], 10)?.trim().parse().ok()?;
-    if ahead > 0 && ahead <= 500 {
-        let merged_tree = git(repo, &["merge-tree", "--write-tree", target, head], 20).and_then(|o| o.lines().next().map(|l| l.trim().to_string()));
-        let main_tree = git(repo, &["rev-parse", &format!("{}^{{tree}}", target)], 5).map(|o| o.trim().to_string());
-        if merged_tree.is_some() && merged_tree == main_tree {
-            return Some(Landed::Tree);
+    if ahead == 0 {
+        return Some(LandingCheck::Evidence(Landed::Ancestor));
+    }
+    let mut checked = false;
+    if ahead <= 500 {
+        let merge = crate::util::run_capture_with_status(
+            &["git", "--no-optional-locks", "-C", repo.to_str()?, "merge-tree", "--write-tree", target, head],
+            20,
+        );
+        let main_tree = git(repo, &["rev-parse", &format!("{target}^{{tree}}")], 5);
+        if let Some((_, output)) = merge.as_ref().filter(|(s, _)| s.success()) {
+            let out = String::from_utf8_lossy(output);
+            if out.lines().next().zip(main_tree.as_deref()).is_some_and(|(merged, main)| merged.trim() == main.trim()) {
+                return Some(LandingCheck::Evidence(Landed::Tree));
+            }
         }
         if let Some(out) = git(repo, &["cherry", target, head], 20) {
-            let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
-            if !lines.is_empty() && lines.iter().all(|l| l.starts_with('-')) {
-                return Some(Landed::Patch);
+            let mut lines = out.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
+            if lines.peek().is_some() && lines.all(|l| l.starts_with('-')) {
+                return Some(LandingCheck::Evidence(Landed::Patch));
+            }
+            // Exit 1 is Git's answer for a merge conflict. Other errors make the check inconclusive.
+            checked = main_tree.is_some() && merge.is_some_and(|(s, _)| matches!(s.code(), Some(0 | 1)));
+        }
+    }
+    if let Some(branch) = branch {
+        let reference = format!("refs/heads/{branch}");
+        if let Some(track) = git(repo, &["for-each-ref", "--format=%(upstream)|%(upstream:track)", &reference], 5) {
+            if track.trim().split_once('|').is_some_and(|(upstream, state)| !upstream.is_empty() && state.contains("gone")) {
+                return Some(LandingCheck::Evidence(Landed::Gone));
             }
         }
     }
-    let b = branch?;
-    let track = git(repo, &["for-each-ref", "--format=%(upstream)|%(upstream:track)", &format!("refs/heads/{}", b)], 5)?;
-    let (upstream, state) = track.trim().split_once('|')?;
-    (!upstream.is_empty() && state.contains("gone")).then_some(Landed::Gone)
+    checked.then_some(LandingCheck::Unlanded)
 }
 
 /// A linked worktree's landing status and, for a merged PR, the head that landed.
 pub(crate) struct WorktreeLanding {
-    pub landed: Option<Landed>,
+    check: Option<LandingCheck>,
     pub merged_head: Option<String>,
+}
+
+impl WorktreeLanding {
+    pub(crate) fn evidence(&self) -> Option<&Landed> {
+        match &self.check {
+            Some(LandingCheck::Evidence(landed)) => Some(landed),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn tag(&self) -> &'static str {
+        match &self.check {
+            Some(LandingCheck::Evidence(landed)) => landed.tag(),
+            Some(LandingCheck::Unlanded) => "none",
+            None => "unknown",
+        }
+    }
 }
 
 pub(crate) fn worktree_landing(
     repo: &Path, head: &str, targets: &[String], branch: Option<&str>, prs: &super::prs::PrCache,
 ) -> WorktreeLanding {
-    let landed = landed_on(repo, head, targets, branch);
-    if !landed.as_ref().is_some_and(Landed::complete) {
+    let mut landing = WorktreeLanding { check: check_landing(repo, head, targets, branch), merged_head: None };
+    if !landing.evidence().is_some_and(Landed::complete) {
         if let Some((number, merged_head)) = branch.and_then(|b| prs.merged(repo, b)) {
             let extra = commits_after(repo, &merged_head, head);
-            return WorktreeLanding {
-                landed: Some(Landed::Pr { number, extra }),
-                merged_head: extra.map(|_| merged_head),
-            };
+            landing.check = Some(LandingCheck::Evidence(Landed::Pr { number, extra }));
+            landing.merged_head = Some(merged_head);
         }
     }
-    WorktreeLanding { landed, merged_head: None }
+    landing
 }
 
 /// Why a worktree with unlanded commits needs someone to pick it explicitly.
 pub(crate) fn unpushed_reason(repo: &Path, head: &str, landing: &WorktreeLanding) -> Option<String> {
-    if landing.landed.as_ref().is_some_and(Landed::complete) {
+    if landing.evidence().is_some_and(Landed::complete) {
         return None;
     }
     let unknown = || "could not verify that the worktree's commits are on a remote".to_string();
@@ -438,7 +506,10 @@ pub(crate) fn unpushed_reason(repo: &Path, head: &str, landing: &WorktreeLanding
         None => return Some(unknown()),
         _ => {}
     }
-    let range = landing.merged_head.as_ref().map_or_else(|| head.to_string(), |base| format!("{base}..{head}"));
+    let range = match (landing.evidence(), &landing.merged_head) {
+        (Some(Landed::Pr { extra: Some(_), .. }), Some(base)) => format!("{base}..{head}"),
+        _ => head.to_string(),
+    };
     match commits_on_no_remote(repo, &range) {
         Some(0) => None,
         Some(count) => Some(format!("{count} commits on no remote")),

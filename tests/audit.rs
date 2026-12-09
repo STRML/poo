@@ -118,7 +118,7 @@ fn audit_accepts_squashed_head_after_branch_deletion() {
 }
 
 #[test]
-fn audit_flags_local_commits_after_a_squash_merged_pr() {
+fn audit_preserves_count_after_a_squash_merged_pr_without_calling_it_lost() {
     let s = Sandbox::new("lost-after-pr");
     s.init_repo(true);
     let wt = s.worktree();
@@ -142,8 +142,141 @@ fn audit_flags_local_commits_after_a_squash_merged_pr() {
     assert_eq!(rows[0]["evidence"]["ahead"], 2);
     s.git(&s.repo, &["branch", "-D", "feature"]);
     assert!(s.git(&s.repo, &["for-each-ref", "--contains", &head]).is_empty());
+    let report = audit(&s, 0, &[]);
+    assert_eq!(report["items"][0]["verdict"], "unverifiable");
+}
+
+#[test]
+fn audit_marks_unresolved_default_unverifiable() {
+    audit_uncertain_landing("unresolved-default", "unknown");
+}
+
+#[test]
+fn audit_marks_gone_upstream_unverifiable() {
+    audit_uncertain_landing("gone-upstream", "gone");
+}
+
+fn audit_uncertain_landing(fixture: &str, landed: &str) {
+    let s = Sandbox::new(fixture);
+    s.init_repo(true);
+    let wt = s.worktree();
+    let head = s.commit(&wt, "feature.txt");
+    if landed == "gone" {
+        s.remote_ref("feature", &head);
+        s.git(&wt, &["branch", "--set-upstream-to=origin/feature"]);
+        s.git(&s.repo, &["update-ref", "-d", "refs/remotes/origin/feature"]);
+    } else {
+        s.git(&s.repo, &["branch", "-m", "main", "other"]);
+        s.git(&s.repo, &["symbolic-ref", "--delete", "refs/remotes/origin/HEAD"]);
+        s.git(&s.repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    }
+    s.scan();
+    assert_eq!(s.clean(&s.item(&wt), true)["cleaned"], 1);
+    s.git(&s.repo, &["branch", "-D", "feature"]);
+    let report = audit(&s, 0, &[]);
+    assert_eq!(report["items"][0]["evidence"]["landed"], landed);
+    assert_eq!(report["items"][0]["verdict"], "unverifiable");
+}
+
+#[test]
+fn missing_merged_pr_head_leaves_pr_relative_count_unknown() {
+    let s = Sandbox::new("missing-pr-head");
+    s.init_repo(true);
+    let wt = s.worktree();
+    let head = s.commit(&wt, "feature.txt");
+    let missing = "f".repeat(head.len());
+    fs::write(
+        s.state.join("prs.json"),
+        json!({
+            format!("{}\tfeature", s.repo.display()): {"checked_at": 0, "merged": [42, missing]}
+        }).to_string(),
+    ).unwrap();
+    s.scan();
+    assert_eq!(s.clean(&s.item(&wt), true)["cleaned"], 1);
+    s.git(&s.repo, &["branch", "-D", "feature"]);
+    let rows = s.history();
+    assert_eq!(rows[0]["evidence"]["landed"], "pr");
+    assert!(rows[0]["evidence"].get("ahead").is_none(), "{}", rows[0]);
+    assert_eq!(audit(&s, 0, &[])["items"][0]["verdict"], "unverifiable");
+}
+
+#[test]
+fn audit_requires_a_pr_base_for_legacy_zero_ahead_evidence() {
+    let s = checked_worktree("legacy-pr-base", false, false);
+    let mut row = s.history().remove(0);
+    row["evidence"]["landed"] = json!("pr");
+    row["evidence"]["ahead"] = json!(0);
+    fs::write(s.state.join("history.jsonl"), format!("{row}\n")).unwrap();
+    assert_eq!(audit(&s, 0, &["--all"])["items"][0]["verdict"], "unverifiable");
+}
+
+#[test]
+fn audit_detects_a_dropped_stash_in_legacy_history_with_the_wrong_hash() {
+    let s = Sandbox::new("legacy-stash-hash");
+    s.init_repo(true);
+    let wt = s.worktree();
+    fs::write(wt.join("base.txt"), "uncommitted work").unwrap();
+    s.scan();
+    assert_eq!(s.clean(&s.item(&wt), true)["cleaned"], 1);
+    let mut row = s.history().remove(0);
+    fs::write(s.repo.join("base.txt"), "unrelated work").unwrap();
+    s.git(&s.repo, &["stash", "push", "-m", "unrelated stash"]);
+    row["evidence"]["stash"] = json!(s.git(&s.repo, &["rev-parse", "refs/stash"]));
+    s.git(&s.repo, &["stash", "drop", "stash@{1}"]);
+    fs::write(s.state.join("history.jsonl"), format!("{row}\n")).unwrap();
+    assert_eq!(audit(&s, 3, &[])["items"][0]["verdict"], "backup-missing");
+}
+
+#[test]
+fn audit_fails_loudly_on_malformed_history_and_keeps_valid_rows() {
+    let s = Sandbox::new("malformed-history");
+    let history = s.state.join("history.jsonl");
+    let now = poo::util::now();
+    let old = json!({"at": now - 8 * 86400});
+    let recent = json!({"at": now, "path": s.dev.join("build")});
+    fs::write(history, format!("{old}\n{recent}\n{{\"path\":")).unwrap();
     let report = audit(&s, 3, &[]);
-    assert_eq!(report["items"][0]["verdict"], "LOST");
+    assert_eq!(report["summary"]["counts"]["malformed"], 1);
+    assert_eq!(report["malformed_history_lines"], json!([3]));
+    assert_eq!(report["items"].as_array().unwrap().len(), 1);
+    let text = s.cmd().args(["audit", "--text"]).output().unwrap();
+    assert_eq!(text.status.code(), Some(3), "{}", describe(&text));
+    assert!(String::from_utf8_lossy(&text.stdout).contains("history.jsonl line 3"));
+}
+
+#[test]
+fn stash_evidence_identifies_this_clean_when_another_stash_is_pushed() {
+    let s = Sandbox::new("concurrent-stash");
+    s.init_repo(true);
+    let wt = s.worktree();
+    fs::write(wt.join("base.txt"), "worktree changes").unwrap();
+    fs::write(s.repo.join("base.txt"), "unrelated changes").unwrap();
+    s.scan();
+    let item = s.item(&wt);
+    s.wrap_git(r#"#!/bin/sh
+case " $* " in
+  *" stash push "*)
+    /usr/bin/git "$@" || exit
+    /usr/bin/git -C "$POO_TEST_REPO" rev-parse refs/stash > "$TMPDIR/own-stash" || exit
+    /usr/bin/git -C "$POO_TEST_REPO" -c user.name=test -c user.email=test@example.invalid \
+      stash push -m "concurrent stash"
+    exit $?
+    ;;
+esac
+exec /usr/bin/git "$@"
+"#);
+    let out = s.cmd().env("POO_TEST_REPO", &s.repo)
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .args(["clean", item["id"].as_str().unwrap(), "--yes", "--include-in-use", "--json"])
+        .output().unwrap();
+    assert!(out.status.success(), "{}", describe(&out));
+    assert_eq!(output_json(&out)["cleaned"], 1, "{}", describe(&out));
+    let own_stash = fs::read_to_string(s.root.join("tmp/own-stash")).unwrap();
+    assert_ne!(s.git(&s.repo, &["rev-parse", "refs/stash"]), own_stash.trim());
+    assert_eq!(s.history()[0]["evidence"]["stash"], own_stash.trim());
+    s.git(&s.repo, &["stash", "drop", "stash@{1}"]);
+    assert_eq!(audit(&s, 3, &[])["items"][0]["verdict"], "backup-missing");
 }
 
 #[test]
@@ -281,6 +414,68 @@ fn audit_counts_legacy_history_as_unverifiable() {
         audit(&s, 0, &["--since", "2020-01-01"])["summary"]["counts"]["unverifiable"],
         2
     );
+}
+
+#[test]
+fn audit_skips_malformed_receipt_outside_since_window() {
+    let s = Sandbox::new("old-malformed-receipt");
+    let build = s.build(&s.dev.join("app"));
+    s.scan();
+    assert_eq!(s.clean(&s.item(&build), false)["cleaned"], 1);
+    let old = poo::util::iso8601(poo::util::now() - 2 * 86400);
+    let old = old.trim_end_matches('Z');
+    fs::write(s.state.join(format!("runs/{old}.000000000Z-cli.json")), "{").unwrap();
+    let report = audit(&s, 0, &["--since", "1d", "--all"]);
+    assert_eq!(report["runs"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn audit_skips_receipt_pruned_during_liveness_check() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let s = Sandbox::new("concurrent-prune");
+    let build = s.build(&s.dev.join("app"));
+    s.scan();
+    assert_eq!(s.clean(&s.item(&build), false)["cleaned"], 1);
+    let now = poo::util::now();
+    let stamp = poo::util::iso8601(now);
+    let pruned = s.state.join(format!("runs/{stamp}-schedule:old.json"));
+    let mut receipt = s.snapshots().remove(0).1;
+    receipt.as_object_mut().unwrap().remove("finished_at");
+    receipt["items"][0]["outcome"] = json!("pending");
+    fs::write(&pruned, receipt.to_string()).unwrap();
+
+    // Hold the audit between its first read of the receipt and its read of the lock note.
+    let lock = s.state.join("run.lock");
+    fs::remove_file(&lock).unwrap();
+    let lock_path = std::ffi::CString::new(lock.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(lock_path.as_ptr(), 0o600) }, 0);
+    let mut child = s.cmd().args(["audit", "--all", "--json"])
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let start = Instant::now();
+    let writer = loop {
+        match fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&lock) {
+            Ok(writer) => break writer,
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO)
+                && start.elapsed() < Duration::from_secs(5) =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let out = child.wait_with_output().unwrap();
+                panic!("audit did not read its lock note: {error}: {}", describe(&out));
+            }
+        }
+    };
+    fs::remove_file(pruned).unwrap();
+    drop(writer);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
+    assert_eq!(output_json(&out)["runs"].as_array().unwrap().len(), 1);
 }
 
 #[test]

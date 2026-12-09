@@ -30,6 +30,8 @@ pub(crate) struct RunItem {
     reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     freed_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -59,6 +61,13 @@ pub(crate) struct Snapshot {
 
 pub(crate) fn directory() -> PathBuf {
     crate::config::state_dir().join("runs")
+}
+
+pub(crate) fn started_at_from_name(name: &str) -> Option<i64> {
+    let end = name.find("Z-")?;
+    time::OffsetDateTime::parse(&name[..=end], &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(|timestamp| timestamp.unix_timestamp())
 }
 
 #[derive(Default)]
@@ -115,17 +124,22 @@ impl Recorder {
                         outcome: Outcome::Pending,
                         reason: None,
                         freed_bytes: None,
+                        note: None,
                     })
                     .collect(),
                 finished_at: None,
                 free_after: None,
                 totals: None,
             };
-            if let Some(lock) = lock {
-                lock.set_snapshot(&name);
+            match lock.map_or(Ok(()), |lock| lock.set_snapshot(&name)) {
+                Ok(()) => {
+                    recorder.run = Some((name, snapshot));
+                    recorder.save(true);
+                }
+                Err(error) => {
+                    recorder.warning = Some(format!("snapshot unwritable: could not write run lock note: {error}"));
+                }
             }
-            recorder.run = Some((name, snapshot));
-            recorder.save(true);
             if !allow_snapshot_failure {
                 if let Some(warning) = recorder.warning {
                     return Err(warning);
@@ -146,12 +160,14 @@ impl Recorder {
         outcome: Outcome,
         reason: Option<&str>,
         freed_bytes: u64,
+        note: Option<String>,
     ) {
         if let Some((_, run)) = &mut self.run {
             let item = &mut run.items[index];
             item.outcome = outcome;
             item.reason = reason.map(String::from);
             item.freed_bytes = Some(freed_bytes);
+            item.note = note;
             if self.last_saved.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
                 self.save(false);
             }

@@ -115,6 +115,47 @@ fn local_commit_made_after_scan_refuses_standard_clean() {
 }
 
 #[test]
+fn commit_made_during_backup_refuses_removal_and_records_the_new_head() {
+    let s = Sandbox::new("commit-during-backup");
+    s.init_repo(true);
+    fs::write(s.repo.join(".gitignore"), ".env\n").unwrap();
+    s.git(&s.repo, &["add", "--", ".gitignore"]);
+    s.git(&s.repo, &["commit", "-qm", "ignore config"]);
+    s.remote_ref("main", "HEAD");
+    let wt = s.worktree();
+    fs::write(wt.join(".env"), "saved config").unwrap();
+    s.scan();
+    let item = s.item(&wt);
+    s.wrap_git(r#"#!/bin/sh
+case " $* " in
+  *" status "*)
+    if [ -d "$POO_HOME/state/backups" ] && [ ! -f "$TMPDIR/new-head" ]; then
+      echo local > "$POO_TEST_WORKTREE/late.txt" || exit
+      /usr/bin/git -C "$POO_TEST_WORKTREE" add -- late.txt || exit
+      /usr/bin/git -C "$POO_TEST_WORKTREE" -c user.name=test -c user.email=test@example.invalid \
+        -c commit.gpgsign=false commit -qm "late local change" || exit
+      /usr/bin/git -C "$POO_TEST_WORKTREE" rev-parse HEAD > "$TMPDIR/new-head" || exit
+    fi
+    ;;
+esac
+exec /usr/bin/git "$@"
+"#);
+    let out = s.cmd()
+        .env("POO_TEST_WORKTREE", &wt)
+        .args(["clean", item["id"].as_str().unwrap(), "--yes", "--json"])
+        .output().unwrap();
+    let head = fs::read_to_string(s.root.join("tmp/new-head")).unwrap();
+    let clean = output_json(&out);
+    assert_eq!(clean["cleaned"], 0, "{clean}");
+    assert!(wt.exists());
+    let row = &s.history()[0];
+    assert_eq!(row["status"], "refused", "{row}");
+    assert_eq!(row["evidence"]["head"], head.trim(), "{row}");
+    assert_eq!(row["evidence"]["pushed"], false, "{row}");
+    assert!(row["reason"].as_str().unwrap().contains("1 commits on no remote"), "{row}");
+}
+
+#[test]
 fn failed_remote_reachability_check_needs_review() {
     let s = Sandbox::new("git-error");
     s.init_repo(true);
