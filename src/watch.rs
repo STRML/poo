@@ -114,7 +114,7 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
 fn update(ctx: &Ctx, o: &WatchOptions, _changed: usize) -> HashSet<PathBuf> {
     let t = Instant::now();
     // One scan at a time: a scan the app or a schedule ran meanwhile serves.
-    let (r, incremental, lock) = match scan::scan_turn(true) {
+    let (r, incremental, lock) = match scan::scan_turn(Some(&ctx.cfg)) {
         scan::ScanTurn::Done(r) => (r, true, None),
         scan::ScanTurn::Go(lock) => {
             let (r, incremental) = match scan::scan_incremental(&ctx.cfg, &ctx.cat, &ScanOptions::default()) {

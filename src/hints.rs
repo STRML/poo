@@ -220,6 +220,10 @@ pub fn registry_dir() -> PathBuf {
     crate::config::config_dir().join("hints")
 }
 
+pub(crate) fn is_hint_rule(id: &str, provider: Option<&str>) -> bool {
+    matches!(id, "hint.folder" | "hint.declared") || provider == Some("hints")
+}
+
 /// Every entry in the registry: one object with a `path` per file, or an array of them.
 /// Entries whose path is gone are left out; nothing here is ever deleted by poo.
 pub fn registry() -> Vec<(PathBuf, ArtifactHint)> {

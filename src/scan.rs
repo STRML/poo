@@ -1488,16 +1488,38 @@ fn build_report(
 
     // What the makers of build output and the agents in each checkout said (`hints`). Read
     // fresh for every report: hints change without anything in the folder changing.
-    let registry = crate::hints::registry();
-    let checkout_hints: HashMap<PathBuf, crate::hints::CheckoutHint> = found
-        .par_iter()
-        .filter(|f| f.kind == "repo" || f.kind == "worktree")
-        .filter_map(|f| crate::hints::checkout_hint(&f.path).map(|h| (f.path.clone(), h)))
-        .collect();
+    let (registry, checkout_hints): (_, HashMap<_, _>) = if cfg.hints.enabled {
+        let checkouts = found.par_iter()
+            .filter(|f| f.kind == "repo" || f.kind == "worktree")
+            .filter_map(|f| crate::hints::checkout_hint(&f.path).map(|h| (f.path.clone(), h)))
+            .collect();
+        (crate::hints::registry(), checkouts)
+    } else {
+        (vec![], HashMap::new())
+    };
     let outputs: HashMap<&Path, (&Path, &crate::hints::CheckoutHint, &crate::hints::Output)> = checkout_hints
         .iter()
         .flat_map(|(k, h)| h.outputs.iter().map(move |o| (o.path.as_path(), (k.as_path(), h, o))))
         .collect();
+    let artifact_hint = |path: &Path| {
+        if !cfg.hints.enabled {
+            return None;
+        }
+        crate::hints::artifact_hint(path, &registry).or_else(|| {
+            outputs.get(path).map(|(k, h, o)| crate::hints::ArtifactHint {
+                owner: Some(k.to_path_buf()),
+                kind: o.kind.clone(),
+                by: h.by.clone(),
+                session: h.session.clone(),
+                rebuild: o.rebuild.clone(),
+                cost: o.cost,
+                delete_with_owner: true,
+                source: "checkout".into(),
+                written: h.written,
+                ..Default::default()
+            })
+        })
+    };
     // Build output that records the project it was built from (`params.workspace`): link it to
     // that checkout, or call it orphaned when the project is gone. Checked on every report, as
     // removing a worktree changes nothing inside the folder. A hint says the same, and wins.
@@ -1515,21 +1537,7 @@ fn build_report(
         if rule.kind == RuleKind::Provider && rule.provider.as_deref() != Some("hints") {
             return;
         }
-        let hint = crate::hints::artifact_hint(&raw.path, &registry).or_else(|| {
-            outputs.get(raw.path.as_path()).map(|(k, h, o)| crate::hints::ArtifactHint {
-                owner: Some(k.to_path_buf()),
-                kind: o.kind.clone(),
-                by: h.by.clone(),
-                session: h.session.clone(),
-                rebuild: o.rebuild.clone(),
-                cost: o.cost,
-                delete_with_owner: true,
-                source: "checkout".into(),
-                written: h.written,
-                ..Default::default()
-            })
-        });
-        if let Some(h) = hint {
+        if let Some(h) = artifact_hint(&raw.path) {
             let owned = h.owner.is_some();
             apply_hint(raw, h, rule.cost);
             if owned {
@@ -1872,6 +1880,7 @@ fn build_report(
         schema: SCHEMA,
         version: env!("CARGO_PKG_VERSION").into(),
         scanned_at: now(),
+        hints_enabled: cfg.hints.enabled,
         duration_ms: started.elapsed().as_millis() as u64,
         disk,
         roots: roots.iter().map(|r| r.to_string_lossy().to_string()).collect(),
@@ -2003,6 +2012,10 @@ pub fn load_report() -> Option<Report> {
     let data = std::fs::read(report_path()).ok()?;
     let r: Report = serde_json::from_slice(&data).ok()?;
     (r.schema == SCHEMA).then_some(r)
+}
+
+pub(crate) fn load_current_report(cfg: &Config) -> Option<Report> {
+    load_report().filter(|r| r.version == crate::VERSION && r.hints_enabled == cfg.hints.enabled)
 }
 
 // ---------------------------------------------------------------------------
@@ -2320,7 +2333,7 @@ pub fn forget_in_index(paths: &[String]) {
         return;
     }
     // After a scan that is saving its index, not before it (which would bring them back).
-    let _lock = match scan_turn(false) {
+    let _lock = match scan_turn(None) {
         ScanTurn::Go(lock) => lock,
         ScanTurn::Done(_) => unreachable!("never reuses"),
     };
@@ -2354,6 +2367,7 @@ fn fingerprint_parts(cfg: &Config, cat: &Catalog, roots: &[PathBuf]) -> std::col
         ("homes", serde_json::json!(cat.worktree_homes)),
         ("depth", serde_json::json!(cfg.scan.max_depth)),
         ("exclude", serde_json::json!(cfg.scan.exclude)),
+        ("hints", serde_json::json!(cfg.hints.enabled)),
         ("backup", serde_json::json!([cfg.backup.config_files, cfg.backup.ignored_data, cfg.backup.max_file_bytes, cfg.backup.max_total_bytes])),
         // An isolated scan finds less; it must not seed a normal scan's index, or the reverse.
         ("isolated", serde_json::json!(isolated())),
@@ -2859,7 +2873,7 @@ pub fn scan_auto(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
 /// `scan_auto`, saved, one scan at a time: a scan that finished while this one waited
 /// serves instead.
 pub fn scan_auto_saved(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> anyhow::Result<Report> {
-    let _lock = match scan_turn(reusable(opts)) {
+    let _lock = match scan_turn(reusable(opts).then_some(cfg)) {
         ScanTurn::Done(r) => return Ok(r),
         ScanTurn::Go(lock) => lock,
     };
@@ -2902,8 +2916,8 @@ const SCAN_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Scans from the app, `poo watch`, schedule ticks and agents share index.json and
 /// report.json, so they take turns (`state/scan.lock`). With `reuse`, a report that another
-/// scan saved after this one asked serves instead of scanning again.
-pub fn scan_turn(reuse: bool) -> ScanTurn {
+/// scan saved after this one asked can serve if it matches the requested config.
+pub(crate) fn scan_turn(reuse: Option<&Config>) -> ScanTurn {
     use std::os::unix::io::AsRawFd;
     if HOLDING.with(|h| h.get()) {
         return ScanTurn::Go(ScanLock(None));
@@ -2928,11 +2942,9 @@ pub fn scan_turn(reuse: bool) -> ScanTurn {
     let lock = ScanLock(Some(f));
     if waited {
         trace(&started, "waited for another scan");
-        if reuse {
-            if let Some(r) = load_report().filter(|r| r.scanned_at >= asked && r.version == crate::VERSION) {
-                trace(&started, "reused the report it saved");
-                return ScanTurn::Done(r);
-            }
+        if let Some(r) = reuse.and_then(load_current_report).filter(|r| r.scanned_at >= asked) {
+            trace(&started, "reused the report it saved");
+            return ScanTurn::Done(r);
         }
     }
     ScanTurn::Go(lock)

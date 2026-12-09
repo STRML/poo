@@ -538,6 +538,8 @@ pub struct Report {
     pub schema: u32,
     pub version: String,
     pub scanned_at: i64,
+    #[serde(default = "crate::config::yes")]
+    pub hints_enabled: bool,
     pub duration_ms: u64,
     pub disk: DiskInfo,
     pub roots: Vec<String>,

@@ -180,6 +180,33 @@ fn hints_inform_but_never_decide_alone() {
     let warned = poo::clean::admit(&b, &cat, &danger, &procs).unwrap();
     assert!(warned.iter().any(|w| w.contains("is using it, says its hint")), "the clean-time check sees the live pid: {:?}", warned);
     assert!(poo::clean::admit(&b, &cat, &o, &procs).is_err());
+
+    let live_hint = Path::new(&d.path).join(".poo.json");
+    json(&live_hint, serde_json::json!({"pid": std::process::id()}));
+    let warnings = poo::clean::admit(&d, &cat, &danger, &procs).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("is using it, says its hint")), "{warnings:?}");
+
+    let config_path = poo_home.join("config/config.toml");
+    let enabled_config = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(&config_path, format!("{enabled_config}\n[hints]\nenabled = false\n")).unwrap();
+    let disabled = Config::load().unwrap();
+    let disabled_cat = catalog::load(&disabled);
+    let quiet = scan::scan(&disabled, &disabled_cat, &opts);
+    for p in [dd, scratch.join("expired"), done.join("out")] {
+        assert!(!quiet.items.iter().any(|i| Path::new(&i.path) == p), "hint still found {}", p.display());
+    }
+    for checkout in [&active, &done, &keep] {
+        let i = quiet.items.iter().find(|i| Path::new(&i.path) == checkout).unwrap();
+        assert!(!i.meta.contains_key("hint"), "{i:?}");
+        assert!(!i.risks.iter().any(|r| ["agent-active", "kept-by-hint"].contains(&r.tag.as_str())), "{i:?}");
+        assert!(!i.reasons.iter().any(|reason| reason.contains("marked the task done")), "{i:?}");
+    }
+    assert!(poo::clean::admit(&e, &disabled_cat, &danger, &procs).is_err());
+    let warnings = poo::clean::admit(&d, &disabled_cat, &danger, &procs).unwrap();
+    assert!(!warnings.iter().any(|w| w.contains("says its hint")), "{warnings:?}");
+    std::fs::remove_file(live_hint).unwrap();
+    std::fs::write(&config_path, enabled_config).unwrap();
+
     json(&poo_home.join("config/hints/agent.json"), serde_json::json!([]));
     let err = poo::clean::admit(&e, &cat, &o, &[]).unwrap_err();
     assert!(err.contains("hint no longer holds"), "{}", err);

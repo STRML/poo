@@ -137,6 +137,7 @@ fn configured_external_roots_clean_in_standard_mode_and_keep_the_floor() {
         schema: SCHEMA,
         version: "test".into(),
         scanned_at: 0,
+        hints_enabled: true,
         duration_ms: 0,
         disk: DiskInfo { total: 1000, free: 500, used: 500 },
         roots: vec![root.to_string_lossy().into()],

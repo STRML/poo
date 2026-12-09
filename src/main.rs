@@ -2109,6 +2109,9 @@ fn real_main(cli: Cli) -> R {
             }
         }
         Cmd::Hint { path, checkout, registry, owner, by, session, kind, rebuild, cost, pid, process, expires, idle_hours, keep_until, keep, task, status, pr, outputs, keep_paths } => {
+            if !ctx.cfg.hints.enabled {
+                return Err(CliError::new("usage", 2, "hints are disabled by hints.enabled"));
+            }
             let dir = path.unwrap_or_else(|| std::path::PathBuf::from("."));
             let mut w = poo::hints::Write { outputs, keep_paths, ..Default::default() };
             let mut set = |k: &str, v: Option<Value>| {

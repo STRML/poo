@@ -646,8 +646,9 @@ fn error_json(msg: &str) -> Value {
 }
 
 pub fn serve() -> Result<()> {
-    // A broken config must not kill the server: report it on each call and retry the load.
-    let mut ctx: Option<Ctx> = Ctx::load().ok();
+    let config = crate::config::config_path();
+    let mut config_modified = None;
+    let mut ctx: Option<Ctx> = None;
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -682,13 +683,14 @@ pub fn serve() -> Result<()> {
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                if ctx.is_none() {
-                    ctx = Ctx::load().ok();
-                }
-                let res = match ctx.as_mut() {
-                    Some(c) => call(c, &name, &args),
-                    None => Ctx::load().map(|_| Value::Null).map_err(|e| anyhow!("{:#}", e)),
-                };
+                let modified = std::fs::metadata(&config).and_then(|m| m.modified()).ok();
+                let res = (|| {
+                    if ctx.is_none() || config_modified != modified {
+                        ctx = Some(Ctx::load()?);
+                        config_modified = modified;
+                    }
+                    call(ctx.as_mut().unwrap(), &name, &args)
+                })();
                 let r = match res {
                     Ok(v) => {
                         // Compact JSON: the same data in fewer tokens. The setup brief is markdown.

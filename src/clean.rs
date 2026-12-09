@@ -511,8 +511,9 @@ fn run_guards(item: &Item, cat: &Catalog, procs_list: &[Proc]) -> Result<(), Str
         return Err(format!("{} (pid {}) is building in {}", p.tool, p.pid, tilde(scope)));
     }
     // A process the folder's own hint says uses it, still running under that name.
-    if let Some(h) = crate::hints::artifact_hint(path, &crate::hints::registry()) {
-        if let Some(p) = h.pid.and_then(|pid| crate::hints::alive(procs_list, pid, h.process.as_deref())) {
+    if !cat.hints_disabled {
+        let hint = crate::hints::artifact_hint(path, &crate::hints::registry());
+        if let Some(p) = hint.and_then(|h| crate::hints::alive(procs_list, h.pid?, h.process.as_deref())) {
             return Err(format!("{} (pid {}) is using it, says its hint", p.name, p.pid));
         }
     }
@@ -1168,6 +1169,9 @@ const PROBE_TIMEOUT_SECS: u64 = 30;
 /// Plans use it too, so a plan lists only what `clean` with the same flags would clean.
 pub fn admit_static(item: &Item, cat: &Catalog, mode: RiskLevel, max_tier: Option<Tier>, allowed_roots: &[PathBuf]) -> Result<Vec<String>, String> {
     let mut warnings = vec![];
+    if cat.hints_disabled && crate::hints::is_hint_rule(&item.rule, cat.rule(&item.rule).and_then(|r| r.provider.as_deref())) {
+        return Err("hints are disabled by hints.enabled".into());
+    }
     // Report-only items are never cleaned, in any mode.
     if item.report_only || cat.rule(&item.rule).map_or(false, |r| r.report_only) {
         return Err(report_only_message(item));

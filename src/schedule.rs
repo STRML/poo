@@ -501,14 +501,16 @@ pub fn busy_message() -> String {
 pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
     let dry_run = dry_run || crate::clean::read_only();
     let disk = crate::fsutil::disk_info(&crate::util::home());
-    if let Some(b) = &s.when_free_below {
-        let threshold = parse_amount(b, disk.total)?;
+    let trigger = s.when_free_below.as_deref()
+        .map(|below| parse_amount(below, disk.total).map(|threshold| (below, threshold)))
+        .transpose()?;
+    if let Some((below, threshold)) = trigger {
         if disk.free >= threshold {
             return Ok(RunRecord {
                 at: now(),
                 status: "not-needed".into(),
                 free_after: disk.free,
-                message: format!("{} free, above {}", bytes(disk.free), b),
+                message: format!("{} free, above {}", bytes(disk.free), below),
                 ..Default::default()
             });
         }
@@ -538,15 +540,16 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
     // Unless that is not enough: a guard still below its trigger after cleaning everything up
     // to the cap is a disk about to fill, and builds failing for lack of space cost more than
     // rebuilding caches. Then the plan goes on, least regret first, as far as it allows.
-    let mut escalated = false;
-    if let (Some(below), true) = (&s.when_free_below, cap.rank() < Tier::Warm.rank()) {
-        let threshold = parse_amount(below, disk.total)?;
-        if report.disk.free + plan.bytes < threshold {
+    let mut pressure_note = None;
+    if let Some((below, _)) = trigger.filter(|(_, threshold)| report.disk.free.saturating_add(plan.bytes) < *threshold) {
+        if !ctx.cfg.safety.guard_escalate {
+            pressure_note = Some(format!("still below {} after the capped pass, so this run stayed at the {} cap", below, cap.as_str()));
+        } else if cap.rank() < Tier::Warm.rank() {
             let wider = crate::ops::make_plan(ctx, &report, &s.plan, target, &filter, adm(Tier::Warm))?;
             if wider.bytes > plan.bytes {
                 plan = wider;
                 cap = Tier::Warm;
-                escalated = true;
+                pressure_note = Some(format!("still below {} after cleaning what nothing uses, so it also cleaned items in use", below));
             }
         }
     }
@@ -576,13 +579,7 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
         skipped: res.skipped,
         failed: res.failed,
         free_after: res.disk_free_after,
-        message: res.read_only.clone().or_else(|| res.snapshot_note.clone()).unwrap_or_else(|| {
-            if escalated {
-                format!("still below {} after cleaning what nothing uses, so it also cleaned items in use", s.when_free_below.as_deref().unwrap_or_default())
-            } else {
-                String::new()
-            }
-        }),
+        message: [res.read_only.or(res.snapshot_note), pressure_note].into_iter().flatten().collect::<Vec<_>>().join("\n"),
     };
     Ok(rec)
 }
