@@ -2,11 +2,12 @@
 
 mod audit_support;
 
-use audit_support::{age, Sandbox};
-use serde_json::json;
+use audit_support::{age, describe, output_json, Sandbox};
+use serde_json::{json, Value};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 fn assert_scheduled_run(s: &Sandbox, actor: &str, count: usize) {
     let runs = s.snapshots();
@@ -49,7 +50,14 @@ done
 if [ -n "$4" ]; then
     echo edited >> "$4"
 fi
-rm -r -- "$1"
+if [ -n "${POO_TEST_AUDIT:-}" ]; then
+    "$POO_TEST_AUDIT" audit --json > "$3.audit" 2> "$3.stderr"
+    echo "$?" > "$3.exit"
+fi
+rm -r -- "$1" || exit
+if [ -n "${POO_TEST_UNBLOCK_RUNS:-}" ]; then
+    mv "$2/runs" "$2/runs-was-blocked"
+fi
 "#,
     )
     .unwrap();
@@ -95,6 +103,106 @@ fn schedule_records_its_plan_before_first_delete_and_joins_history() {
     assert_eq!(items.len(), 2);
     assert!(items.iter().all(|i| i["outcome"] == "pending"), "{pending}");
     assert_scheduled_run(&s, "schedule:nightly", 2);
+}
+
+#[test]
+fn guard_retries_snapshot_after_cleanup_unblocks_directory() {
+    let s = Sandbox::new("guard-recovers");
+    let cache = observed_cleanup(&s, None);
+    s.scan();
+    fs::write(s.state.join("runs"), "blocked").unwrap();
+    let out = s.cmd()
+        .args(["schedule", "run", "guard", "--json"])
+        .env("POO_TEST_UNBLOCK_RUNS", "1")
+        .output().unwrap();
+    assert!(out.status.success(), "{}", describe(&out));
+    let record = output_json(&out);
+    assert_eq!(record["status"], "ran", "{record}");
+    assert_eq!(record["cleaned"], 1);
+    assert!(!cache.exists());
+    let runs = s.snapshots();
+    let (name, run) = &runs[0];
+    assert!(run["finished_at"].is_i64(), "{run}");
+    assert_eq!(run["items"][0]["outcome"], "cleaned");
+    assert_eq!(run["totals"]["cleaned"], 1);
+    assert_eq!(s.history()[0]["run"], *name);
+    assert!(record["message"].as_str().unwrap().contains("snapshot unwritable"));
+}
+
+#[test]
+fn manual_clean_warns_and_proceeds_when_snapshot_is_blocked() {
+    let s = Sandbox::new("manual-unwritable");
+    let build = s.build(&s.dev.join("app"));
+    s.scan();
+    let item = s.item(&build);
+    fs::write(s.state.join("runs"), "blocked").unwrap();
+    let out = s
+        .cmd()
+        .args(["clean", item["id"].as_str().unwrap(), "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", describe(&out));
+    let result = output_json(&out);
+    assert_eq!(result["cleaned"], 1, "{result}");
+    assert!(result["snapshot_warning"].as_str().unwrap().contains("snapshot unwritable"));
+    assert!(!build.exists());
+}
+
+#[test]
+fn conditional_non_emergency_schedule_fails_closed_when_snapshot_is_blocked() {
+    let s = Sandbox::new("conditional-unwritable");
+    let config = s.root.join("poo/config/config.toml");
+    let mut cfg = fs::read_to_string(&config).unwrap();
+    cfg.push_str("\n[[schedule]]\nid = \"conditional\"\nplan = \"stale\"\nevery = \"1d\"\nwhen_free_below = \"100%\"\nnotify = false\n");
+    fs::write(config, cfg).unwrap();
+    let build = s.build(&s.dev.join("app"));
+    s.scan();
+    fs::write(s.state.join("runs"), "blocked").unwrap();
+    let record = s.json(&["schedule", "run", "conditional"]);
+    assert_eq!(record["status"], "error", "{record}");
+    assert!(record["message"].as_str().unwrap().contains("snapshot unwritable"));
+    assert!(build.exists());
+    assert!(s.history().is_empty());
+}
+
+#[test]
+fn clean_records_two_thousand_items_without_per_item_snapshot_rewrites() {
+    let s = Sandbox::new("large-run");
+    let observed = observed_cleanup(&s, None);
+    let build = s.build(&s.dev.join("app"));
+    s.scan();
+    let first = s.item(&observed);
+    let template = s.item(&build);
+    let mut items = vec![first];
+    for n in 1..2000 {
+        let mut item = template.clone();
+        item["id"] = json!(format!("bulk-{n}"));
+        item["path"] = json!(s.dev.join(format!("p{n}/node_modules")));
+        items.push(item);
+    }
+    let report_path = s.state.join("report.json");
+    let mut report: Value = serde_json::from_slice(&fs::read(&report_path).unwrap()).unwrap();
+    report["items"] = json!(items);
+    fs::write(report_path, report.to_string()).unwrap();
+
+    let ids = items.iter().map(|item| item["id"].as_str().unwrap());
+    let start = Instant::now();
+    let out = s.cmd().args(["clean", "--yes", "--json"]).args(ids).output().unwrap();
+    let elapsed = start.elapsed();
+    assert!(out.status.success(), "{}", describe(&out));
+    assert_eq!(output_json(&out)["results"].as_array().unwrap().len(), 2000);
+    let pending: Value =
+        serde_json::from_slice(&fs::read(s.root.join("seen-before-delete")).unwrap()).unwrap();
+    let initial = pending["items"].as_array().unwrap();
+    assert_eq!(initial.len(), 2000);
+    assert!(initial.iter().all(|item| item["outcome"] == "pending"));
+    let runs = s.snapshots();
+    let run = &runs[0].1;
+    assert!(run["finished_at"].is_i64());
+    let items = run["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2000);
+    assert!(items.iter().all(|item| item["outcome"] != "pending"));
+    assert!(elapsed < Duration::from_secs(4), "clean took {elapsed:?}");
 }
 
 #[test]

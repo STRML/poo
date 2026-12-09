@@ -4,6 +4,9 @@
 //! process-wide.
 #![cfg(target_os = "macos")]
 
+mod clean_support;
+
+use clean_support::clean;
 use poo::catalog;
 use poo::clean::{self, CleanOptions};
 use poo::config::Config;
@@ -66,7 +69,7 @@ cost = "none"
     assert!(Command::new("chflags").arg("uchg").arg(home.join("tools/stuck")).status().unwrap().success());
     let fail = item(&stuck, "fake.cache", serde_json::json!({"kind": "delete"}), 4_096);
 
-    let res = clean::clean(&[cmd, gone, fail], &cat, &opts);
+    let res = clean(&[cmd, gone, fail], &cat, &opts);
     let _ = Command::new("chflags").arg("nouchg").arg(home.join("tools/stuck")).status();
     let by = |p: &Path| res.results.iter().find(|r| r.path == p.to_string_lossy()).unwrap().clone();
 

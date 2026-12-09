@@ -143,6 +143,8 @@ pub struct CleanResult {
     pub results: Vec<ItemResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_warning: Option<String>,
     /// Set when POO_READ_ONLY forced this run to a dry run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_only: Option<String>,
@@ -1349,39 +1351,33 @@ pub fn not_started(opts: &CleanOptions) -> CleanResult {
         disk_free_after: free,
         results: vec![],
         snapshot_note: None,
+        snapshot_warning: None,
         read_only: None,
     }
-}
-
-pub fn clean(items: &[Item], cat: &Catalog, opts: &CleanOptions) -> CleanResult {
-    clean_with(items, cat, opts, None)
-}
-
-pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: Option<&dyn Fn(&CleanProgress)>) -> CleanResult {
-    let before = crate::fsutil::disk_info(&home()).free;
-    clean_ordered(&ordered_items(items), cat, opts, progress, before, &mut Recorder::default())
 }
 
 #[derive(Default)]
 pub struct RunContext<'a> {
     pub plan: Option<&'a str>,
-    pub low_disk_guard: bool,
+    pub lock: Option<&'a crate::schedule::RunLock>,
+    pub allow_snapshot_failure: bool,
 }
 
 /// Start the receipt before touching the clean's items. The caller holds the run lock.
 pub fn clean_recorded(
     items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: Option<&dyn Fn(&CleanProgress)>, context: RunContext<'_>,
-) -> Result<(CleanResult, Option<String>), String> {
+) -> Result<CleanResult, String> {
     let before = crate::fsutil::disk_info(&home()).free;
     let items = ordered_items(items);
     let mut recorder = if opts.dry_run || read_only() {
         Recorder::default()
     } else {
-        Recorder::start(&items, &opts.actor, context.plan, before, opts.backup.auto_prune_days, context.low_disk_guard)?
+        Recorder::start(&items, &opts.actor, context.plan, before, opts.backup.auto_prune_days, context.allow_snapshot_failure, context.lock)?
     };
-    let result = clean_ordered(&items, cat, opts, progress, before, &mut recorder);
+    let mut result = clean_ordered(&items, cat, opts, progress, before, &mut recorder);
     recorder.finish(result.disk_free_after, result.cancelled);
-    Ok((result, recorder.warning))
+    result.snapshot_warning = recorder.warning;
+    Ok(result)
 }
 
 fn ordered_items(items: &[Item]) -> Vec<&Item> {
@@ -1426,9 +1422,6 @@ fn clean_ordered(
         items.iter().filter(|o| o.path.starts_with(&prefix)).map(|o| o.bytes).sum()
     };
     for (idx, &item) in items.iter().enumerate() {
-        if !recorder.can_continue() {
-            break;
-        }
         if CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
             cancelled = true;
             break;
@@ -1570,6 +1563,7 @@ fn clean_ordered(
         disk_free_after: after,
         results,
         snapshot_note,
+        snapshot_warning: None,
         read_only: (read_only() && opts.dry_run).then(|| READ_ONLY_NOTE.to_string()),
     }
 }

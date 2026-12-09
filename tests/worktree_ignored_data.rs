@@ -6,8 +6,11 @@
 //! and POO_HOME. One test: env vars are process-wide.
 #![cfg(unix)]
 
+mod clean_support;
+
+use clean_support::clean;
 use poo::catalog;
-use poo::clean::{self, CleanOptions};
+use poo::clean::CleanOptions;
 use poo::config::Config;
 use poo::model::*;
 use poo::scan::{self, ScanOptions};
@@ -111,7 +114,7 @@ fn ignored_data_is_backed_up_or_keeps_the_worktree() {
 
     // Cleaning A (pretend cold) backs up the data and removes the worktree.
     let force = CleanOptions { mode: RiskLevel::Force, backup: cfg.backup.clone(), ..Default::default() };
-    let res = clean::clean(&[ia.clone()], &cat, &force);
+    let res = clean(&[ia.clone()], &cat, &force);
     assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
     let notes = res.results[0].notes.join("\n");
     assert!(notes.contains("of ignored data") && notes.contains("runs/"), "{}", notes);
@@ -127,7 +130,7 @@ fn ignored_data_is_backed_up_or_keeps_the_worktree() {
     let mut stale = ib.clone();
     stale.risks.retain(|r| r.tag != "ignored-data");
     stale.tier = Tier::Cold;
-    let res = clean::clean(&[stale.clone()], &cat, &force);
+    let res = clean(&[stale.clone()], &cat, &force);
     assert_eq!(res.results[0].status, "skipped", "{:?}", res.results[0]);
     let why = res.results[0].reason.clone().unwrap();
     assert!(why.contains("scratch/") && why.contains("--dangerously-include-protected"), "{}", why);
@@ -135,7 +138,7 @@ fn ignored_data_is_backed_up_or_keeps_the_worktree() {
 
     // Danger mode erases it and says so.
     let danger = CleanOptions { mode: RiskLevel::Danger, backup: cfg.backup.clone(), ..Default::default() };
-    let res = clean::clean(&[stale], &cat, &danger);
+    let res = clean(&[stale], &cat, &danger);
     assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
     assert!(res.results[0].notes.iter().any(|n| n.starts_with("erased") && n.contains("scratch/")), "{:?}", res.results[0].notes);
     assert!(res.results[0].warnings.iter().any(|w| w.starts_with("ignored-data")), "{:?}", res.results[0].warnings);
@@ -146,7 +149,7 @@ fn ignored_data_is_backed_up_or_keeps_the_worktree() {
     assert!(!poo::config::BackupConfig::default().ignored_data, "opt-in");
     let off = CleanOptions { mode: RiskLevel::Force, ..Default::default() };
     let before = poo::backup::list().len();
-    let res = clean::clean(&[ic], &cat, &off);
+    let res = clean(&[ic], &cat, &off);
     assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
     assert!(res.results[0].notes.iter().any(|n| n.starts_with("erased") && n.contains("notes/") && n.contains("backup.ignored_data")), "{:?}", res.results[0].notes);
     assert_eq!(poo::backup::list().len(), before);

@@ -374,7 +374,10 @@ fn log_line(line: &str) {
 
 /// One exclusive runner at a time (scheduler, app and CLI cleans). The holder writes who it
 /// is into the lock file, so a clean that has to wait can say what it is waiting for.
-pub struct RunLock(#[allow(dead_code)] std::fs::File);
+pub struct RunLock {
+    file: std::fs::File,
+    holder: Holder,
+}
 
 /// Who holds the run lock, as its holder wrote it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -382,6 +385,8 @@ pub struct Holder {
     pub pid: u32,
     pub actor: String,
     pub since: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) snapshot: Option<String>,
 }
 
 impl Holder {
@@ -412,18 +417,31 @@ fn run_lock_path() -> PathBuf {
 impl RunLock {
     /// Takes the lock if nobody holds it.
     pub fn try_acquire(actor: &str) -> Option<RunLock> {
-        use std::io::{Seek, Write};
         use std::os::unix::io::AsRawFd;
         let _ = std::fs::create_dir_all(state_dir());
-        let mut f = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(run_lock_path()).ok()?;
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(run_lock_path()).ok()?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return None;
         }
-        let h = Holder { pid: std::process::id(), actor: actor.to_string(), since: now() };
-        if f.set_len(0).is_ok() && f.rewind().is_ok() {
-            let _ = f.write_all(serde_json::to_string(&h).unwrap_or_default().as_bytes());
+        let holder = Holder { pid: std::process::id(), actor: actor.to_string(), since: now(), snapshot: None };
+        let lock = RunLock { file, holder };
+        lock.write_holder(&lock.holder);
+        Some(lock)
+    }
+
+    pub(crate) fn set_snapshot(&self, name: &str) {
+        let holder = Holder { snapshot: Some(name.to_string()), ..self.holder.clone() };
+        self.write_holder(&holder);
+    }
+
+    fn write_holder(&self, holder: &Holder) {
+        use std::io::Seek;
+        let mut file = &self.file;
+        if let Ok(note) = serde_json::to_vec(holder) {
+            if file.set_len(0).is_ok() && file.rewind().is_ok() {
+                let _ = file.write_all(&note);
+            }
         }
-        Some(RunLock(f))
     }
 
     /// Waits up to `timeout` for the lock, calling `waiting` with the holder about once a
@@ -455,7 +473,7 @@ impl RunLock {
 /// can tell a clean is running without touching the lock itself.
 impl Drop for RunLock {
     fn drop(&mut self) {
-        let _ = self.0.set_len(0);
+        let _ = self.file.set_len(0);
     }
 }
 
@@ -514,7 +532,7 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
         }
     }
     // Not needed is decided without the lock; a busy lock is retried on the next tick.
-    let Some(_lock) = RunLock::try_acquire(&format!("schedule:{}", s.id)) else {
+    let Some(lock) = RunLock::try_acquire(&format!("schedule:{}", s.id)) else {
         return Ok(RunRecord { at: now(), status: "busy".into(), free_after: disk.free, message: busy_message(), ..Default::default() });
     };
     // Always rescan (from the journal when possible): never act on an old picture of the disk.
@@ -563,23 +581,26 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
     }
     let mut opts = CleanOptions::from_config(&ctx.cfg, RiskLevel::Standard, dry_run, &format!("schedule:{}", s.id));
     opts.max_tier = Some(cap);
-    let guard = s.when_free_below.is_some();
-    let context = clean::RunContext { plan: Some(&s.plan), low_disk_guard: guard };
-    let (res, warning) = match clean::clean_recorded(&plan.items, &ctx.cat, &opts, None, context) {
+    let context = clean::RunContext {
+        plan: Some(&s.plan),
+        lock: Some(&lock),
+        allow_snapshot_failure: s.plan == "emergency",
+    };
+    let res = match clean::clean_recorded(&plan.items, &ctx.cat, &opts, None, context) {
         Ok(result) => result,
         Err(message) => {
             log_line(&format!("{}: {}", s.id, message));
             return Ok(RunRecord { at: now(), status: "error".into(), free_after: report.disk.free, message, ..Default::default() });
         }
     };
-    if let Some(message) = &warning {
+    if let Some(message) = &res.snapshot_warning {
         log_line(&format!("{}: {}", s.id, message));
     }
     let mut report = report;
     if !dry_run {
         crate::ops::forget_cleaned(ctx, &mut report, &res);
     }
-    let status = if dry_run { "dry-run" } else if warning.is_some() && !guard { "error" } else { "ran" };
+    let status = if dry_run { "dry-run" } else { "ran" };
     let rec = RunRecord {
         at: now(),
         status: status.into(),
@@ -588,7 +609,7 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
         skipped: res.skipped,
         failed: res.failed,
         free_after: res.disk_free_after,
-        message: warning.or(res.read_only.clone()).or_else(|| res.snapshot_note.clone()).unwrap_or_else(|| {
+        message: res.snapshot_warning.or(res.read_only).or(res.snapshot_note).unwrap_or_else(|| {
             if escalated {
                 format!("still below {} after cleaning what nothing uses, so it also cleaned items in use", s.when_free_below.as_deref().unwrap_or_default())
             } else {

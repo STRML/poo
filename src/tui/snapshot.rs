@@ -220,7 +220,9 @@ fn screens(app: &mut App) -> Vec<(&'static str, Box<dyn Fn(&mut App)>)> {
                     warnings: vec![],
                     notes: notes.into_iter().map(String::from).collect(),
                 };
-                let mut res = crate::clean::clean_with(&[], &a.ctx.cat, &a.clean_options(RiskLevel::Standard, false, true), None);
+                let opts = a.clean_options(RiskLevel::Standard, false, true);
+                let mut res = crate::clean::not_started(&opts);
+                res.cancelled = false;
                 res.dry_run = false;
                 res.background_delete = true;
                 res.freed_bytes = 46_900_000_000;

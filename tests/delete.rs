@@ -5,6 +5,9 @@
 //! process-wide.
 #![cfg(unix)]
 
+mod clean_support;
+
+use clean_support::clean;
 use poo::catalog;
 use poo::clean::{self, CleanOptions};
 use poo::config::Config;
@@ -153,7 +156,7 @@ cost = "none"
     flat_item.meta.insert("contents".into(), true.into());
     let bg = CleanOptions { background_delete: true, mode: RiskLevel::Force, ..Default::default() };
     let items = [item(&big, "fake.big", ActionKind::Delete, 3_000_000), flat_item];
-    let res = clean::clean(&items, &cat, &bg);
+    let res = clean(&items, &cat, &bg);
     for r in &res.results {
         assert_eq!(r.status, "cleaned", "{:?}", r);
     }
@@ -194,16 +197,19 @@ cost = "none"
     std::fs::remove_dir_all(&staging).unwrap();
     assert_outside_intact(&outside);
 
-    // 4. When the graveyard cannot be used (another volume, a broken state folder), the item
-    // is erased in place, in the foreground.
-    std::fs::write(base.join("not-a-folder"), "").unwrap();
-    std::env::set_var("POO_STATE_DIR", base.join("not-a-folder/state"));
+    // 4. A blocked graveyard sends clean to the foreground fallback. The run lock and
+    // snapshot still need writable state.
+    let graveyard = delete::graveyard();
+    let saved_graveyard = base.join("saved-graveyard");
+    std::fs::rename(&graveyard, &saved_graveyard).unwrap();
+    std::fs::File::create(&graveyard).unwrap();
     std::fs::create_dir_all(flat.join("again")).unwrap();
     std::fs::write(flat.join("again/f"), "x").unwrap();
     let mut flat_again = item(&flat, "fake.flat", ActionKind::Delete, 4096);
     flat_again.meta.insert("contents".into(), true.into());
-    let res = clean::clean(&[item(&home.join("tools/other"), "fake.other", ActionKind::Delete, 5000), flat_again], &cat, &bg);
-    std::env::remove_var("POO_STATE_DIR");
+    let res = clean(&[item(&home.join("tools/other"), "fake.other", ActionKind::Delete, 5000), flat_again], &cat, &bg);
+    std::fs::remove_file(&graveyard).unwrap();
+    std::fs::rename(&saved_graveyard, &graveyard).unwrap();
     let again = res.results.iter().find(|r| r.path.ends_with("tools/flat")).unwrap();
     assert_eq!(again.status, "cleaned", "{:?}", again);
     assert!(flat.exists() && std::fs::read_dir(&flat).unwrap().next().is_none());
@@ -238,7 +244,7 @@ cost = "none"
         i.repo = Some(repo.to_string_lossy().to_string());
         i
     };
-    let res = clean::clean(&[worktree(&wt)], &cat, &bg);
+    let res = clean(&[worktree(&wt)], &cat, &bg);
     assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
     assert!(!wt.exists());
     assert!(res.erasing_bytes > 0, "the ignored folders are erased in the background");
@@ -257,7 +263,7 @@ cost = "none"
     std::fs::write(wt3.join("newmod/out/lib.o"), vec![0u8; 4000]).unwrap();
     let mut it = worktree(&wt3);
     it.meta.insert("artifacts".into(), serde_json::json!([wt3.join("newmod/out").to_string_lossy()]));
-    let res = clean::clean(&[it], &cat, &bg);
+    let res = clean(&[it], &cat, &bg);
     assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
     assert!(res.results[0].notes.iter().any(|n| n.contains("stashed uncommitted work")), "{:?}", res.results[0]);
     let stashed = Command::new("git").args(["show", "--name-only", "--format=", "stash@{0}^3"]).current_dir(&repo).output().unwrap();
@@ -265,7 +271,7 @@ cost = "none"
     assert!(stashed.contains("newmod/lib.rs") && !stashed.contains("newmod/out"), "source stashed, build output not: {}", stashed);
 
     git(&repo, &["worktree", "lock", "--reason", "test", &wt2.to_string_lossy()]);
-    let res = clean::clean(&[worktree(&wt2)], &cat, &bg);
+    let res = clean(&[worktree(&wt2)], &cat, &bg);
     assert_eq!(res.results[0].status, "failed", "{:?}", res.results[0]);
     assert!(wt2.join("node_modules/pkg3/package.json").exists(), "ignored folders went back after git refused");
     assert!(wt2.join("index.js").exists());

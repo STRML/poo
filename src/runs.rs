@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -65,7 +65,7 @@ pub(crate) fn directory() -> PathBuf {
 pub(crate) struct Recorder {
     run: Option<(String, Snapshot)>,
     pub(crate) warning: Option<String>,
-    guard: bool,
+    last_saved: Option<Instant>,
 }
 
 impl Recorder {
@@ -75,12 +75,10 @@ impl Recorder {
         plan: Option<&str>,
         free: u64,
         keep_days: u32,
-        guard: bool,
+        allow_snapshot_failure: bool,
+        lock: Option<&crate::schedule::RunLock>,
     ) -> Result<Self, String> {
-        let mut recorder = Self {
-            guard,
-            ..Self::default()
-        };
+        let mut recorder = Self::default();
         if !items.is_empty() {
             let time = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -123,14 +121,15 @@ impl Recorder {
                 free_after: None,
                 totals: None,
             };
-            if let Err(error) = write(&name, &snapshot) {
-                let warning = format!("snapshot unwritable: {error}");
-                if !guard {
+            if let Some(lock) = lock {
+                lock.set_snapshot(&name);
+            }
+            recorder.run = Some((name, snapshot));
+            recorder.save(true);
+            if !allow_snapshot_failure {
+                if let Some(warning) = recorder.warning {
                     return Err(warning);
                 }
-                recorder.warning = Some(warning);
-            } else {
-                recorder.run = Some((name, snapshot));
             }
         }
         prune(keep_days);
@@ -139,10 +138,6 @@ impl Recorder {
 
     pub(crate) fn name(&self) -> Option<&str> {
         self.run.as_ref().map(|(name, _)| name.as_str())
-    }
-
-    pub(crate) fn can_continue(&self) -> bool {
-        self.guard || self.warning.is_none()
     }
 
     pub(crate) fn record(
@@ -157,7 +152,9 @@ impl Recorder {
             item.outcome = outcome;
             item.reason = reason.map(String::from);
             item.freed_bytes = Some(freed_bytes);
-            self.save();
+            if self.last_saved.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                self.save(false);
+            }
         }
     }
 
@@ -182,14 +179,16 @@ impl Recorder {
             run.finished_at = Some(crate::util::now());
             run.free_after = Some(free_after);
             run.totals = Some(totals);
-            self.save();
+            self.save(true);
         }
     }
 
-    fn save(&mut self) {
-        if self.warning.is_none() {
-            if let Some((name, run)) = &self.run {
-                if let Err(error) = write(name, run) {
+    fn save(&mut self, durable: bool) {
+        if let Some((name, run)) = &self.run {
+            match write(name, run, durable) {
+                Ok(()) => self.last_saved = Some(Instant::now()),
+                Err(error) => {
+                    self.last_saved = None;
                     self.warning = Some(format!("snapshot unwritable: {error}"));
                 }
             }
@@ -197,7 +196,7 @@ impl Recorder {
     }
 }
 
-fn write(name: &str, snapshot: &Snapshot) -> io::Result<()> {
+fn write(name: &str, snapshot: &Snapshot, durable: bool) -> io::Result<()> {
     let dir = directory();
     fs::create_dir_all(&dir)?;
     let path = dir.join(name);
@@ -210,8 +209,14 @@ fn write(name: &str, snapshot: &Snapshot) -> io::Result<()> {
         let mut writer = BufWriter::new(file);
         serde_json::to_writer(&mut writer, snapshot)?;
         writer.flush()?;
-        writer.get_ref().sync_all()?;
-        fs::rename(&tmp, &path)
+        if durable {
+            writer.get_ref().sync_all()?;
+        }
+        fs::rename(&tmp, &path)?;
+        if durable {
+            fs::File::open(&dir)?.sync_all()?;
+        }
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(tmp);

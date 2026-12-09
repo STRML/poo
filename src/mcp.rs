@@ -358,7 +358,7 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
             opts.max_tier = Some(if as_approved { Tier::Warm } else { limit });
             opts.unattended = !as_approved;
             // Waits a minute for another clean (the low-disk guard, the app) before giving up.
-            let _lock = if dry {
+            let lock = if dry {
                 None
             } else {
                 match crate::schedule::RunLock::acquire_wait("mcp", std::time::Duration::from_secs(60), &|_| {}, &|| false) {
@@ -369,7 +369,12 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
                     }
                 }
             };
-            let res = clean::clean(&items, &ctx.cat, &opts);
+            let context = clean::RunContext {
+                plan: a.get("plan").and_then(Value::as_str).filter(|_| id_keys.is_none()),
+                lock: lock.as_ref(),
+                ..Default::default()
+            };
+            let res = clean::clean_recorded(&items, &ctx.cat, &opts, None, context).map_err(|message| anyhow!(message))?;
             if !dry {
                 ops::forget_cleaned(ctx, &mut r, &res);
             }

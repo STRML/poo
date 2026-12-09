@@ -5,8 +5,11 @@
 //! Everything runs in a throwaway HOME and POO_HOME. One test: env vars are process-wide.
 #![cfg(unix)]
 
+mod clean_support;
+
+use clean_support::clean;
 use poo::catalog;
-use poo::clean::{self, CleanOptions};
+use poo::clean::CleanOptions;
 use poo::config::Config;
 use poo::model::*;
 use poo::scan::{self, ScanOptions};
@@ -121,7 +124,7 @@ fn ignored_data_edges_keep_or_back_up_the_data() {
     let is = item_at(&report, &small);
     let roots = is.meta.get("ignored_data").map(|d| d["roots"].to_string()).unwrap_or_default();
     assert!(roots.contains("game.sav"), "{:?}", is.meta);
-    let res = clean::clean(&[is], &cat, &force);
+    let res = clean(&[is], &cat, &force);
     assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
     assert!(!small.exists());
     let backup = poo::backup::list().into_iter().find(|b| b.source == small.to_string_lossy()).expect("a backup of wt-small");
@@ -147,7 +150,7 @@ fn ignored_data_edges_keep_or_back_up_the_data() {
         let mut stale = il.clone();
         stale.risks.retain(|r| r.tag != "ignored-data");
         stale.tier = Tier::Cold;
-        let res = clean::clean(&[stale], &cat, &force);
+        let res = clean(&[stale], &cat, &force);
         assert_eq!(res.results[0].status, "skipped", "{:?}", res.results[0]);
         let why = res.results[0].reason.clone().unwrap();
         assert!(why.contains("locked/") && why.contains("--dangerously-include-protected"), "{}", why);
@@ -158,7 +161,7 @@ fn ignored_data_edges_keep_or_back_up_the_data() {
     // 3. What a checkout inside an ignored folder ignores is backed up with the rest.
     let inn = item_at(&report, &nested);
     assert!(!inn.risks.iter().any(|r| r.tag == "ignored-data" || r.tag == "nested-checkout"), "{:?}", inn.risks);
-    let res = clean::clean(&[inn], &cat, &force);
+    let res = clean(&[inn], &cat, &force);
     assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
     assert!(!nested.exists());
     let backup = poo::backup::list().into_iter().find(|b| b.source == nested.to_string_lossy()).expect("a backup of wt-nested");
@@ -171,7 +174,7 @@ fn ignored_data_edges_keep_or_back_up_the_data() {
     let mut stale = io.clone();
     stale.risks.retain(|r| r.tag != "ignored-data");
     stale.tier = Tier::Cold;
-    let res = clean::clean(&[stale], &cat, &force);
+    let res = clean(&[stale], &cat, &force);
     assert_eq!(res.results[0].status, "skipped", "{:?}", res.results[0]);
     let why = res.results[0].reason.clone().unwrap();
     assert!(why.contains("big/") && why.contains("notes/"), "{}", why);
@@ -191,7 +194,7 @@ fn ignored_data_edges_keep_or_back_up_the_data() {
     let shown = ip.safeguards.iter().find(|s| s.starts_with("Erases")).unwrap_or_else(|| panic!("{:?}", ip.safeguards));
     assert!(shown.contains("notes/") && shown.contains("scratch/"), "{}", shown);
     let before = poo::backup::list().len();
-    let res = clean::clean(&[ip], &cat, &CleanOptions { mode: RiskLevel::Force, backup: off.backup.clone(), ..Default::default() });
+    let res = clean(&[ip], &cat, &CleanOptions { mode: RiskLevel::Force, backup: off.backup.clone(), ..Default::default() });
     assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
     let note = res.results[0].notes.iter().find(|n| n.starts_with("erased")).unwrap_or_else(|| panic!("{:?}", res.results[0].notes));
     assert!(note.contains("notes/") && note.contains("backup.ignored_data"), "{}", note);

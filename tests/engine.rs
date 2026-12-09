@@ -3,6 +3,9 @@
 //! scanned, cleaned or run. One test: env vars are process-wide.
 #![cfg(unix)]
 
+mod clean_support;
+
+use clean_support::clean;
 use poo::catalog;
 use poo::clean::{self, floor_check, CleanOptions};
 use poo::config::Config;
@@ -146,14 +149,14 @@ recommend = "Manage it in Fake.app"
 
     // C12: the probe says no -> skipped, nothing ran.
     let real = CleanOptions { dry_run: false, ..Default::default() };
-    let res = clean::clean(&[fake.clone()], &cat, &real);
+    let res = clean(&[fake.clone()], &cat, &real);
     assert_eq!(res.results[0].status, "skipped", "{:?}", res.results[0]);
     assert!(res.results[0].reason.as_deref().unwrap().contains("said no"));
     assert!(cache.join("big1").exists());
 
     // Probe yes -> the command runs and freed bytes come from re-measuring the folder.
     std::fs::write(home.join("probe-yes"), "").unwrap();
-    let res = clean::clean(&[fake.clone()], &cat, &real);
+    let res = clean(&[fake.clone()], &cat, &real);
     let r0 = &res.results[0];
     assert_eq!(r0.status, "cleaned", "{:?}", r0);
     assert!(!cache.join("big1").exists() && cache.join("big2").exists(), "only the tool's own cleanup ran");
@@ -225,7 +228,7 @@ recommend = "Manage it in Fake.app"
     assert_eq!(poo::providers::simulator_runtime_exists("ok"), Some(true));
     let mut vanished = item("simruntime://vanished", ActionKind::Command, Some(vec!["xcrun".into(), "simctl".into(), "runtime".into(), "delete".into(), "vanished".into()]));
     vanished.rule = "simulator.runtimes".into();
-    let res = clean::clean(&[vanished], &cat, &real);
+    let res = clean(&[vanished], &cat, &real);
     assert_eq!(res.results[0].reason.as_deref(), Some(clean::GONE), "{:?}", res.results[0]);
 
     // C18: every saved report adds a growth sample.
