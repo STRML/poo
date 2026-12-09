@@ -170,7 +170,7 @@ cost = "none"
     assert_eq!(freed, res.erasing_bytes, "the reaper reports what was buried, without measuring again");
     assert!(delete::pending().is_empty());
     assert_outside_intact(&outside);
-    let history = clean::history(10);
+    let history = clean::history(10, clean::HistoryRows::All);
     assert!(history.iter().any(|h| h["rule"] == "fake.big") && history.iter().any(|h| h["rule"] == "fake.flat"));
 
     // 3. An interrupted reaper: half-erased entries are finished by the next one, staging

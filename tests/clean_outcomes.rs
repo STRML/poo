@@ -84,7 +84,7 @@ cost = "none"
     assert_eq!(res.failed, 1);
     assert_eq!(res.freed_bytes, 0, "nothing was freed");
 
-    let history = clean::history(20);
+    let history = clean::history(20, clean::HistoryRows::All);
     assert!(history.iter().any(|h| h["status"] == "failed" && h["path"] == stuck.to_string_lossy().as_ref() && h["reason"].is_string()), "{:?}", history);
     assert!(history.iter().all(|h| h["bytes"].as_u64() == Some(0)), "no history line claims freed space: {:?}", history);
     let _ = std::fs::remove_dir_all(&base);

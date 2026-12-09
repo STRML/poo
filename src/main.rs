@@ -237,8 +237,14 @@ enum Cmd {
         limit: usize,
         /// Only what came back: cleaned in the last 14 days, then used and rebuilt. These
         /// are places poo cleans too soon for how you work.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["all", "status"])]
         rebuilt: bool,
+        /// Include refusals in the listing.
+        #[arg(long, conflicts_with = "status")]
+        all: bool,
+        /// Show only rows with this status.
+        #[arg(long, value_parser = ["cleaned", "skipped", "failed", "refused"])]
+        status: Option<String>,
     },
     /// Check past cleans for lost commits, rebuilt files and unfinished runs.
     Audit {
@@ -1867,7 +1873,7 @@ fn real_main(cli: Cli) -> R {
                 return Err(CliError::new("audit_findings", report.exit_code, "audit found lost commits, missing backups or interrupted runs"));
             }
         }
-        Cmd::History { limit, rebuilt: true } => {
+        Cmd::History { limit, rebuilt: true, .. } => {
             let r = poo::scan::load_report().ok_or_else(|| CliError::new("not_found", 3, "no report yet").hint("run `poo scan` first"))?;
             let mut back = ops::rebuilt_after_clean(&r, 14);
             back.truncate(limit);
@@ -1889,8 +1895,15 @@ fn real_main(cli: Cli) -> R {
                 }
             }
         }
-        Cmd::History { limit, .. } => {
-            let h = clean::history(limit);
+        Cmd::History { limit, all, status, .. } => {
+            let selection = if let Some(status) = status.as_deref() {
+                clean::HistoryRows::Status(status)
+            } else if all {
+                clean::HistoryRows::All
+            } else {
+                clean::HistoryRows::WithoutRefusals
+            };
+            let h = clean::history(limit, selection);
             if out.json {
                 emit(&out, &json!({"history": h}));
             } else if h.is_empty() {
