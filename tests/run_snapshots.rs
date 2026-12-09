@@ -50,6 +50,16 @@ done
 if [ -n "$4" ]; then
     echo edited >> "$4"
 fi
+if [ -n "${POO_TEST_HISTORY_ERROR:-}" ]; then
+    if [ -d "$2/history.jsonl" ]; then
+        rmdir "$2/history.jsonl"
+    else
+        mkdir "$2/history.jsonl"
+        sleep 1
+        rm -r -- "$1"
+        exit $?
+    fi
+fi
 if [ -n "${POO_TEST_AUDIT:-}" ]; then
     "$POO_TEST_AUDIT" audit --json > "$3.audit" 2> "$3.stderr"
     echo "$?" > "$3.exit"
@@ -106,6 +116,22 @@ fn schedule_records_its_plan_before_first_delete_and_joins_history() {
 }
 
 #[test]
+fn schedule_cleans_artifacts_in_unpushed_and_no_remote_worktrees() {
+    for (name, remote) in [("scheduled-unpushed", true), ("scheduled-no-remote", false)] {
+        let s = Sandbox::new(name);
+        s.init_repo(remote);
+        let wt = s.worktree();
+        s.commit(&wt, "local-only.txt");
+        let artifact = s.build(&wt);
+        let run = s.json(&["schedule", "run", "nightly"]);
+        assert_eq!(run["cleaned"], 1, "{name}: {run}");
+        assert!(!artifact.exists(), "{name}: {}", artifact.display());
+        assert!(wt.join("local-only.txt").exists());
+        assert_scheduled_run(&s, "schedule:nightly", 1);
+    }
+}
+
+#[test]
 fn audit_reports_a_live_clean_as_running() {
     let s = Sandbox::new("running");
     let cache = observed_cleanup(&s, None);
@@ -127,6 +153,26 @@ fn audit_reports_a_live_clean_as_running() {
     assert_eq!(report["summary"]["counts"]["running"], 1);
     assert_eq!(report["runs"][0]["status"], "running");
     assert_eq!(report["runs"][0]["interrupted"], false);
+}
+
+#[test]
+fn audit_counts_history_errors_while_a_run_is_active() {
+    let s = Sandbox::new("running-history-error");
+    let first = observed_cleanup(&s, None);
+    let second = s.dev.join("observed-cache");
+    fs::create_dir(&second).unwrap();
+    fs::write(second.join("blob"), vec![b'x'; 65536]).unwrap();
+    let out = s.cmd().args(["schedule", "run", "nightly", "--json"])
+        .env("POO_TEST_HISTORY_ERROR", "1")
+        .env("POO_TEST_AUDIT", env!("CARGO_BIN_EXE_poo"))
+        .output().unwrap();
+    assert!(out.status.success(), "{}", describe(&out));
+    assert_eq!(output_json(&out)["cleaned"], 2);
+    assert!(!first.exists() && !second.exists());
+    let report: Value = serde_json::from_slice(&fs::read(s.root.join("seen-before-delete.audit")).unwrap()).unwrap();
+    assert_eq!(report["runs"][0]["status"], "running");
+    assert_eq!(report["summary"]["counts"], json!({"running": 1, "history-error": 1}));
+    assert_eq!(report["exit_code"], 3);
 }
 
 #[test]
@@ -313,6 +359,69 @@ exec /usr/bin/git "$@"
     assert!(item["note"].as_str().unwrap().contains("could not append clean history"));
     assert_eq!(item["recovery"]["stash"], oid, "{item}");
     assert!(item["recovery"]["note"].as_str().unwrap().contains(&oid), "{item}");
+}
+
+#[test]
+fn stash_message_and_rescue_name_are_saved_before_git_stash() {
+    for (name, untracked) in [("before-push", true), ("before-store", false)] {
+        let s = Sandbox::new(name);
+        s.init_repo(true);
+        let wt = s.worktree();
+        s.git(&wt, &["switch", "--detach"]);
+        s.commit(&wt, "detached.txt");
+        fs::write(wt.join(if untracked { "notes.txt" } else { "base.txt" }), "local work").unwrap();
+        s.scan();
+        let item = s.item(&wt);
+        s.wrap_git(r#"#!/bin/sh
+case " $* " in
+  *" stash push "*|*" stash store "*)
+    set -e
+    cp "$POO_HOME"/state/runs/*.json "$POO_HOME/before-stash.json"
+    (while [ "$1" != -m ]; do shift; done
+     printf '%s' "$2" > "$POO_HOME/stash-message")
+    ;;
+esac
+exec /usr/bin/git "$@"
+"#);
+        let clean = s.json(&["clean", item["id"].as_str().unwrap(), "--yes", "--dangerously-include-protected"]);
+        assert_eq!(clean["cleaned"], 1, "{clean}");
+        let snapshot: Value = serde_json::from_slice(&fs::read(s.root.join("poo/before-stash.json")).unwrap()).unwrap();
+        let message = fs::read_to_string(s.root.join("poo/stash-message")).unwrap();
+        let pending = &snapshot["items"][0];
+        assert_eq!(pending["outcome"], "pending");
+        assert_eq!(pending["recovery"]["stash_message"], message, "{name}: {pending}");
+        let row = s.history().remove(0);
+        assert_eq!(pending["recovery"]["rescue_branch"], row["evidence"]["rescue_branch"], "{pending}");
+        let audit = s.cmd().args(["audit", "--text", "--all"]).output().unwrap();
+        assert!(audit.status.success(), "{}", describe(&audit));
+        let text = String::from_utf8(audit.stdout).unwrap();
+        assert!(text.contains(&message), "{text}");
+        assert!(text.contains(row["evidence"]["stash"].as_str().unwrap()), "{text}");
+        assert!(text.contains(row["evidence"]["rescue_branch"].as_str().unwrap()), "{text}");
+    }
+}
+
+#[test]
+fn failed_pre_stash_snapshot_save_refuses_to_stash() {
+    let s = Sandbox::new("pre-stash-save-fails");
+    s.init_repo(true);
+    let wt = s.worktree();
+    let notes = wt.join("notes.txt");
+    fs::write(&notes, "untracked work").unwrap();
+    s.scan();
+    let item = s.item(&wt);
+    s.wrap_git(r#"#!/bin/sh
+for snapshot in "$POO_HOME"/state/runs/*.json; do
+  if [ -f "$snapshot" ]; then mkdir -p "$snapshot.tmp"; fi
+done
+exec /usr/bin/git "$@"
+"#);
+    let clean = s.clean(&item, true);
+    assert_eq!(clean["skipped"], 1, "{clean}");
+    assert!(clean["results"][0]["reason"].as_str().unwrap().contains("snapshot unwritable"), "{clean}");
+    assert_eq!(fs::read_to_string(&notes).unwrap(), "untracked work");
+    assert!(s.git(&s.repo, &["stash", "list"]).is_empty());
+    assert_eq!(s.history()[0]["status"], "refused");
 }
 
 #[test]
