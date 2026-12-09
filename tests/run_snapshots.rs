@@ -240,6 +240,15 @@ fn history_append_failure_warns_and_leaves_a_snapshot_note() {
     let runs = s.snapshots();
     assert_eq!(runs[0].1["items"][0]["outcome"], "cleaned");
     assert!(runs[0].1["items"][0]["note"].as_str().unwrap().contains("could not append clean history"));
+    assert!(runs[0].1["finished_at"].is_i64());
+    fs::remove_dir(s.state.join("history.jsonl")).unwrap();
+
+    let audit = s.cmd().args(["audit", "--json"]).output().unwrap();
+    assert_eq!(audit.status.code(), Some(3), "{}", describe(&audit));
+    let report = output_json(&audit);
+    assert_eq!(report["summary"]["counts"]["history-error"], 1);
+    assert_eq!(report["runs"][0]["run"], runs[0].0);
+    assert_eq!(report["runs"][0]["status"], "history-error");
 }
 
 #[test]

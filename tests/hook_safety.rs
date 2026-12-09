@@ -20,6 +20,7 @@ fn hook_fails_closed_when_snapshot_is_blocked() {
 fn hook_excludes_unpushed_worktree_if_commit_arrives_after_landed_check() {
     let s = audit_support::Sandbox::new("hook-scan-race");
     let wt = hook_worktree(&s);
+    let build = s.build(&wt);
     let counter = s.root.join("merge-base-count");
     install_hook_script(&s.root.join("bin/git"), r#"#!/bin/sh
 case "$*" in
@@ -40,9 +41,27 @@ exec /usr/bin/git "$@"
         .output().unwrap();
     assert!(out.status.success(), "{}", audit_support::describe(&out));
     assert!(wt.join("late.txt").exists());
+    assert!(build.exists(), "hook removed a build inside the unpushed worktree");
     assert_eq!(s.git(&wt, &["log", "-1", "--format=%s"]), "late commit");
     let log = std::fs::read_to_string(s.state.join("hooks.log")).unwrap();
     assert!(log.contains("1 commits on no remote"), "{log}");
+    assert!(s.history().is_empty());
+}
+
+#[test]
+fn always_hook_keeps_artifacts_inside_unpushed_worktrees() {
+    let s = audit_support::Sandbox::new("hook-always-unpushed");
+    let wt = hook_worktree(&s);
+    s.commit(&wt, "local.txt");
+    let build = s.build(&wt);
+    let config = s.root.join("poo/config/config.toml");
+    let cfg = std::fs::read_to_string(&config).unwrap()
+        .replace("[hooks]", "[hooks]\non_agent_done = \"always\"");
+    std::fs::write(config, cfg).unwrap();
+
+    let out = done_hook(&s, &wt).output().unwrap();
+    assert!(out.status.success(), "{}", audit_support::describe(&out));
+    assert!(build.exists(), "hook removed a build inside the unpushed worktree");
     assert!(s.history().is_empty());
 }
 
