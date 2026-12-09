@@ -1016,7 +1016,7 @@ fn print_history(h: &[Value]) {
         let when = poo::util::age(e["at"].as_i64().unwrap_or(0));
         let path = tilde(std::path::Path::new(e["path"].as_str().unwrap_or("")));
         let (what, tail) = match e["status"].as_str() {
-            Some(s @ ("skipped" | "failed")) => (st.dim(&format!("{:>9}", s)), e["reason"].as_str().map(|r| format!("  {}", r)).unwrap_or_default()),
+            Some(s @ ("skipped" | "failed" | "refused")) => (st.dim(&format!("{:>9}", s)), e["reason"].as_str().map(|r| format!("  {}", r)).unwrap_or_default()),
             _ => (st.bold(&format!("{:>9}", bytes(e["bytes"].as_u64().unwrap_or(0)))), String::new()),
         };
         let room = w.saturating_sub(9 + 2 + 9 + 2 + who_w + 2).max(16);
