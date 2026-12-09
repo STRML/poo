@@ -280,6 +280,18 @@ fn lost_head_and_dropped_stash_are_both_reported() {
 }
 
 #[test]
+fn head_note_does_not_replace_the_backup_note() {
+    let s = checked_worktree("squashed-legacy-stash", false, true);
+    let mut row = s.history().remove(0);
+    row["evidence"]["stash_message"] = json!("poo: legacy label");
+    fs::write(s.state.join("history.jsonl"), format!("{row}\n")).unwrap();
+    let item = &audit(&s, 0, &[])["items"][0];
+    assert_eq!(item["verdict"], "unverifiable", "{item}");
+    assert_eq!(item["backup_note"], "could not verify Git backups", "{item}");
+    assert_eq!(item["verdict_note"], "landed, branch since deleted or moved", "{item}");
+}
+
+#[test]
 fn audit_fails_loudly_on_malformed_history_and_keeps_valid_rows() {
     let s = Sandbox::new("malformed-history");
     let history = s.state.join("history.jsonl");

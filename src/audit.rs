@@ -318,7 +318,7 @@ fn audit_backups(row: &mut Value) -> Option<&'static str> {
         return None;
     }
     let Some(repo) = evidence["repo"].as_str().map(Path::new) else {
-        row["verdict_note"] = json!("could not verify Git backups without a repository");
+        row["backup_note"] = json!("could not verify Git backups without a repository");
         return Some("unverifiable");
     };
     if !repo_exists(repo) {
@@ -340,7 +340,7 @@ fn audit_backups(row: &mut Value) -> Option<&'static str> {
         (Some(false), _) | (_, Some(false)) => Some("backup-missing"),
         (Some(true), Some(true)) => None,
         _ => {
-            row["verdict_note"] = json!("could not verify Git backups");
+            row["backup_note"] = json!("could not verify Git backups");
             Some("unverifiable")
         }
     }
@@ -420,6 +420,9 @@ impl Report {
                 .map_or_else(String::new, |hours| format!(" after {hours}h"));
             line(format!("{verdict}{timing}  {path}"));
             if let Some(note) = item["verdict_note"].as_str().or(item["reason"].as_str()) {
+                line(format!("  {note}"));
+            }
+            if let Some(note) = item["backup_note"].as_str() {
                 line(format!("  {note}"));
             }
         }
