@@ -26,9 +26,11 @@ pub struct Backup {
     /// Repository holding the stash or branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
-    /// Branch name, or the stash message used to find the stash.
+    /// Branch name or stash label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r#ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oid: Option<String>,
     #[serde(default)]
     pub files: u64,
     #[serde(default)]
@@ -36,10 +38,24 @@ pub struct Backup {
     /// Filled in when listing.
     #[serde(default)]
     pub exists: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unverified: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 pub fn dir() -> PathBuf {
     state_dir().join("backups")
+}
+
+pub fn lock_mutation(dry_run: bool) -> std::result::Result<Option<crate::schedule::RunLock>, crate::schedule::Busy> {
+    if dry_run || crate::clean::read_only() {
+        return Ok(None);
+    }
+    crate::schedule::RunLock::acquire_wait("backups", std::time::Duration::ZERO, &|_| {}, &|| false)
+        .map(Some)
 }
 
 /// Creates a new, empty dated folder for one backup: backups/2026-11-15/194407-label.
@@ -142,35 +158,33 @@ fn git(dir: &str, args: &[&str]) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// `stash@{n}` currently holding the stash with this message.
-fn find_stash(repo: &str, message: &str) -> Option<String> {
-    crate::providers::git::stash_by_message(Path::new(repo), message).map(|entry| entry.selector)
+fn find_stash(b: &Backup) -> Option<Option<crate::providers::git::StashEntry>> {
+    crate::providers::git::stash_by_oid(Path::new(b.repo.as_deref()?), b.oid.as_deref()?)
 }
 
-fn exists(b: &Backup) -> bool {
-    match b.kind.as_str() {
+fn exists(b: &Backup) -> Option<bool> {
+    Some(match b.kind.as_str() {
         "files" => b.path.as_deref().map_or(false, |p| Path::new(p).exists()),
-        "stash" => match (&b.repo, &b.r#ref) {
-            (Some(repo), Some(msg)) => find_stash(repo, msg).is_some(),
-            _ => false,
-        },
+        "stash" => find_stash(b)?.is_some(),
         "branch" => match (&b.repo, &b.r#ref) {
             (Some(repo), Some(br)) => git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{}", br)]).is_some(),
             _ => false,
         },
         _ => false,
-    }
+    })
 }
 
-/// All recorded backups that still exist, newest first.
+/// Recorded backups that exist or could not be checked, newest first.
 pub fn list() -> Vec<Backup> {
     let mut v: Vec<Backup> = read_all()
         .into_iter()
         .map(|mut b| {
-            b.exists = exists(&b);
+            let presence = exists(&b);
+            b.exists = presence == Some(true);
+            b.unverified = presence.is_none();
             b
         })
-        .filter(|b| b.exists)
+        .filter(|b| b.exists || b.unverified)
         .collect();
     v.sort_by(|a, b| b.at.cmp(&a.at));
     v
@@ -190,9 +204,15 @@ fn remove(b: &Backup) -> Result<()> {
             }
         }
         "stash" => {
-            let (repo, msg) = (b.repo.as_deref().unwrap_or(""), b.r#ref.as_deref().unwrap_or(""));
-            let r = find_stash(repo, msg).ok_or_else(|| anyhow!("stash not found"))?;
-            git(repo, &["stash", "drop", &r]).ok_or_else(|| anyhow!("git stash drop {} failed", r))?;
+            let entry = find_stash(b).ok_or_else(|| anyhow!("could not verify stash OID"))?
+                .ok_or_else(|| anyhow!("stash not found"))?;
+            let repo = b.repo.as_deref().unwrap_or_default();
+            let current = git(repo, &["rev-parse", "--verify", &entry.selector]);
+            if current.as_deref().map(str::trim) != Some(&entry.oid) {
+                bail!("stash list changed during prune");
+            }
+            git(repo, &["stash", "drop", &entry.selector])
+                .ok_or_else(|| anyhow!("git stash drop {} failed", entry.selector))?;
         }
         "branch" => {
             let (repo, br) = (b.repo.as_deref().unwrap_or(""), b.r#ref.as_deref().unwrap_or(""));
@@ -231,6 +251,11 @@ pub fn prune(ids: &[String], older_than_days: Option<u32>, files_only: bool, dry
             continue;
         }
         if dry_run {
+            if b.kind == "stash" && find_stash(&b).is_none() {
+                res.failed.push((b.id.clone(), "could not verify stash OID".into()));
+                keep.push(b);
+                continue;
+            }
             res.pruned.push(b.id.clone());
             res.freed_bytes += b.bytes;
             keep.push(b);
@@ -241,7 +266,7 @@ pub fn prune(ids: &[String], older_than_days: Option<u32>, files_only: bool, dry
                 res.pruned.push(b.id.clone());
                 res.freed_bytes += b.bytes;
             }
-            Err(e) if !exists(&b) => {
+            Err(e) if exists(&b) == Some(false) => {
                 // Already gone: drop the record.
                 let _ = e;
                 res.pruned.push(b.id.clone());
@@ -294,14 +319,18 @@ pub fn restore(id: &str, to: Option<&Path>) -> Result<(String, u64)> {
             }
             Ok((format!("restored {} into {}", crate::util::plural(n, "file"), tilde(&to)), n))
         }
-        "stash" => Ok((
-            format!(
-                "recreate the worktree, then in it run: git stash apply \"{}\" (find it with git stash list in {})",
-                find_stash(b.repo.as_deref().unwrap_or(""), b.r#ref.as_deref().unwrap_or("")).unwrap_or_default(),
-                tilde(Path::new(b.repo.as_deref().unwrap_or("")))
-            ),
-            0,
-        )),
+        "stash" => {
+            let repo = tilde(Path::new(b.repo.as_deref().unwrap_or_default()));
+            let message = match find_stash(&b) {
+                Some(Some(entry)) => format!("recreate the worktree, then in it run: git stash apply {} (stash in {repo})", entry.oid),
+                Some(None) => bail!("stash not found in {repo}"),
+                None => {
+                    let hint = b.oid.as_deref().or(b.r#ref.as_deref()).unwrap_or_default();
+                    format!("unverified stash in {repo}. Inspect git stash list --format='%H %gs' for {hint:?} before restoring.")
+                }
+            };
+            Ok((message, 0))
+        }
         "branch" => Ok((
             format!("the commits are on branch {}: git worktree add <path> {}", b.r#ref.clone().unwrap_or_default(), b.r#ref.clone().unwrap_or_default()),
             0,

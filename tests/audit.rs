@@ -219,20 +219,19 @@ fn audit_requires_a_pr_base_for_legacy_zero_ahead_evidence() {
 }
 
 #[test]
-fn audit_detects_a_dropped_stash_in_legacy_history_with_the_wrong_hash() {
-    let s = Sandbox::new("legacy-stash-hash");
+fn audit_marks_legacy_stash_evidence_without_oid_unverifiable() {
+    let s = Sandbox::new("legacy-stash-label");
     s.init_repo(true);
     let wt = s.worktree();
     fs::write(wt.join("base.txt"), "uncommitted work").unwrap();
     s.scan();
     assert_eq!(s.clean(&s.item(&wt), true)["cleaned"], 1);
     let mut row = s.history().remove(0);
-    fs::write(s.repo.join("base.txt"), "unrelated work").unwrap();
-    s.git(&s.repo, &["stash", "push", "-m", "unrelated stash"]);
-    row["evidence"]["stash"] = json!(s.git(&s.repo, &["rev-parse", "refs/stash"]));
-    s.git(&s.repo, &["stash", "drop", "stash@{1}"]);
+    let label = s.git(&s.repo, &["stash", "list", "--format=%gs", "-1"]);
+    row["evidence"].as_object_mut().unwrap().remove("stash").unwrap();
+    row["notes"] = json!([format!("stashed uncommitted work as \"{label}\" in fixture (backup old)")]);
     fs::write(s.state.join("history.jsonl"), format!("{row}\n")).unwrap();
-    assert_eq!(audit(&s, 3, &[])["items"][0]["verdict"], "backup-missing");
+    assert_eq!(audit(&s, 0, &[])["items"][0]["verdict"], "unverifiable");
 }
 
 #[test]
@@ -263,7 +262,7 @@ fn stash_evidence_identifies_this_clean_when_another_stash_is_pushed() {
     let item = s.item(&wt);
     s.wrap_git(r#"#!/bin/sh
 case " $* " in
-  *" stash push "*)
+  *" stash store "*)
     /usr/bin/git "$@" || exit
     /usr/bin/git -C "$POO_TEST_REPO" rev-parse refs/stash > "$TMPDIR/own-stash" || exit
     /usr/bin/git -C "$POO_TEST_REPO" -c user.name=test -c user.email=test@example.invalid \
@@ -303,7 +302,6 @@ fn audit_flags_dropped_stash_even_when_the_head_is_landed() {
     let report = audit(&s, 3, &[]);
     assert_eq!(report["summary"]["counts"]["backup-missing"], 1);
     assert_eq!(report["items"][0]["verdict"], "backup-missing");
-    audit_with_backup_noted_only(&s, "stash");
 }
 
 #[test]
@@ -315,12 +313,20 @@ fn audit_requires_the_recorded_oid_when_another_stash_reuses_its_message() {
     s.scan();
     assert_eq!(s.clean(&s.item(&wt), true)["cleaned"], 1);
     let original = s.git(&s.repo, &["rev-parse", "refs/stash"]);
-    let subject = s.git(&s.repo, &["stash", "list", "--format=%gs", "-1"]);
-    let (_, message) = subject.split_once(": ").unwrap();
+    let message = s.git(&s.repo, &["stash", "list", "--format=%gs", "-1"]);
     fs::write(s.repo.join("base.txt"), "replacement changes").unwrap();
-    s.git(&s.repo, &["stash", "push", "-m", message]);
+    let replacement = s.git(&s.repo, &["stash", "create"]);
+    s.git(&s.repo, &["stash", "store", "-m", &message, &replacement]);
     assert_ne!(s.git(&s.repo, &["rev-parse", "refs/stash"]), original);
-    s.git(&s.repo, &["stash", "drop", "stash@{1}"]);
+    let list = s.json(&["backups", "list"]);
+    let backup = &list["backups"][0];
+    assert_eq!(backup["oid"], original);
+    let id = backup["id"].as_str().unwrap();
+    let restore = s.json(&["backups", "restore", id, "--yes"]);
+    assert!(restore["message"].as_str().unwrap().contains(&format!("git stash apply {original}")));
+    let prune = s.json(&["backups", "prune", id, "--yes"]);
+    assert_eq!(prune["pruned"], json!([id]));
+    assert_eq!(s.git(&s.repo, &["stash", "list", "--format=%H"]), replacement);
     assert_eq!(audit(&s, 3, &[])["items"][0]["verdict"], "backup-missing");
 }
 
@@ -384,6 +390,39 @@ exec /usr/bin/git "$@"
     let list = s.json(&["backups", "list"]);
     assert_eq!(list["backups"][0]["oid"], oid);
     assert_eq!(list["backups"][0]["exists"], true);
+}
+
+#[test]
+fn failed_oid_capture_keeps_a_stash_label_for_manual_recovery() {
+    let s = Sandbox::new("stash-rev-parse-failed");
+    s.init_repo(true);
+    let wt = s.worktree();
+    fs::write(wt.join("notes.txt"), "untracked work").unwrap();
+    s.scan();
+    let item = s.item(&wt);
+    s.wrap_git(r#"#!/bin/sh
+case " $* " in
+  *" stash push "*) /usr/bin/git "$@" && touch "$TMPDIR/stashed"; exit $?;;
+  *" rev-parse --verify refs/stash "*) [ ! -f "$TMPDIR/stashed" ] || exit 128;;
+esac
+exec /usr/bin/git "$@"
+"#);
+    let clean = failed_clean(&s, &item);
+    assert_eq!(clean["failed"], 1, "{clean}");
+    assert!(wt.is_dir() && !wt.join("notes.txt").exists());
+    let row = s.history().remove(0);
+    let message = row["evidence"]["stash_message"].as_str().unwrap();
+    assert!(s.git(&s.repo, &["stash", "list", "--format=%gs"]).contains(message));
+    assert!(row["notes"].to_string().contains(message), "{row}");
+    assert!(row["evidence"].get("stash").is_none());
+    let list = s.json(&["backups", "list"]);
+    let backup = &list["backups"][0];
+    assert_eq!(backup["ref"], message);
+    assert_eq!(backup["unverified"], true);
+    assert_eq!(backup["exists"], false);
+    let restore = s.json(&["backups", "restore", backup["id"].as_str().unwrap(), "--yes"]);
+    assert!(restore["message"].as_str().unwrap().contains(message));
+    assert_eq!(audit(&s, 0, &[])["items"][0]["verdict"], "unverifiable");
 }
 
 #[test]

@@ -887,6 +887,8 @@ struct WorktreeRecovery {
     rescue_branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stash_message: Option<String>,
 }
 
 enum CleanFailure {
@@ -904,6 +906,101 @@ impl From<&str> for CleanFailure {
     fn from(reason: &str) -> Self {
         Self::Failed(reason.into())
     }
+}
+
+fn stash_worktree(
+    item: &Item,
+    repo: &str,
+    label: &str,
+    dirty: &git::DirtyState,
+    notes: &mut Vec<String>,
+    recovery: &mut WorktreeRecovery,
+) -> Result<Option<String>, CleanFailure> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("could not timestamp worktree stash: {e}"))?;
+    let stash_label = label.replace(char::is_control, " ");
+    let msg = format!("poo: {stash_label} {} {}-{}", iso8601(stamp.as_secs() as i64), std::process::id(), stamp.subsec_nanos());
+    let tracked_only = dirty.untracked.is_empty();
+    let (oid, pushed) = if tracked_only {
+        let oid = git_out(&item.path, &["stash", "create", &msg])?;
+        if !git::is_oid(&oid) {
+            return Err("could not create a stash of the tracked changes".into());
+        }
+        git_out(&item.path, &["stash", "store", "-m", &msg, &oid])?;
+        (Some(oid), Ok(()))
+    } else {
+        let previous = git::stash_entries(Path::new(repo))
+            .ok_or("could not read the stash list before saving untracked work")?;
+        let mut args: Vec<OsString> = ["--literal-pathspecs", "stash", "push", "--include-untracked", "-m", &msg, "--"]
+            .into_iter().map(OsString::from).collect();
+        args.extend(dirty.modified.iter().cloned());
+        args.extend(dirty.untracked.iter().cloned());
+        let pushed = git_out(&item.path, &args).map(|_| ());
+        let previous = previous.first().map(|entry| entry.oid.as_str());
+        let oid = pushed.as_ref().ok().and_then(|_| new_stash_oid(repo, previous));
+        (oid, pushed)
+    };
+
+    recovery.stash = oid.clone();
+    if oid.is_none() {
+        recovery.stash_message = Some(msg.clone());
+    }
+    let location = tilde(Path::new(repo));
+    let mut note = match &oid {
+        Some(oid) => format!("stashed uncommitted work in {location}; recover with git stash apply {oid}"),
+        None => format!("stash OID unverified in {location}; inspect git stash list for {msg:?}"),
+    };
+    let recorded = crate::backup::record(crate::backup::Backup {
+        id: String::new(),
+        at: now(),
+        kind: "stash".into(),
+        label: label.into(),
+        source: item.path.clone(),
+        item: Some(item.id.clone()),
+        path: None,
+        repo: Some(repo.into()),
+        r#ref: Some(msg),
+        oid: oid.clone(),
+        files: (dirty.modified.len() + dirty.untracked.len()) as u64,
+        bytes: 0,
+        exists: false,
+        unverified: oid.is_none(),
+    });
+    if let Ok(backup) = &recorded {
+        note.push_str(&format!(" (backup {})", backup.id));
+    }
+    notes.push(note);
+    recorded.map_err(|e| format!("could not record worktree stash: {e}"))?;
+    pushed.map_err(|e| format!("could not stash the worktree changes: {e}"))?;
+    let oid = oid.ok_or("could not capture the new stash OID; left the worktree in place")?;
+    if !matches!(git::stash_by_oid(Path::new(repo), &oid), Some(Some(_))) {
+        return Err("could not verify the new stash OID in Git; left the worktree in place".into());
+    }
+    Ok(tracked_only.then_some(oid))
+}
+
+fn new_stash_oid(repo: &str, previous: Option<&str>) -> Option<String> {
+    let repo = Path::new(repo);
+    let tip = git::git(repo, &["rev-parse", "--verify", "refs/stash"], 5)?;
+    let oid = tip.trim();
+    if !git::is_oid(oid) || Some(oid) == previous {
+        return None;
+    }
+    // Another Git process can stash outside poo's run lock. Check the reflog transition
+    // independently of stash list so the OID can still be recorded if listing fails.
+    let reflog = git::git(repo, &["reflog", "show", "-2", "--format=%H", "refs/stash"], 5)?;
+    let mut entries = reflog.lines();
+    (entries.next() == Some(oid) && entries.next() == previous).then(|| oid.to_owned())
+}
+
+fn stashed_worktree_unchanged(wt: &Path, artifacts: &[PathBuf], tracked_stash: Option<&str>) -> bool {
+    let Some(dirty) = git::dirty_state(wt, artifacts) else { return false };
+    if !dirty.untracked.is_empty() {
+        return false;
+    }
+    let Some(oid) = tracked_stash else { return dirty.modified.is_empty() };
+    git::git(wt, &["diff", "--quiet", "--no-ext-diff", "--ignore-submodules=dirty", oid, "--"], 10).is_some()
+        && git::git(wt, &["diff", "--quiet", "--cached", "--no-ext-diff", &format!("{oid}^2"), "--"], 10).is_some()
 }
 
 /// Removes a linked worktree while keeping everything recoverable. Returns whether part of it
@@ -967,9 +1064,11 @@ fn remove_worktree<'a>(item: &'a Item, cat: &Catalog, opts: &CleanOptions, notes
                 path: Some(dest.to_string_lossy().to_string()),
                 repo: Some(repo.clone()),
                 r#ref: None,
+                oid: None,
                 files: copied,
                 bytes: total,
                 exists: true,
+                unverified: false,
             })
             .map_err(|e| format!("could not record worktree backup: {}", e))?;
             let mut what = vec![];
@@ -989,43 +1088,11 @@ fn remove_worktree<'a>(item: &'a Item, cat: &Catalog, opts: &CleanOptions, notes
     if let Some(reason) = dirty_refusal(&dirty, opts) {
         return Err(CleanFailure::Refused(reason));
     }
+    let mut tracked_stash = None;
     if dirty.is_dirty() {
         if cfgb.stash_dirty {
-            // Stash only the real work, never untracked build output, into the stash every
-            // checkout of the repo shares.
-            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                .map_err(|e| format!("could not timestamp worktree stash: {e}"))?;
-            let stash_label = label.replace(char::is_control, " ");
-            let msg = format!("poo: {stash_label} {} {}-{}", iso8601(stamp.as_secs() as i64), std::process::id(), stamp.subsec_nanos());
-            let mut args: Vec<OsString> = vec![
-                "--literal-pathspecs".into(), "stash".into(), "push".into(), "--include-untracked".into(),
-                "-m".into(), msg.clone().into(), "--".into(),
-            ];
-            args.extend(dirty.modified.iter().cloned());
-            args.extend(dirty.untracked.iter().cloned());
-            git_out(&item.path, &args)?;
-            let own = git::stash_by_message(Path::new(&repo), &msg)
-                .ok_or("could not identify this clean's stash; left the worktree in place")?;
-            evidence.recovery.stash = Some(own.oid);
-            let again = git::dirty_state(wt, &artifacts).ok_or("could not read git status after stashing")?;
-            if again.is_dirty() {
-                return Err(format!("stashed, but work remains ({}); left the worktree in place", again.summary()).into());
-            }
-            let b = crate::backup::record(crate::backup::Backup {
-                id: String::new(),
-                at: now(),
-                kind: "stash".into(),
-                label: label.clone(),
-                source: item.path.clone(),
-                item: Some(item.id.clone()),
-                path: None,
-                repo: Some(repo.clone()),
-                r#ref: Some(msg.clone()),
-                files: (dirty.modified.len() + dirty.untracked.len()) as u64,
-                bytes: 0,
-                exists: true,
-            }).map_err(|e| format!("could not record worktree stash: {}", e))?;
-            notes.push(format!("stashed uncommitted work as \"{}\" in {} (backup {})", msg, tilde(Path::new(&repo)), b.id));
+            evidence.repo = item.repo.as_deref();
+            tracked_stash = stash_worktree(item, &repo, &label, &dirty, notes, &mut evidence.recovery)?;
         } else {
             notes.push(format!("discarded uncommitted work ({}) because backup.stash_dirty is off", dirty.summary()));
         }
@@ -1053,9 +1120,11 @@ fn remove_worktree<'a>(item: &'a Item, cat: &Catalog, opts: &CleanOptions, notes
                 path: None,
                 repo: Some(repo.clone()),
                 r#ref: Some(branch.clone()),
+                oid: None,
                 files: 0,
                 bytes: 0,
                 exists: true,
+                unverified: false,
             }).map_err(|e| format!("could not record worktree rescue branch: {}", e))?;
             notes.push(format!("kept detached commits on branch {} (backup {})", branch, b.id));
         } else if mode < RiskLevel::Danger {
@@ -1075,6 +1144,11 @@ fn remove_worktree<'a>(item: &'a Item, cat: &Catalog, opts: &CleanOptions, notes
     let staged = stage_ignored(wt, ignored.as_deref());
     // 5. Remove. What is left is committed, stashed, ignored or known build output, so
     // --force only skips git's refusal over untracked build folders.
+    if cfgb.stash_dirty && !stashed_worktree_unchanged(wt, &artifacts, tracked_stash.as_deref()) {
+        let reason = "worktree changes could not be verified against the stash; left the worktree in place";
+        undo_worktree_staging(staged, reason)?;
+        return Err(CleanFailure::Refused(reason.into()));
+    }
     if !checkout.still_current(wt) {
         evidence.checkout = None;
         let reason = "worktree HEAD or branch changed during cleanup";
@@ -1498,7 +1572,7 @@ fn clean_ordered<'a>(
             procs_at = Instant::now();
         }
         let mut evidence = HistoryEvidence::new(item);
-        let mut record = |evidence: &mut HistoryEvidence<'a>, outcome: HistoryOutcome<'_>| {
+        let mut record = |evidence: &mut HistoryEvidence<'a>, outcome: HistoryOutcome<'_>, notes: &[String]| {
             if evidence.checkout.is_none()
                 && item.action.kind == ActionKind::WorktreeRemove
                 && floor_check_rule(item, cat.rule(&item.rule), opts.mode, &opts.allowed_roots).is_ok()
@@ -1507,7 +1581,7 @@ fn clean_ordered<'a>(
                     evidence.capture_checkout(item, &checkout);
                 }
             }
-            let note = log_outcome(item, opts, evidence, &outcome, recorder.name())
+            let note = log_outcome(item, opts, evidence, &outcome, notes, recorder.name())
                 .err()
                 .map(|e| {
                     let note = format!("{}: {e}", crate::runs::HISTORY_APPEND_ERROR);
@@ -1524,7 +1598,7 @@ fn clean_ordered<'a>(
         match admitted {
             Err(e) => {
                 if !opts.dry_run {
-                    record(&mut evidence, HistoryOutcome::Refused(&e));
+                    record(&mut evidence, HistoryOutcome::Refused(&e), &[]);
                     if e.contains("could not tell") || procs_unknown {
                         crate::telemetry::clean_skipped(item, &e, opts);
                     }
@@ -1537,7 +1611,7 @@ fn clean_ordered<'a>(
         }
         if let Err(e) = probe_ok(item, cat) {
             if !opts.dry_run {
-                record(&mut evidence, HistoryOutcome::Skipped(&e));
+                record(&mut evidence, HistoryOutcome::Skipped(&e), &[]);
                 if e.contains("could not tell") {
                     crate::telemetry::clean_skipped(item, &e, opts);
                 }
@@ -1561,7 +1635,7 @@ fn clean_ordered<'a>(
             Ok(Some(0)) if item.total_bytes > 0 && item.meta.get("measure").and_then(|m| m.as_str()) == Some("path") => {
                 let cmd = command_argv(item).map(|a| shown(&a)).unwrap_or_else(|| "its command".into());
                 let why = format!("`{}` ran but removed nothing; what is left is what the tool keeps for now", cmd);
-                record(&mut evidence, HistoryOutcome::Skipped(&why));
+                record(&mut evidence, HistoryOutcome::Skipped(&why), &notes);
                 // Until the folder grows, scans stop offering what the tool will not let go.
                 remember_kept(&item.path, item.total_bytes, &cmd);
                 res.bytes = 0;
@@ -1577,20 +1651,20 @@ fn clean_ordered<'a>(
                 if erasing {
                     erasing_bytes += res.bytes;
                 }
-                record(&mut evidence, HistoryOutcome::Cleaned(res.bytes, &notes));
+                record(&mut evidence, HistoryOutcome::Cleaned(res.bytes), &notes);
             }
             Err(CleanFailure::Refused(e)) => {
-                record(&mut evidence, HistoryOutcome::Refused(&e));
+                record(&mut evidence, HistoryOutcome::Refused(&e), &notes);
                 res.bytes = 0;
                 res.reason = Some(e);
             }
             Err(CleanFailure::Failed(e)) if e == GONE => {
-                record(&mut evidence, HistoryOutcome::Skipped(&e));
+                record(&mut evidence, HistoryOutcome::Skipped(&e), &notes);
                 res.bytes = 0;
                 res.reason = Some(e);
             }
             Err(CleanFailure::Failed(e)) => {
-                record(&mut evidence, HistoryOutcome::Failed(&e));
+                record(&mut evidence, HistoryOutcome::Failed(&e), &notes);
                 crate::telemetry::clean_failed(item, &e, opts);
                 res.status = "failed".into();
                 res.reason = Some(e);
@@ -1753,8 +1827,7 @@ fn append_history(line: serde_json::Value) -> std::io::Result<()> {
 }
 
 #[derive(Serialize)]
-struct CheckoutEvidence<'a> {
-    repo: &'a str,
+struct CheckoutEvidence {
     branch: Option<String>,
     head: String,
     landed: &'static str,
@@ -1773,8 +1846,10 @@ struct HistoryEvidence<'a> {
     tier_reasons: &'a [String],
     last_used: Option<i64>,
     cost: Cost,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<&'a str>,
     #[serde(flatten)]
-    checkout: Option<CheckoutEvidence<'a>>,
+    checkout: Option<CheckoutEvidence>,
     #[serde(flatten)]
     recovery: WorktreeRecovery,
 }
@@ -1785,6 +1860,7 @@ impl<'a> HistoryEvidence<'a> {
             tier_reasons: &item.reasons,
             last_used: item.last_used,
             cost: item.cost,
+            repo: None,
             checkout: None,
             recovery: WorktreeRecovery::default(),
         }
@@ -1792,6 +1868,7 @@ impl<'a> HistoryEvidence<'a> {
 
     fn capture_checkout(&mut self, item: &'a Item, checkout: &LiveCheckout) {
         let Some(repo) = item.repo.as_deref() else { return };
+        self.repo = Some(repo);
         let path = Path::new(repo);
         let landed = checkout.landing.evidence();
         let ahead = match landed {
@@ -1802,7 +1879,6 @@ impl<'a> HistoryEvidence<'a> {
         };
         self.last_used = self.last_used.max(git::last_activity(Path::new(&item.path)));
         self.checkout = Some(CheckoutEvidence {
-            repo,
             branch: checkout.branch.clone(),
             head: checkout.head.clone(),
             landed: checkout.landing.tag(),
@@ -1818,7 +1894,7 @@ impl<'a> HistoryEvidence<'a> {
 }
 
 enum HistoryOutcome<'a> {
-    Cleaned(u64, &'a [String]),
+    Cleaned(u64),
     Skipped(&'a str),
     Refused(&'a str),
     Failed(&'a str),
@@ -1843,13 +1919,13 @@ impl HistoryOutcome<'_> {
 
     fn bytes(&self) -> u64 {
         match self {
-            Self::Cleaned(bytes, _) => *bytes,
+            Self::Cleaned(bytes) => *bytes,
             _ => 0,
         }
     }
 }
 
-fn log_outcome(item: &Item, opts: &CleanOptions, evidence: &HistoryEvidence<'_>, outcome: &HistoryOutcome<'_>, run: Option<&str>) -> std::io::Result<()> {
+fn log_outcome(item: &Item, opts: &CleanOptions, evidence: &HistoryEvidence<'_>, outcome: &HistoryOutcome<'_>, notes: &[String], run: Option<&str>) -> std::io::Result<()> {
     let mut row = serde_json::json!({
         "at": now(),
         "actor": opts.actor,
@@ -1866,9 +1942,10 @@ fn log_outcome(item: &Item, opts: &CleanOptions, evidence: &HistoryEvidence<'_>,
     if let Some(run) = run {
         row["run"] = serde_json::json!(run);
     }
-    if let HistoryOutcome::Cleaned(_, notes) = outcome {
+    if !notes.is_empty() || matches!(outcome, HistoryOutcome::Cleaned(_)) {
         row["notes"] = serde_json::json!(notes);
-    } else {
+    }
+    if !matches!(outcome, HistoryOutcome::Cleaned(_)) {
         row["status"] = serde_json::json!(outcome.status());
         row["reason"] = serde_json::json!(outcome.reason());
     }

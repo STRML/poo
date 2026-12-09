@@ -476,6 +476,7 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
                         let preview = serde_json::to_value(crate::backup::prune(&ids, days, false, true))?;
                         return Ok(json!({"status": "needs_approval", "message": "Not pruned. Backups are the only copy of what poo saved before cleaning, and pruning is permanent. Show the user this list and call again with approved_by_user: true once they agree.", "would_prune": preview}));
                     }
+                    let _lock = crate::backup::lock_mutation(dry).map_err(|busy| anyhow!(busy.message()))?;
                     Ok(serde_json::to_value(crate::backup::prune(&ids, days, false, dry))?)
                 }
                 "restore" => {
