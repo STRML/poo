@@ -227,9 +227,10 @@ builds, recent use, uncommitted work and its safety floor still decide).
 `hints.enabled` defaults to true. When false, poo skips discovery through `hint.folder`
 and `hint.declared`, including checkout `outputs`. It ignores `expires`, `idle_hours`,
 orphaning via `delete_with_owner`, and checkout status `done` or `abandoned`.
-Poo still honors `keep`, `keep_until`, cost increases (`rebuild` → `redownload` → `data`),
+Poo still honors `keep`, `keep_until`, owner links, cost increases (`rebuild` → `redownload` → `data`),
 live `pid` and `process` hints, checkout status `active` or `keep`, and `keep_paths`.
-Cost increases in checkout output entries still apply to items a regular rule finds.
+Owner links and cost increases in checkout output entries still apply to items a regular
+rule finds. Scans skip registered folders and stop at folders that only match a hint rule.
 Turning hints off also blocks `poo hint` writes. Get approval before turning hints back on.
 Changing `hints.enabled` discards the cached report until the next scan.
 

@@ -203,15 +203,15 @@ fn mcp_disabling_hints_preserves_protections_on_the_next_scan() {
     assert!(until["reasons"].as_array().unwrap().iter().any(|r| r.as_str().unwrap().contains("keeps it until")), "{until}");
 
     let report_path = home.join(".poo/state/report.json");
-    let mut legacy: Value = serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
-    legacy.as_object_mut().unwrap().remove("hint_protections");
-    let data = legacy["items"].as_array_mut().unwrap().iter_mut()
+    let mut stale: Value = serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
+    stale["version"] = json!("outdated");
+    let data = stale["items"].as_array_mut().unwrap().iter_mut()
         .find(|i| i["path"].as_str().unwrap().ends_with("/data/node_modules")).unwrap();
     data["tier"] = json!("warm");
     data["risks"] = json!([]);
     data["reasons"] = json!([]);
     data["cost"] = json!("redownload");
-    std::fs::write(&report_path, legacy.to_string()).unwrap();
+    std::fs::write(&report_path, stale.to_string()).unwrap();
     let result = s.call("list_items", json!({"bucket": "deps", "tier": "protected"}));
     assert_eq!(result["structuredContent"]["count"], 1, "{result}");
 }
@@ -265,14 +265,15 @@ fn check_cached_hint_transition(name: &str, before: bool, legacy: bool) {
     let repo = root.join("repo");
     let registered = repo.join("node_modules");
     let declared = repo.join("packages/deep/node_modules");
-    for path in [&registered, &declared] {
+    let owned = repo.join(".next");
+    for path in [&registered, &declared, &owned] {
         std::fs::create_dir_all(path).unwrap();
         std::fs::write(path.join("blob"), vec![7u8; 300_000]).unwrap();
         std::fs::write(path.parent().unwrap().join("package.json"), "{}").unwrap();
     }
     let init = Command::new("git").args(["init", "-q"]).env("HOME", &home).current_dir(&repo).output().unwrap();
     assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
-    std::fs::write(repo.join(".git/poo.json"), r#"{"outputs":["packages/deep/node_modules"]}"#).unwrap();
+    std::fs::write(repo.join(".git/poo.json"), r#"{"outputs":["packages/deep/node_modules",".next"]}"#).unwrap();
     std::fs::create_dir_all(config_dir.join("hints")).unwrap();
     std::fs::write(config_dir.join("hints/test.json"), json!({"path": registered, "kind": "registered dependency"}).to_string()).unwrap();
 
@@ -300,6 +301,7 @@ fn check_cached_hint_transition(name: &str, before: bool, legacy: bool) {
     let no_scan = |s: &mut Session| {
         assert!(cli(&["buckets", "ls"])["sizes"].is_null());
         assert_eq!(cli(&["rules", "ls", "--hits"])["rules"], json!([]));
+        assert!(cli(&["doctor"])["report_age_seconds"].is_null());
         for path in [&registered, &declared] {
             let answer = explain(s, path);
             assert!(answer["in_report_as"].is_null(), "{answer}");
@@ -313,12 +315,19 @@ fn check_cached_hint_transition(name: &str, before: bool, legacy: bool) {
         }
     };
     let assert_scan = |s: &mut Session, hints_enabled| {
+        assert!(cli(&["doctor"])["report_age_seconds"].is_i64());
         let nearby = explain(s, &registered);
-        assert_eq!(nearby["in_report_as"]["rule"], "node.modules", "{nearby}");
         let deep = explain(s, &declared);
+        let listed = cli(&["ls", "-n", "0"]);
+        let owned = listed["items"].as_array().unwrap().iter()
+            .find(|i| i["path"] == json!(owned)).unwrap();
+        assert_eq!(owned["rule"], "node.next", "{owned}");
+        assert_eq!(owned["meta"]["hint"]["owner"], json!(repo), "{owned}");
         if hints_enabled {
+            assert_eq!(nearby["in_report_as"]["rule"], "node.modules", "{nearby}");
             assert_eq!(deep["in_report_as"]["rule"], "node.modules", "{deep}");
         } else {
+            assert!(nearby["in_report_as"].is_null(), "{nearby}");
             assert!(deep["in_report_as"].is_null(), "{deep}");
         }
         let bytes = |answer: Value| answer["in_report_as"]["bytes"].as_u64().unwrap_or(0);

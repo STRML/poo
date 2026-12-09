@@ -109,3 +109,88 @@ fn disabling_folder_hints_invalidates_a_cached_item_and_refuses_writes() {
     assert_eq!(scan()["items"][0]["id"], id);
     std::fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn disabling_folder_hints_keeps_nested_artifacts_hidden() {
+    check_nested_artifacts(false);
+}
+
+#[test]
+fn disabling_registry_hints_keeps_nested_artifacts_hidden() {
+    check_nested_artifacts(true);
+}
+
+fn check_nested_artifacts(registered: bool) {
+    let base = std::env::temp_dir().join(format!(
+        "poo-hints-nested-{}-{registered}",
+        std::process::id()
+    ));
+    let home = base.join("home");
+    let config_dir = base.join("poo/config");
+    let hinted = home.join("dev/output");
+    let nested = hinted.join("app/node_modules");
+    let cache = home.join(".cache/tool");
+    let hinted_cache = cache.join("output");
+    let nested_cache = hinted_cache.join("app/node_modules");
+    let sibling = home.join("dev/sibling/node_modules");
+    for artifact in [&nested, &nested_cache, &sibling] {
+        write(&artifact.join("blob"), 300_000);
+        json(&artifact.parent().unwrap().join("package.json"), serde_json::json!({}));
+    }
+    write(&cache.join("log"), 300_000);
+    let hint = |path: &Path| serde_json::json!({"path": path, "keep": true, "cost": "data"});
+    if registered {
+        json(
+            &config_dir.join("hints/fixture.json"),
+            serde_json::json!([hint(&hinted), hint(&hinted_cache)]),
+        );
+    } else {
+        for path in [&hinted, &hinted_cache] {
+            json(&path.join(".poo.json"), hint(path));
+        }
+    }
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(base.join("tmp")).unwrap();
+
+    let cli = |args: &[&str]| -> serde_json::Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_poo"))
+            .args(args)
+            .arg("--json")
+            .env("HOME", &home)
+            .env("POO_HOME", base.join("poo"))
+            .env("TMPDIR", base.join("tmp"))
+            .env("POO_NO_UPDATE_CHECK", "1")
+            .env("POO_NO_TELEMETRY", "1")
+            .env_remove("POO_ISOLATED")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let rules = cli(&["rules", "ls"]);
+    let path_rules: Vec<_> = rules["rules"].as_array().unwrap().iter()
+        .filter(|r| r["kind"] == "path" && r["id"] != "system.xdg-cache")
+        .map(|r| r["id"].as_str().unwrap()).collect();
+    for enabled in [true, false] {
+        std::fs::write(
+            config_dir.join("config.toml"),
+            format!("roots = [\"~/dev\"]\ndisabled_rules = {path_rules:?}\n[scan]\nmin_item_bytes = 1\n[hints]\nenabled = {enabled}\n"),
+        )
+        .unwrap();
+        cli(&["scan", "--no-providers"]);
+        let report = cli(&["ls", "-n", "0"]);
+        let items = report["items"].as_array().unwrap();
+        let at = |path| items.iter().find(|i| i["path"] == serde_json::json!(path));
+        assert_eq!(at(&sibling).unwrap()["rule"], "node.modules");
+        for (container, child) in [(&hinted, &nested), (&hinted_cache, &nested_cache)] {
+            assert!(at(child).is_none(), "hints enabled={enabled}: {report}");
+            if enabled {
+                assert_eq!(at(container).unwrap()["cost"], "data");
+            } else {
+                assert!(at(container).is_none(), "{report}");
+            }
+        }
+        assert_eq!(at(&cache).is_some(), enabled, "hints enabled={enabled}: {report}");
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}

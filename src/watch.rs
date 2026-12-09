@@ -44,8 +44,6 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
         });
     }
     let state = crate::config::state_dir();
-    let config_file = crate::config::config_dir().join("config.toml");
-    let mut config_mtime = crate::fsutil::mtime(&config_file);
 
     emit(o.json, json!({"event": "ready", "roots": roots, "watching": watched}), &format!("watching {} folders for changes (Ctrl-C to stop)", watched.len()));
     let mut known = update(ctx, o, 0);
@@ -56,6 +54,8 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
     let mut other = false;
     let mut changed = 0usize;
     let mut held_since: Option<Instant> = None;
+    let mut config_changed = false;
+    let mut config_error = None;
     loop {
         // Started by the app: leave with it.
         if parent != 1 && unsafe { libc::getppid() } == 1 {
@@ -83,8 +83,20 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
                 anyhow::bail!("the file-change stream stopped");
             }
         }
-        let config_now = crate::fsutil::mtime(&config_file);
-        let config_changed = config_now != config_mtime;
+        match ctx.reload_if_config_changed() {
+            Ok(changed) => {
+                config_changed |= changed;
+                config_error = None;
+            }
+            Err(e) => {
+                let message = e.to_string();
+                if config_error.as_ref() != Some(&message) {
+                    emit(o.json, json!({"event": "error", "message": message}), &format!("config: {}", message));
+                    config_error = Some(message);
+                }
+                continue;
+            }
+        }
         let dev_due = first_dev.map_or(false, |f| last_dev.elapsed() >= o.debounce || f.elapsed() >= MAX_WAIT);
         let other_due = other && last_update.elapsed() >= OTHER_GAP;
         if dev_due || other_due || config_changed || last_update.elapsed() >= o.every {
@@ -92,12 +104,7 @@ pub fn run(ctx: &mut Ctx, o: &WatchOptions) -> Result<()> {
                 continue;
             }
             held_since = None;
-            if config_changed {
-                config_mtime = config_now;
-                if let Err(e) = ctx.reload() {
-                    emit(o.json, json!({"event": "error", "message": e.to_string()}), &format!("config: {}", e));
-                }
-            }
+            config_changed = false;
             if changed > 0 {
                 emit(o.json, json!({"event": "changed", "paths": changed}), &format!("{} folders changed", changed));
             }

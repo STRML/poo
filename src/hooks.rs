@@ -411,7 +411,7 @@ pub fn agent_done(agent: &str, cwd: Option<String>, detached: bool) -> Result<()
     let res = clean::clean(&items, &ctx.cat, &opts);
     let label = wt.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     log(&format!("{} {}: freed {} ({} cleaned, {} skipped)", agent, tilde(&wt), bytes(res.freed_bytes), res.cleaned, res.skipped));
-    if let Some(mut cached) = crate::scan::load_report() {
+    if let Some(mut cached) = crate::scan::load_current_report(&ctx.cfg) {
         crate::ops::forget_cleaned(&ctx, &mut cached, &res);
     }
     if ctx.cfg.hooks.notify && res.freed_bytes > 0 {

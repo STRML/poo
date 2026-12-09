@@ -37,18 +37,14 @@ impl Ctx {
         Ok(())
     }
 
-    pub(crate) fn reload_if_config_changed(&mut self) -> Result<()> {
+    pub(crate) fn reload_if_config_changed(&mut self) -> Result<bool> {
         let config_file = ConfigFile::read()?;
-        if config_file != self.config_file {
-            *self = Self::from_config_file(config_file)?;
+        if config_file == self.config_file {
+            return Ok(false);
         }
-        Ok(())
+        *self = Self::from_config_file(config_file)?;
+        Ok(true)
     }
-}
-
-/// The last report for reads that must not trigger a scan, if its hints setting matches.
-pub fn cached_report(ctx: &Ctx) -> Option<Report> {
-    scan::load_report().filter(|r| r.hints_enabled == ctx.cfg.hints.enabled)
 }
 
 /// The current report. Reads reuse a report from the last few seconds, otherwise update
@@ -344,7 +340,7 @@ pub fn explain(ctx: &Ctx, r: Option<&Report>, raw: &str) -> Value {
     let checkout = p.ancestors().find(|a| a.join(".git").exists());
     let mut artifact_hint = crate::hints::artifact_hint(&p, &crate::hints::registry());
     let mut checkout_hint = checkout.and_then(crate::hints::checkout_hint);
-    if !ctx.cfg.hints.allows_cleanup() {
+    if !ctx.cfg.hints.enabled {
         artifact_hint = artifact_hint.map(crate::hints::ArtifactHint::without_cleanup);
         checkout_hint = checkout_hint.map(crate::hints::CheckoutHint::without_cleanup);
     }

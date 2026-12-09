@@ -540,9 +540,6 @@ pub struct Report {
     pub scanned_at: i64,
     #[serde(default = "crate::config::yes")]
     pub hints_enabled: bool,
-    /// Older reports with hints turned off need a scan to restore their protections.
-    #[serde(default)]
-    pub hint_protections: bool,
     pub duration_ms: u64,
     pub disk: DiskInfo,
     pub roots: Vec<String>,

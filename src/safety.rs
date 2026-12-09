@@ -237,7 +237,7 @@ pub fn loosens_with(old: &Config, new: &Config, cat: &Catalog) -> Vec<String> {
     if !old.safety.guard_escalate && new.safety.guard_escalate {
         out.push("turns safety.guard_escalate back on".into());
     }
-    if !old.hints.allows_cleanup() && new.hints.allows_cleanup() {
+    if !old.hints.enabled && new.hints.enabled {
         out.push("turns hints.enabled back on".into());
     }
     let cost_rank = |c: Cost| match c {

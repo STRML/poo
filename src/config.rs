@@ -275,12 +275,6 @@ pub struct HintsConfig {
     pub enabled: bool,
 }
 
-impl HintsConfig {
-    pub(crate) fn allows_cleanup(&self) -> bool {
-        self.enabled
-    }
-}
-
 impl Default for HintsConfig {
     fn default() -> Self {
         Self { enabled: true }

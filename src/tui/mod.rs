@@ -122,11 +122,9 @@ fn spawn_refresher(tx: Sender<Msg>, rx: Receiver<Req>, busy: Arc<AtomicBool>, ha
             let m = report_mtime();
             if m.is_some() && m != seen && !busy.load(Ordering::SeqCst) {
                 seen = m;
-                if let Some(r) = scan::load_report().filter(|r| r.version == crate::VERSION) {
-                    if r.hints_enabled != ctx.cfg.hints.enabled {
-                        let _ = ctx.reload();
-                    }
-                    if r.hints_enabled == ctx.cfg.hints.enabled && tx.send(Msg::Report(Box::new(r))).is_err() {
+                let report = ctx.reload_if_config_changed().ok().and_then(|_| scan::load_current_report(&ctx.cfg));
+                if let Some(r) = report {
+                    if tx.send(Msg::Report(Box::new(r))).is_err() {
                         return;
                     }
                 }
