@@ -558,6 +558,69 @@ fn backups_keep_legacy_records_with_ambiguous_stash_messages() {
 }
 
 #[test]
+fn backups_keep_git_records_when_the_repository_is_offline() {
+    let s = Sandbox::new("offline-repo-backup");
+    clean_detached(&s, true);
+    let list = s.json(&["backups", "list"]);
+    let ids: Vec<_> = list["backups"].as_array().unwrap().iter()
+        .map(|backup| backup["id"].as_str().unwrap()).collect();
+    assert_eq!(ids.len(), 2);
+    let offline = s.root.join("offline");
+    fs::rename(&s.repo, &offline).unwrap();
+    for dry_run in [true, false] {
+        let mut args = vec!["backups", "prune", "--yes"];
+        args.extend(&ids);
+        if dry_run { args.push("--dry-run"); }
+        let result = s.json(&args);
+        assert_eq!(result["pruned"], json!([]), "{result}");
+        assert_eq!(result["failed"].as_array().unwrap().len(), 2, "{result}");
+    }
+    let list = s.json(&["backups", "list"]);
+    let entries = list["backups"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{list}");
+    assert!(entries.iter().all(|entry| entry["unverified"] == true), "{list}");
+    fs::rename(offline, &s.repo).unwrap();
+    assert_eq!(s.json(&["backups", "list"])["backups"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn backups_prune_aborts_without_overwriting_an_unreadable_index() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let s = Sandbox::new("unreadable-backup-index");
+    clean_detached(&s, false);
+    let path = s.state.join("backups/index.jsonl");
+    let original = fs::read(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let out = s.cmd().args(["backups", "prune", "--all", "--yes", "--json"]).output().unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!out.status.success(), "{}", describe(&out));
+    assert!(describe(&out).contains("index.jsonl"), "{}", describe(&out));
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn backups_keep_an_unreadable_files_backup() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let s = Sandbox::new("unreadable-files-backup");
+    let backups = s.state.join("backups");
+    let parent = backups.join("date");
+    let path = parent.join("file-backup");
+    fs::create_dir_all(&path).unwrap();
+    let record = json!({"id": "files", "at": 1, "kind": "files", "label": "files",
+        "source": s.dev, "path": path});
+    fs::write(backups.join("index.jsonl"), format!("{record}\n")).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
+    let list = s.json(&["backups", "list"]);
+    let prune = s.json(&["backups", "prune", "files", "--yes"]);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(list["backups"][0]["unverified"], true, "{list}");
+    assert_eq!(prune["pruned"], json!([]), "{prune}");
+    assert_eq!(s.json(&["backups", "list"])["backups"][0]["id"], "files");
+}
+
+#[test]
 fn audit_flags_deleted_rescue_branch_even_when_head_is_reachable() {
     let s = Sandbox::new("deleted-rescue");
     s.init_repo(true);
@@ -641,6 +704,51 @@ fn audit_flags_rescue_recreated_at_an_unrelated_commit() {
     );
 }
 
+#[test]
+fn audit_requires_the_rescue_oid_even_when_a_head_was_recorded() {
+    let s = Sandbox::new("legacy-rescue-oid");
+    clean_detached(&s, false);
+    let mut row = s.history().remove(0);
+    row["evidence"].as_object_mut().unwrap().remove("rescue_oid");
+    fs::write(s.state.join("history.jsonl"), format!("{row}\n")).unwrap();
+    let report = audit(&s, 0, &[]);
+    let item = &report["items"][0];
+    assert_eq!(check(item, "rescue")["verdict"], "unverifiable");
+    assert_eq!(check(item, "head")["verdict"], "ok");
+}
+
+#[test]
+fn audit_checks_the_rescue_oid_when_head_moves_after_branch_creation() {
+    let s = Sandbox::new("rescue-head-moves");
+    s.init_repo(true);
+    let wt = s.worktree();
+    s.git(&wt, &["switch", "--detach"]);
+    let head = s.commit(&wt, "detached.txt");
+    s.scan();
+    let id = s.item(&wt)["id"].as_str().unwrap().to_owned();
+    s.wrap_git(r#"#!/bin/sh
+case " $* " in
+  *" branch poo/"*)
+    set -e
+    /usr/bin/git "$@"
+    /usr/bin/git -C "$POO_TEST_WORKTREE" -c user.name=poo -c user.email=poo@example.invalid \
+      -c commit.gpgsign=false commit -qm 'late commit' --allow-empty
+    exit 0
+    ;;
+esac
+exec /usr/bin/git "$@"
+"#);
+    let out = s.cmd().args(["clean", &id, "--yes", "--dangerously-include-protected", "--json"])
+        .env("POO_TEST_WORKTREE", &wt).output().unwrap();
+    assert!(out.status.success(), "{}", describe(&out));
+    let row = s.history().remove(0);
+    assert_eq!(row["status"], "refused");
+    assert_ne!(row["evidence"]["head"], head);
+    assert_eq!(row["evidence"]["rescue_oid"], head);
+    let report = audit(&s, 0, &["--all"]);
+    assert_eq!(check(&report["items"][0], "rescue")["verdict"], "ok");
+}
+
 fn audit_with_backup_noted_only(s: &Sandbox, field: &str) {
     let mut row = s.history().remove(0);
     row["evidence"].as_object_mut().unwrap().remove(field).unwrap();
@@ -701,6 +809,21 @@ fn audit_reports_deleted_repository() {
 }
 
 #[test]
+fn audit_counts_one_missing_repository_with_both_git_backups() {
+    let s = Sandbox::new("missing-repo-both-backups");
+    clean_detached(&s, true);
+    fs::rename(&s.repo, s.root.join("offline")).unwrap();
+    let report = audit(&s, 0, &[]);
+    let item = &report["items"][0];
+    assert_eq!(item["verdict"], "repo-missing");
+    assert_eq!(item["checks"].as_array().unwrap().len(), 1, "{item}");
+    let repo = check(item, "repo");
+    let note = repo["note"].as_str().unwrap();
+    assert!(note.contains("skipped"), "{note}");
+    assert_eq!(report["summary"]["counts"], json!({"repo-missing": 1}));
+}
+
+#[test]
 fn audit_marks_an_unreadable_repository_unverifiable() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -725,13 +848,16 @@ fn audit_text_shows_both_long_lost_paths() {
     let parent = format!("~/dev/{}", "long-component-".repeat(8));
     let first_path = format!("{parent}/first-worktree");
     let second_path = format!("{parent}/second-worktree");
+    let reason = format!("{}end of the reason", "long detail ".repeat(10));
     first["path"] = json!(s.home.join(first_path.strip_prefix("~/").unwrap()));
+    first["reason"] = json!(reason);
     let mut second = first.clone();
     second["path"] = json!(s.home.join(second_path.strip_prefix("~/").unwrap()));
     fs::write(s.state.join("history.jsonl"), format!("{first}\n{second}\n")).unwrap();
     let text = audit_text(&s, 3);
     assert!(text.lines().any(|line| line.trim() == first_path), "{text}");
     assert!(text.lines().any(|line| line.trim() == second_path), "{text}");
+    assert!(text.lines().any(|line| line.trim() == reason), "{text}");
 }
 
 #[test]
