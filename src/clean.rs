@@ -12,7 +12,7 @@ use crate::util::{expand, home, iso8601, now, run_capture, tilde};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -41,6 +41,8 @@ pub struct CleanOptions {
     pub hot_minutes: u64,
     /// The user's configured roots on external volumes (`safe_configured_roots`).
     pub allowed_roots: Vec<PathBuf>,
+    /// The agent-done hook's checkout. Its live commit risk applies to every item in the run.
+    pub unpushed_guard: Option<PathBuf>,
 }
 
 impl Default for CleanOptions {
@@ -57,6 +59,7 @@ impl Default for CleanOptions {
             unattended: false,
             hot_minutes: 60,
             allowed_roots: vec![],
+            unpushed_guard: None,
         }
     }
 }
@@ -76,6 +79,7 @@ impl CleanOptions {
             unattended: false,
             hot_minutes: cfg.scan.hot_minutes as u64,
             allowed_roots: safe_configured_roots(&cfg.roots),
+            unpushed_guard: None,
         }
     }
 }
@@ -799,10 +803,6 @@ fn checkout_identity(path: &Path) -> Option<CheckoutIdentity> {
     Some((head, branch))
 }
 
-fn requires_remote_check(opts: &CleanOptions) -> bool {
-    opts.mode < RiskLevel::Force || opts.actor.starts_with("hook:")
-}
-
 #[derive(Default)]
 struct CheckoutChecks {
     reports: HashMap<PathBuf, (CheckoutIdentity, Option<String>)>,
@@ -810,61 +810,44 @@ struct CheckoutChecks {
 
 impl CheckoutChecks {
     fn check(&mut self, item: &Item, opts: &CleanOptions) -> Result<Option<CheckoutIdentity>, String> {
-        if !requires_remote_check(opts) || item.path.contains("://") {
-            return Ok(None);
-        }
         let path = Path::new(&item.path);
-        let (checkout, repo) = if item.action.kind == ActionKind::WorktreeRemove {
+        let worktree = item.action.kind == ActionKind::WorktreeRemove;
+        if let Some(guard) = &opts.unpushed_guard {
+            let identity = self.check_checkout(guard, || git::linked_worktree_repo(guard)
+                .ok_or_else(|| format!("could not verify the Git checkout at {}", tilde(guard))))?;
+            if worktree && path == guard {
+                return Ok(Some(identity));
+            }
+        }
+        if worktree && opts.mode < RiskLevel::Force {
             let repo = item.repo.as_deref().ok_or("worktree has no repo")?;
-            (path, PathBuf::from(repo))
-        } else {
-            let Some(found) = enclosing_worktree(path)? else { return Ok(None) };
-            found
-        };
+            return self.check_checkout(path, || Ok(PathBuf::from(repo)))
+                .map(Some)
+                .map_err(|reason| format!("{reason} (needs --include-in-use)"));
+        }
+        Ok(None)
+    }
+
+    fn check_checkout(&mut self, checkout: &Path, repo: impl FnOnce() -> Result<PathBuf, String>) -> Result<CheckoutIdentity, String> {
         // A prior item (or a user) can commit while the batch is running. Reuse the
         // remote/landing result only while the checkout still has the same identity.
         let identity = checkout_identity(checkout)
             .ok_or("could not verify that the worktree's commits are on a remote (could not read HEAD)")?;
-        let cached = self.reports.entry(checkout.to_path_buf()).or_insert_with(|| {
-            (identity.clone(), unpushed_reason(&repo, &identity))
-        });
-        if cached.0 != identity {
-            *cached = (identity.clone(), unpushed_reason(&repo, &identity));
-        }
-        match &cached.1 {
-            Some(reason) if opts.actor.starts_with("hook:") => Err(reason.clone()),
-            Some(reason) => Err(format!("{reason} (needs --include-in-use)")),
-            None => Ok(Some(identity)),
-        }
+        let reason = match self.reports.get(checkout) {
+            Some((checked, reason)) if *checked == identity => reason.clone(),
+            _ => {
+                let reason = unpushed_reason(&repo()?, &identity);
+                self.reports.insert(checkout.to_path_buf(), (identity.clone(), reason.clone()));
+                reason
+            }
+        };
+        reason.map_or(Ok(identity), Err)
     }
 }
 
 fn unpushed_reason(repo: &Path, identity: &CheckoutIdentity) -> Option<String> {
     let checkout = LiveCheckout::from_identity(repo, identity.clone());
     git::unpushed_reason(repo, &checkout.head, &checkout.landing)
-}
-
-fn enclosing_worktree(path: &Path) -> Result<Option<(&Path, PathBuf)>, String> {
-    let start = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
-    for dir in start.ancestors() {
-        let checked = || format!("could not verify the Git checkout at {}", tilde(dir));
-        match std::fs::symlink_metadata(dir.join(".git")) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => return Err(checked()),
-            Ok(meta) if meta.is_dir() => continue,
-            Ok(_) => {}
-        }
-        let git_dir = git::git_dir(dir).ok_or_else(checked)?;
-        let common = match std::fs::read_to_string(git_dir.join("commondir")) {
-            Ok(common) => common,
-            Err(e) if e.kind() == io::ErrorKind::NotFound && git_dir.is_dir() => continue,
-            Err(_) => return Err(checked()),
-        };
-        let common = std::fs::canonicalize(git_dir.join(common.trim())).map_err(|_| checked())?;
-        let repo = common.parent().ok_or_else(checked)?;
-        return Ok(Some((dir, repo.to_path_buf())));
-    }
-    Ok(None)
 }
 
 fn dirty_refusal(dirty: &git::DirtyState, opts: &CleanOptions) -> Option<String> {
@@ -967,25 +950,37 @@ impl From<&str> for CleanFailure {
 
 fn stash_worktree(
     item: &Item,
-    repo: &str,
     label: &str,
     dirty: &git::DirtyState,
+    rescue_branch: Option<&str>,
     notes: &mut Vec<String>,
     recovery: &mut WorktreeRecovery,
     receipt: &mut ItemRecorder<'_>,
 ) -> Result<Option<String>, CleanFailure> {
+    let repo = item.repo.as_deref().ok_or("worktree has no repo")?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| format!("could not timestamp worktree stash: {e}"))?;
     let stash_label = label.replace(char::is_control, " ");
     let msg = format!("poo: {stash_label} {} {}-{}", iso8601(stamp.as_secs() as i64), std::process::id(), stamp.subsec_nanos());
+    let location = tilde(Path::new(repo));
+    let mut snapshot = WorktreeRecovery {
+        stash_message: Some(msg.clone()),
+        rescue_branch: rescue_branch.map(str::to_owned),
+        ..WorktreeRecovery::default()
+    };
+    let mut note = format!("stash message in {location}: {msg:?}");
+    if let Some(branch) = rescue_branch {
+        note.push_str(&format!("\nplanned rescue branch {branch}"));
+    }
+    receipt.save_recovery(&snapshot, repo, &note).map_err(CleanFailure::Refused)?;
     let tracked_only = dirty.untracked.is_empty();
     let (oid, pushed) = if tracked_only {
         let oid = git_out(&item.path, &["stash", "create", &msg])?;
         if !git::is_oid(&oid) {
             return Err("could not create a stash of the tracked changes".into());
         }
-        git_out(&item.path, &["stash", "store", "-m", &msg, &oid])?;
-        (Some(oid), Ok(()))
+        let stored = git_out(&item.path, &["stash", "store", "-m", &msg, &oid]).map(|_| ());
+        (stored.as_ref().ok().map(|_| oid), stored)
     } else {
         let previous = git::stash_entries(Path::new(repo))
             .ok_or("could not read the stash list before saving untracked work")?;
@@ -1001,15 +996,14 @@ fn stash_worktree(
 
     recovery.stash = oid.clone();
     recovery.stash_verified = oid.is_some();
-    if oid.is_none() {
-        recovery.stash_message = Some(msg.clone());
-    }
-    let location = tilde(Path::new(repo));
+    recovery.stash_message = Some(msg.clone());
     let mut note = match &oid {
         Some(oid) => format!("stashed uncommitted work in {location}; recover with git stash apply {oid}"),
         None => format!("stash OID unverified in {location}; inspect git stash list for {msg:?}"),
     };
-    receipt.save_recovery(recovery, repo, &note);
+    snapshot.stash.clone_from(&oid);
+    snapshot.stash_verified = recovery.stash_verified;
+    let _ = receipt.save_recovery(&snapshot, repo, &note);
     let recorded = crate::backup::record(crate::backup::Backup {
         id: String::new(),
         at: now(),
@@ -1148,38 +1142,49 @@ fn remove_worktree<'a>(item: &'a Item, cat: &Catalog, opts: &CleanOptions, notes
     if let Some(reason) = dirty_refusal(&dirty, opts) {
         return Err(CleanFailure::Refused(reason));
     }
-    let mut tracked_stash = None;
-    if dirty.is_dirty() {
-        if cfgb.stash_dirty {
-            evidence.repo = item.repo.as_deref();
-            tracked_stash = stash_worktree(item, &repo, &label, &dirty, notes, &mut evidence.recovery, receipt)?;
-        } else {
-            notes.push(format!("discarded uncommitted work ({}) because backup.stash_dirty is off", dirty.summary()));
-        }
-    }
-    // Backups can take time. The removal decision and evidence use this fresh checkout.
     let checkout = LiveCheckout::read(item).ok_or_else(|| CleanFailure::Refused("could not verify the worktree before removal (could not read HEAD)".into()))?;
     evidence.capture_checkout(item, &checkout);
     if evidence.admitted_checkout.as_ref().is_some_and(|(head, branch)| {
         checkout.head != *head || checkout.branch != *branch
     }) {
-        return Err(CleanFailure::Refused("worktree HEAD or branch changed during cleanup".into()));
+        let reason = git::unpushed_reason(Path::new(&repo), &checkout.head, &checkout.landing)
+            .unwrap_or_else(|| "worktree HEAD or branch changed during cleanup".into());
+        return Err(CleanFailure::Refused(reason));
+    }
+    let needs_rescue = || -> Result<bool, CleanFailure> {
+        if checkout.branch.is_some() {
+            return Ok(false);
+        }
+        git::reachable(Path::new(&repo), &checkout.head).map(|reachable| !reachable)
+            .ok_or_else(|| CleanFailure::Refused("could not check which branches contain the detached head".into()))
+    };
+    let rescue_branch = if cfgb.rescue_branches && needs_rescue()? {
+        Some(format!("poo/{}-{}", label, now()))
+    } else {
+        None
+    };
+    let mut tracked_stash = None;
+    if dirty.is_dirty() {
+        if cfgb.stash_dirty {
+            tracked_stash = stash_worktree(item, &label, &dirty, rescue_branch.as_deref(), notes, &mut evidence.recovery, receipt)?;
+            if !checkout.still_current(wt) {
+                evidence.checkout = None;
+                return Err(CleanFailure::Refused("worktree HEAD or branch changed during cleanup".into()));
+            }
+        } else {
+            notes.push(format!("discarded uncommitted work ({}) because backup.stash_dirty is off", dirty.summary()));
+        }
     }
     // 3. Detached commits on no branch get a rescue branch at the verified head.
-    let needs_rescue = if checkout.branch.is_none() {
-        !git::reachable(Path::new(&repo), &checkout.head)
-            .ok_or_else(|| CleanFailure::Refused("could not check which branches contain the detached head".into()))?
-    } else {
-        false
-    };
-    if needs_rescue {
+    if rescue_branch.is_some() || needs_rescue()? {
         let head = &checkout.head;
         if cfgb.rescue_branches {
-            let branch = format!("poo/{}-{}", label, now());
+            let branch = rescue_branch.unwrap_or_else(|| format!("poo/{}-{}", label, now()));
             git_out(&repo, &["branch", &branch, head])?;
             evidence.recovery.rescue_branch = Some(branch.clone());
-            let note = format!("kept detached commits on branch {branch}");
-            receipt.save_recovery(&evidence.recovery, &repo, &note);
+            evidence.recovery.rescue_oid = Some(head.clone());
+            let note = format!("kept detached commits on branch {branch} at {head}");
+            let _ = receipt.save_recovery(&evidence.recovery, &repo, &note);
             let b = crate::backup::record(crate::backup::Backup {
                 id: String::new(),
                 at: now(),
@@ -1468,11 +1473,20 @@ pub fn admit_static(item: &Item, cat: &Catalog, mode: RiskLevel, max_tier: Optio
 
 /// Why an item cannot be cleaned in this mode, or the warnings accepted to clean it.
 pub fn admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &[Proc]) -> Result<Vec<String>, String> {
-    admit_with_checkouts(item, cat, opts, procs_list, &mut CheckoutChecks::default(), false)
-        .map(|(warnings, _)| warnings)
-        .map_err(|error| match error {
-            AdmissionFailure::Refused(reason) | AdmissionFailure::Skipped { reason, .. } => reason,
-        })
+    admit_items(std::slice::from_ref(item), cat, opts, procs_list).next().unwrap()
+}
+
+pub fn admit_items<'a>(items: &'a [Item], cat: &'a Catalog, opts: &'a CleanOptions, procs_list: &'a [Proc])
+    -> impl Iterator<Item = Result<Vec<String>, String>> + 'a
+{
+    let mut checkouts = CheckoutChecks::default();
+    items.iter().map(move |item| {
+        admit_with_checkouts(item, cat, opts, procs_list, &mut checkouts, false)
+            .map(|(warnings, _)| warnings)
+            .map_err(|error| match error {
+                AdmissionFailure::Refused(reason) | AdmissionFailure::Skipped { reason, .. } => reason,
+            })
+    })
 }
 
 enum AdmissionFailure {
@@ -1629,7 +1643,7 @@ fn clean_ordered<'a>(
     let total_bytes: u64 = items.iter().map(|i| i.total_bytes).sum();
     let mut cancelled = false;
     if !opts.dry_run {
-        crate::backup::enforce(&opts.backup);
+        let _ = crate::backup::enforce(&opts.backup);
         // Folders an interrupted clean moved aside go back (or to the reaper) first.
         crate::delete::recover_staging();
     }
@@ -1785,7 +1799,7 @@ fn clean_ordered<'a>(
     }
     if !opts.dry_run {
         // New backups may push past the budget.
-        crate::backup::enforce(&opts.backup);
+        let _ = crate::backup::enforce(&opts.backup);
     }
     // A detached reaper erases what this clean (or an interrupted earlier one) buried.
     let graveyard_busy = !opts.dry_run && opts.background_delete && !crate::delete::pending().is_empty();

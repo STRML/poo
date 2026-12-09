@@ -464,7 +464,7 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
             let action = s(a, "action").unwrap_or_else(|| "list".into());
             match action.as_str() {
                 "list" => {
-                    let l = crate::backup::list();
+                    let l = crate::backup::list()?;
                     Ok(json!({"backups": l, "total_bytes": crate::backup::total_bytes(&l), "budget_bytes": ctx.cfg.backup.max_backup_bytes}))
                 }
                 "prune" => {
@@ -473,11 +473,11 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
                     let dry = a.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
                     let approved = a.get("approved_by_user").and_then(|v| v.as_bool()).unwrap_or(false);
                     if !dry && !approved {
-                        let preview = serde_json::to_value(crate::backup::prune(&ids, days, false, true))?;
+                        let preview = serde_json::to_value(crate::backup::prune(&ids, days, false, true)?)?;
                         return Ok(json!({"status": "needs_approval", "message": "Not pruned. Backups are the only copy of what poo saved before cleaning, and pruning is permanent. Show the user this list and call again with approved_by_user: true once they agree.", "would_prune": preview}));
                     }
                     let _lock = crate::backup::lock_mutation(dry).map_err(|busy| anyhow!(busy.message()))?;
-                    Ok(serde_json::to_value(crate::backup::prune(&ids, days, false, dry))?)
+                    Ok(serde_json::to_value(crate::backup::prune(&ids, days, false, dry)?)?)
                 }
                 "restore" => {
                     let id = s(a, "id").ok_or_else(|| anyhow!("id is required"))?;

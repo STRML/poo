@@ -263,26 +263,7 @@ fn read_snapshot(path: &Path) -> Result<Option<Snapshot>> {
 }
 
 fn audit_row(mut row: Value, summary: &mut Summary) -> AuditedItem {
-    let mut checks = Vec::new();
-    let state = row["evidence"]["repo"].as_str().map_or(Lookup::Unknown, |repo| repo_state(Path::new(repo)));
-    if matches!(row["status"].as_str(), None | Some("cleaned")) {
-        checks.push(check_head(&mut row, state));
-    }
-    let evidence = &row["evidence"];
-    let repo = evidence["repo"].as_str().map(Path::new);
-    let rescue = evidence["rescue_branch"].as_str().or_else(|| {
-        legacy_backup_name(&row, "kept detached commits on branch ", " (backup ")
-    });
-    let has_stash = evidence["stash"].is_string()
-        || evidence["stash_message"].is_string()
-        || legacy_backup_name(&row, "stashed uncommitted work as \"", "\" in ").is_some();
-
-    if has_stash {
-        checks.push(check_stash(evidence, repo, state));
-    }
-    if let Some(branch) = rescue {
-        checks.push(check_rescue_branch(repo, state, branch, evidence["head"].as_str()));
-    }
+    let mut checks = check_item_and_backups(&mut row);
     if row["rebuilt_bytes"].is_u64() {
         checks.push(Check::new("rebuild", "rebuilt", None));
     }
@@ -296,6 +277,44 @@ fn audit_row(mut row: Value, summary: &mut Summary) -> AuditedItem {
     AuditedItem { row, verdict, checks }
 }
 
+fn check_item_and_backups(row: &mut Value) -> Vec<Check> {
+    let cleaned = matches!(row["status"].as_str(), None | Some("cleaned"));
+    let evidence = &row["evidence"];
+    let repo = evidence["repo"].as_str().map(Path::new);
+    let rescue = evidence["rescue_branch"].as_str().or_else(|| {
+        legacy_backup_name(row, "kept detached commits on branch ", " (backup ")
+            .map(|note| note.split_once(" at ").map_or(note, |(branch, _)| branch))
+    });
+    let has_stash = evidence["stash"].is_string()
+        || evidence["stash_message"].is_string()
+        || legacy_backup_name(row, "stashed uncommitted work as \"", "\" in ").is_some();
+    if !cleaned && !has_stash && rescue.is_none() {
+        return vec![];
+    }
+    let mut checks = Vec::new();
+    if let Some(repo) = repo {
+        let check = match repo_state(repo) {
+            Lookup::Absent => Check::new("repo", "repo-missing", Some("skipped head, stash, and rescue checks")),
+            Lookup::Unknown => Check::new("repo", "unverifiable", Some("could not read the recorded repository; skipped head, stash, and rescue checks")),
+            Lookup::Present(()) => Check::new("repo", "ok", None),
+        };
+        if check.verdict != "ok" {
+            return vec![check];
+        }
+        checks.push(check);
+    }
+    if has_stash {
+        checks.push(check_stash(evidence, repo));
+    }
+    if let Some(branch) = rescue {
+        checks.push(check_rescue_branch(repo, branch, evidence["rescue_oid"].as_str()));
+    }
+    if cleaned {
+        checks.insert(usize::from(repo.is_some()), check_head(row));
+    }
+    checks
+}
+
 fn legacy_backup_name<'a>(row: &'a Value, prefix: &str, suffix: &str) -> Option<&'a str> {
     row["notes"].as_array()?.iter().find_map(|note| {
         let (name, _) = note.as_str()?.strip_prefix(prefix)?.rsplit_once(suffix)?;
@@ -304,7 +323,7 @@ fn legacy_backup_name<'a>(row: &'a Value, prefix: &str, suffix: &str) -> Option<
 }
 
 #[derive(Clone, Copy)]
-enum Lookup<T> {
+pub(crate) enum Lookup<T> {
     Present(T),
     Absent,
     Unknown,
@@ -320,7 +339,7 @@ impl<T> From<Option<Option<T>>> for Lookup<T> {
     }
 }
 
-fn repo_state(repo: &Path) -> Lookup<()> {
+pub(crate) fn repo_state(repo: &Path) -> Lookup<()> {
     if !repo.is_absolute() {
         return Lookup::Unknown;
     }
@@ -336,25 +355,20 @@ fn repo_state(repo: &Path) -> Lookup<()> {
         }
         Err(_) => return Lookup::Unknown,
     }
-    match git::git_dir(repo).map(fs::metadata) {
-        Some(Ok(meta)) if meta.is_dir() => Lookup::Present(()),
-        Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => Lookup::Absent,
+    let Some(dir) = git::git_dir(repo) else { return Lookup::Unknown };
+    let expected = match dir.canonicalize() {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Lookup::Absent,
+        Err(_) => return Lookup::Unknown,
+    };
+    match git::git_quiet_status(repo, &["rev-parse", "--absolute-git-dir"], 5) {
+        Some((status, out)) if status.success()
+            && Path::new(out.trim_end_matches('\n')).canonicalize().is_ok_and(|actual| actual == expected) => Lookup::Present(()),
         _ => Lookup::Unknown,
     }
 }
 
-fn check_repo<'a>(
-    name: &'static str, repo: Option<&'a Path>, state: Lookup<()>,
-) -> std::result::Result<&'a Path, Check> {
-    match (repo, state) {
-        (Some(repo), Lookup::Present(())) => Ok(repo),
-        (_, Lookup::Absent) => Err(Check::new(name, "repo-missing", None)),
-        (None, _) => Err(Check::new(name, "unverifiable", Some("no repository recorded"))),
-        _ => Err(Check::new(name, "unverifiable", Some("could not read the recorded repository"))),
-    }
-}
-
-fn check_head(row: &mut Value, state: Lookup<()>) -> Check {
+fn check_head(row: &mut Value) -> Check {
     let evidence = &row["evidence"];
     if !evidence.is_object() {
         return Check::new("head", "unverifiable", Some("no clean-time evidence recorded"));
@@ -363,9 +377,8 @@ fn check_head(row: &mut Value, state: Lookup<()>) -> Check {
     if repo.is_none() && row["rule"] != "git.worktrees" {
         return Check::new("item", "ok", None);
     }
-    let repo = match check_repo("head", repo, state) {
-        Ok(repo) => repo,
-        Err(check) => return check,
+    let Some(repo) = repo else {
+        return Check::new("head", "unverifiable", Some("no repository recorded"));
     };
     let Some(head) = evidence["head"].as_str().filter(|h| git::is_oid(h)) else {
         return Check::new("head", "unverifiable", Some("no head commit recorded"));
@@ -400,16 +413,15 @@ fn check_head(row: &mut Value, state: Lookup<()>) -> Check {
     }
 }
 
-fn check_stash(evidence: &Value, repo: Option<&Path>, state: Lookup<()>) -> Check {
+fn check_stash(evidence: &Value, repo: Option<&Path>) -> Check {
     let stash = evidence["stash"].as_str().filter(|oid| {
         evidence["stash_verified"] == true && git::is_oid(oid)
     });
     let Some(oid) = stash else {
         return Check::new("stash", "unverifiable", Some("no verified stash OID recorded"));
     };
-    let repo = match check_repo("stash", repo, state) {
-        Ok(repo) => repo,
-        Err(check) => return check,
+    let Some(repo) = repo else {
+        return Check::new("stash", "unverifiable", Some("no repository recorded"));
     };
     match Lookup::from(git::stash_by_oid(repo, oid)) {
         Lookup::Present(_) => Check::new("stash", "ok", None),
@@ -418,40 +430,47 @@ fn check_stash(evidence: &Value, repo: Option<&Path>, state: Lookup<()>) -> Chec
     }
 }
 
-pub(crate) fn rescue_presence(repo: &Path, branch: &str, head: Option<&str>) -> Option<bool> {
-    match check_rescue_branch(Some(repo), repo_state(repo), branch, head).verdict {
+pub(crate) fn rescue_presence(repo: &Path, branch: &str, oid: Option<&str>) -> Option<bool> {
+    match rescue_state(repo, branch, oid?).0 {
         "ok" => Some(true),
-        "backup-missing" | "repo-missing" => Some(false),
+        "backup-missing" => Some(false),
         _ => None,
     }
 }
 
-fn check_rescue_branch(repo: Option<&Path>, state: Lookup<()>, branch: &str, head: Option<&str>) -> Check {
-    let repo = match check_repo("rescue", repo, state) {
-        Ok(repo) => repo,
-        Err(check) => return check,
+fn check_rescue_branch(repo: Option<&Path>, branch: &str, oid: Option<&str>) -> Check {
+    let Some(oid) = oid else {
+        return Check::new("rescue", "unverifiable", Some("no rescue commit recorded"));
     };
+    let Some(repo) = repo else {
+        return Check::new("rescue", "unverifiable", Some("no repository recorded"));
+    };
+    let (verdict, note) = rescue_state(repo, branch, oid);
+    Check::new("rescue", verdict, note)
+}
+
+fn rescue_state(repo: &Path, branch: &str, oid: &str) -> (&'static str, Option<&'static str>) {
+    if !git::is_oid(oid) {
+        return ("unverifiable", Some("invalid rescue commit recorded"));
+    }
     let name = format!("refs/heads/{branch}");
     let tip = match branch_tip(repo, &name) {
         Lookup::Present(tip) => tip,
-        Lookup::Absent => return Check::new("rescue", "backup-missing", Some("recorded rescue branch is absent")),
-        Lookup::Unknown => return Check::new("rescue", "unverifiable", Some("could not read the rescue branch")),
+        Lookup::Absent => return ("backup-missing", Some("recorded rescue branch is absent")),
+        Lookup::Unknown => return ("unverifiable", Some("could not read the rescue branch")),
     };
-    let Some(head) = head.filter(|h| git::is_oid(h)) else {
-        return Check::new("rescue", "unverifiable", Some("no head commit recorded"));
-    };
-    let ancestry = match git::git_quiet_status(repo, &["merge-base", "--is-ancestor", head, &tip], 10) {
+    let ancestry = match git::git_quiet_status(repo, &["merge-base", "--is-ancestor", oid, &tip], 10) {
         Some((status, out)) if status.success() && out.is_empty() => Lookup::Present(()),
         Some((status, out)) if status.code() == Some(1) && out.is_empty() => Lookup::Absent,
-        _ if matches!(commit_state(repo, head), Lookup::Absent) => Lookup::Absent,
+        _ if matches!(commit_state(repo, oid), Lookup::Absent) => Lookup::Absent,
         _ => Lookup::Unknown,
     };
     match ancestry {
-        Lookup::Present(()) => Check::new("rescue", "ok", None),
+        Lookup::Present(()) => ("ok", None),
         Lookup::Absent => {
-            Check::new("rescue", "backup-missing", Some("rescue branch does not contain the recorded head"))
+            ("backup-missing", Some("rescue branch does not contain the recorded commit"))
         }
-        Lookup::Unknown => Check::new("rescue", "unverifiable", Some("could not verify the rescue branch ancestry")),
+        Lookup::Unknown => ("unverifiable", Some("could not verify the rescue branch ancestry")),
     }
 }
 
@@ -576,6 +595,13 @@ impl Report {
                     write_path(&mut text, "  history-error", &tilde(Path::new(&item.path)));
                     write_line(&mut text, &format!("    {note}"));
                 }
+                if let Some(recovery) = &item.recovery {
+                    write_path(&mut text, "  recovery", &tilde(Path::new(&item.path)));
+                    write_line(&mut text, &format!("    repository {}", tilde(Path::new(&recovery.repo))));
+                    for note in recovery.note.lines() {
+                        write_line(&mut text, &format!("    {note}"));
+                    }
+                }
             }
         }
         for (reason, count) in &self.summary.refusals_by_reason {
@@ -593,7 +619,7 @@ fn plain(line: &str) -> String {
 }
 
 fn write_line(text: &mut String, line: &str) {
-    let _ = writeln!(text, "{}", crate::tui::fmt::fit(&plain(line), 80));
+    let _ = writeln!(text, "{}", plain(line));
 }
 
 fn write_path(text: &mut String, status: &str, path: &str) {
