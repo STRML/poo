@@ -647,6 +647,7 @@ enum ConfigCmd {
 
 #[derive(Subcommand)]
 enum BackupsCmd {
+    #[command(alias = "list")]
     Ls,
     /// Delete backups by id, or all older than an age (30d).
     Prune {
@@ -2567,6 +2568,8 @@ fn backups_cmd(ctx: &Ctx, out: &Out, cmd: BackupsCmd) -> R {
                 println!("Cancelled.");
                 return Ok(());
             }
+            let _lock = backup::lock_mutation(dry_run)
+                .map_err(|busy| CliError::new("busy", 9, busy.message()))?;
             let r = backup::prune(&ids, days, false, dry_run);
             if out.json {
                 emit(out, &serde_json::to_value(&r).unwrap_or_default());
@@ -2595,6 +2598,8 @@ fn backups_cmd(ctx: &Ctx, out: &Out, cmd: BackupsCmd) -> R {
             Ok(())
         }
         BackupsCmd::Enforce => {
+            let _lock = backup::lock_mutation(false)
+                .map_err(|busy| CliError::new("busy", 9, busy.message()))?;
             let r = backup::enforce(&ctx.cfg.backup);
             if out.json {
                 emit(out, &serde_json::to_value(&r).unwrap_or_default());

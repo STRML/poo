@@ -83,6 +83,7 @@ pub fn report(since: i64, all: bool) -> Result<Report> {
             continue;
         }
         let path = row["path"].as_str().unwrap_or_default().to_string();
+        let mut verdict = audit_backups(&mut row);
         match row["status"].as_str() {
             Some("refused") => {
                 let reason = row["reason"].as_str().unwrap_or("unknown reason");
@@ -99,7 +100,7 @@ pub fn report(since: i64, all: bool) -> Result<Report> {
             None | Some("cleaned") => {
                 let freed = row["bytes"].as_u64().unwrap_or(0);
                 summary.freed_bytes = summary.freed_bytes.saturating_add(freed);
-                let mut verdict = audit_item(&mut row);
+                let mut clean_verdict = verdict.unwrap_or_else(|| audit_item(&mut row));
                 if freed > 0 {
                     let rebuilt = measured
                         .entry(path.clone())
@@ -112,16 +113,19 @@ pub fn report(since: i64, all: bool) -> Result<Report> {
                             if rebuilt_paths.insert(path) {
                                 summary.rebuilt_bytes = summary.rebuilt_bytes.saturating_add(size);
                             }
-                            if verdict == "ok" {
-                                verdict = "rebuilt";
+                            if clean_verdict == "ok" {
+                                clean_verdict = "rebuilt";
                             }
                         }
                     }
                 }
-                row["verdict"] = json!(verdict);
-                *summary.counts.entry(verdict).or_default() += 1;
+                verdict = Some(clean_verdict);
             }
             _ => {}
+        }
+        if let Some(verdict) = verdict {
+            *summary.counts.entry(verdict).or_default() += 1;
+            row["verdict"] = json!(verdict);
         }
         if all || row["verdict"] != "ok" {
             items.push(row);
@@ -236,25 +240,16 @@ fn audit_item(row: &mut Value) -> &'static str {
             "ok"
         };
     };
-    if !repo.is_absolute() || !repo.is_dir() || !git::git_dir(repo).is_some_and(|dir| dir.is_dir())
-    {
+    if !repo_exists(repo) {
         return "repo-missing";
     }
-    match backups_exist(repo, evidence, &row["notes"]) {
-        Some(true) => {}
-        Some(false) => return "backup-missing",
-        None => {
-            row["verdict_note"] = json!("could not check Git backups");
-            return "unverifiable";
-        }
-    }
-    let Some(head) = evidence["head"].as_str().filter(|h| git_oid(h)) else {
+    let Some(head) = evidence["head"].as_str().filter(|h| git::is_oid(h)) else {
         return "unverifiable";
     };
     let reached = ref_reachability(repo, head);
     let landed = match evidence["landed"].as_str() {
         Some("ancestor" | "tree" | "patch") => Some(true),
-        Some("pr") if evidence["merged_head"].as_str().is_some_and(git_oid)
+        Some("pr") if evidence["merged_head"].as_str().is_some_and(git::is_oid)
             && evidence["ahead"].as_u64() == Some(0) => Some(true),
         Some("none") => Some(false),
         _ => None,
@@ -287,11 +282,13 @@ fn audit_item(row: &mut Value) -> &'static str {
     }
 }
 
-fn git_oid(oid: &str) -> bool {
-    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+fn repo_exists(repo: &Path) -> bool {
+    repo.is_absolute() && repo.is_dir() && git::git_dir(repo).is_some_and(|dir| dir.is_dir())
 }
 
-fn backups_exist(repo: &Path, evidence: &Value, notes: &Value) -> Option<bool> {
+fn audit_backups(row: &mut Value) -> Option<&'static str> {
+    let evidence = &row["evidence"];
+    let notes = &row["notes"];
     let note = |prefix: &str, suffix: &str| {
         notes.as_array()?.iter().find_map(|note| {
             let (name, _) = note.as_str()?.strip_prefix(prefix)?.rsplit_once(suffix)?;
@@ -300,33 +297,39 @@ fn backups_exist(repo: &Path, evidence: &Value, notes: &Value) -> Option<bool> {
     };
     let rescue = evidence["rescue_branch"].as_str()
         .or_else(|| note("kept detached commits on branch ", " (backup "));
-    if let Some(branch) = rescue {
-        let name = format!("refs/heads/{branch}");
-        let refs = git::git(repo, &["for-each-ref", "--format=%(refname)", &name], 5)?;
-        if !refs.lines().any(|r| r == name) {
-            return Some(false);
-        }
-    }
     let stash = evidence["stash"].as_str();
-    if let Some(message) = note("stashed uncommitted work as \"", "\" in ") {
-        let entries = git::stash_entries(repo)?;
-        let mut matching = entries.iter().filter(|entry| entry.message.as_deref() == Some(message));
-        // Older rows could record a different stash's hash when another checkout stashed.
-        let Some(first) = matching.next() else { return Some(false) };
-        if Some(first.oid.as_str()) == stash {
-            return Some(true);
-        }
-        let Some(second) = matching.next() else { return Some(true) };
-        return std::iter::once(second).chain(matching)
-            .any(|entry| Some(entry.oid.as_str()) == stash).then_some(true);
+    let has_stash = stash.is_some() || evidence["stash_message"].is_string()
+        || note("stashed uncommitted work as \"", "\" in ").is_some();
+    if rescue.is_none() && !has_stash {
+        return None;
     }
-    if let Some(oid) = stash {
-        if !git_oid(oid) {
-            return None;
-        }
-        return Some(git::stash_entries(repo)?.iter().any(|entry| entry.oid == oid));
+    let Some(repo) = evidence["repo"].as_str().map(Path::new) else {
+        row["verdict_note"] = json!("could not verify Git backups without a repository");
+        return Some("unverifiable");
+    };
+    if !repo_exists(repo) {
+        return Some("repo-missing");
     }
-    Some(true)
+    let branch_exists = if let Some(branch) = rescue {
+        let name = format!("refs/heads/{branch}");
+        git::git(repo, &["for-each-ref", "--format=%(refname)", &name], 5)
+            .map(|refs| refs.lines().any(|r| r == name))
+    } else {
+        Some(true)
+    };
+    let stash_exists = if has_stash {
+        stash.and_then(|oid| git::stash_by_oid(repo, oid)).map(|entry| entry.is_some())
+    } else {
+        Some(true)
+    };
+    match (branch_exists, stash_exists) {
+        (Some(false), _) | (_, Some(false)) => Some("backup-missing"),
+        (Some(true), Some(true)) => None,
+        _ => {
+            row["verdict_note"] = json!("could not verify Git backups");
+            Some("unverifiable")
+        }
+    }
 }
 
 fn ref_reachability(repo: &Path, head: &str) -> Option<bool> {
@@ -387,7 +390,7 @@ impl Report {
             bytes(self.summary.rebuilt_bytes)
         ));
         if self.summary.counts.is_empty() {
-            line("No cleans or unfinished runs in this window.".into());
+            line("No clean history or run findings in this window.".into());
         }
         for (verdict, count) in &self.summary.counts {
             line(format!("  {verdict:14} {count}"));

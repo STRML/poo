@@ -27,25 +27,25 @@ pub fn git(dir: &Path, args: &[&str], timeout: u64) -> Option<String> {
 pub(crate) struct StashEntry {
     pub selector: String,
     pub oid: String,
-    pub message: Option<String>,
 }
 
 pub(crate) fn stash_entries(repo: &Path) -> Option<Vec<StashEntry>> {
-    let output = git(repo, &["stash", "list", "--format=%gd%x00%H%x00%gs"], 5)?;
+    let output = git(repo, &["stash", "list", "--format=%gD%x00%H"], 5)?;
     output.lines().map(|line| {
-        let (selector, entry) = line.split_once('\0')?;
-        let (oid, subject) = entry.split_once('\0')?;
-        let message = subject.strip_prefix("On ").and_then(|s| s.split_once(": "))
-            .map(|(_, message)| message.to_string());
-        Some(StashEntry { selector: selector.to_string(), oid: oid.to_string(), message })
+        let (selector, oid) = line.split_once('\0')?;
+        is_oid(oid).then(|| StashEntry { selector: selector.to_string(), oid: oid.to_string() })
     }).collect()
 }
 
-pub(crate) fn stash_by_message(repo: &Path, message: &str) -> Option<StashEntry> {
-    let mut matches = stash_entries(repo)?.into_iter()
-        .filter(|entry| entry.message.as_deref() == Some(message));
-    let entry = matches.next()?;
-    matches.next().is_none().then_some(entry)
+pub(crate) fn is_oid(oid: &str) -> bool {
+    matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn stash_by_oid(repo: &Path, oid: &str) -> Option<Option<StashEntry>> {
+    if !is_oid(oid) {
+        return None;
+    }
+    Some(stash_entries(repo)?.into_iter().find(|entry| entry.oid == oid))
 }
 
 pub fn worktrees(repo: &Path) -> Vec<WorktreeInfo> {

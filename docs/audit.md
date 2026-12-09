@@ -20,7 +20,7 @@ exit code in the JSON report's `exit_code` field.
 | `ok` | A recorded worktree head is reachable from a Git ref, or the evidence shows its work landed. Other cleaned items qualify when they have evidence and no rebuild. |
 | `LOST` | Git confirmed that the worktree head had not landed when poo cleaned it. No Git ref reaches it now. |
 | `repo-missing` | The recorded repository is gone. |
-| `backup-missing` | A stash or rescue branch named in the clean history is gone. |
+| `backup-missing` | A recorded stash OID or rescue branch is gone. Audit checks backups from failed and refused cleans too. |
 | `history-error` | A finished run recorded an error appending an item to history. |
 | `unverifiable` | The available evidence leaves the outcome uncertain. A deleted upstream branch alone is a hint. |
 | `malformed` | A history line has invalid JSON or lacks a usable timestamp. The report lists its line number and includes it in every window because its date is uncertain. |
@@ -46,6 +46,9 @@ bytes. If history cannot be written, poo warns on stderr and notes the error
 on the affected item in the run snapshot. Audit counts refusals by reason and
 lists paths that failed in at least two recorded runs. Use `poo history --all` to include refusals in history
 or `poo history --status refused` to list only refusals.
+
+Poo records the full stash OID when it saves uncommitted work. Stash records
+with only a label remain unverified and are kept during pruning.
 
 Scheduled, hook, command-line, MCP, and terminal UI cleans save their selected items in
 `runs/<timestamp>-<actor>.json` before deleting them. The run snapshot records
