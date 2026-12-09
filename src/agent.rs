@@ -420,7 +420,8 @@ pub fn setup_brief(cfg: &Config, cat: &Catalog, r: &Report) -> String {
     let sc = &cfg.scan;
     let pace = serde_json::to_value(sc.pace).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
     push(&mut s, format!("- Active now: used in the last {} min. Unused after {}d; idle after {}d with nobody there. Other checkouts idle after {}h; the {} newest checkouts per repo stay in use. Landed worktrees unused after {}h quiet; agent worktrees nobody has open idle after {}h. Pace {}.", sc.hot_minutes, sc.warm_days, sc.idle_days, sc.idle_hours, sc.keep_recent_checkouts, sc.landed_idle_hours, sc.worktree_idle_hours, pace));
-    push(&mut s, format!("- Schedules and the low-disk guard clean up to `{}`; agents without asking up to `{}`.", cfg.safety.auto_tier().as_str(), cfg.agents.auto_clean_max_tier.as_str()));
+    push(&mut s, format!("- Schedules and the low-disk guard's first pass clean up to `{}`. Agents clean without asking up to `{}`.", cfg.safety.auto_tier().as_str(), cfg.agents.auto_clean_max_tier.as_str()));
+    push(&mut s, format!("- `safety.guard_escalate = {}`. `hints.enabled = {}`.", cfg.safety.guard_escalate, cfg.hints.enabled));
     let list = |l: &[String]| if l.is_empty() { "none".to_string() } else { l.join(", ") };
     push(&mut s, format!("- safety.keep: {}. safety.check_first: {}. safety.disposable: {}.", list(&cfg.safety.keep), list(&cfg.safety.check_first), list(&cfg.safety.disposable)));
     let sched: Vec<String> = cfg.schedule.iter().filter(|x| x.enabled).map(|x| format!("{} ({} every {})", x.id, x.plan, x.every)).collect();
@@ -460,7 +461,9 @@ pub fn setup_brief(cfg: &Config, cat: &Catalog, r: &Report) -> String {
         "Precious folders: anything poo must never touch (generated data they cannot recreate, fixtures, large datasets, a model they fine-tuned)? `poo config add safety.keep <folder|glob|bucket:id|rule:id>`, or mark the whole project `protected`.",
         "Ask first: things that are reproducible but slow or annoying to get back (a big Docker image, a toolchain, a dataset download)? `poo config add safety.check_first ...`: only cleaned when the user picks them.",
         "Disposable: things they never mind losing (scratch folders, experiments, a monorepo's node_modules that installs in seconds)? `poo config add safety.disposable ...`: unused as soon as nothing is using them.",
-        "How far routine cleanups go: `safety.auto_max_tier` (junk, cold, idle or warm; default idle, what nothing is using). The low-disk guard goes past it only when the disk is still below its trigger afterwards. Lower it if schedules cleaned things the user still wanted; raise it to warm only if they want routine cleanups to take in-use caches too.",
+        "How far routine cleanups go. Set `safety.auto_max_tier` to junk, cold, idle or warm. The default is idle, what nothing is using. Raise it to warm only if the user wants routine cleanups to take in-use caches too.",
+        "Low-disk guard. With `safety.guard_escalate` on (the default), the guard can also clean warm items if free space stays below its trigger after the capped pass. Turn it off to keep the guard at `safety.auto_max_tier`.",
+        "Agent hints. `hints.enabled` is on by default. Turn it off to ignore folder, checkout and registry hints and block `poo hint` writes.",
         "Worktree habits: do agents create worktrees per task? How soon after merging are those disposable? Tune `scan.worktree_idle_hours` (default 4, builds of agent worktrees nobody has open go idle) and `scan.landed_idle_hours` (default 1, after a merge). Squash and rebase merges count; `scan.pr_lookup` also asks GitHub through `gh`.",
         "Pace: one knob for all windows: `scan.pace = relaxed` (keep builds twice as long) or `eager` (half as long).",
         "Rebuild tolerance: how painful is a cold rebuild for their main stacks (Xcode, Rust, Node)? Raise warm_days for expensive stacks, lower it for cheap ones.",
@@ -477,7 +480,7 @@ pub fn setup_brief(cfg: &Config, cat: &Catalog, r: &Report) -> String {
         push(&mut s, format!("- {}", q));
     }
     push(&mut s, String::new());
-    push(&mut s, "Infer what you can from memory, their repos, CLAUDE.md/AGENTS.md conventions (where builds go, how worktrees are named) and the data above. Ask the rest in one short message, together with your proposal, and wait for the answer before applying. Never change `agents.auto_clean_max_tier`, `safety.*`, the scan windows, roots, schedules or hooks without a yes; poo stops with exit 5 (or `needs_approval`) on changes that let it clean more until you pass `--yes` after the user agreed. Suggest structural fixes too, for example keeping each worktree's build outputs under one build/ folder, or Rust `[profile.dev] debug = \"line-tables-only\"`.".into());
+    push(&mut s, "Infer what you can from memory, their repos, CLAUDE.md/AGENTS.md conventions (where builds go, how worktrees are named) and the data above. Ask the rest in one short message, together with your proposal, and wait for the answer before applying. Ask before changing `agents.auto_clean_max_tier`, `safety.*`, `hints.enabled`, the scan windows, roots, schedules or hooks. On changes that let poo clean more, exit 5 (or `needs_approval`) means to get the user's approval before passing `--yes` (CLI) or `approved_by_user: true` (MCP). Suggest structural fixes too, for example keeping each worktree's build outputs under one build/ folder, or Rust `[profile.dev] debug = \"line-tables-only\"`.".into());
     push(&mut s, String::new());
 
     push(&mut s, "## Commands to apply it".into());

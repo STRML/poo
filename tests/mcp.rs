@@ -28,6 +28,7 @@ impl Session {
         let home = std::env::temp_dir().join(format!("poo-mcp-test-{}-{}", name, std::process::id()));
         std::fs::create_dir_all(home.join("tmp")).unwrap();
         let mut child = poo(&home)
+            .env("POO_ISOLATED", "1")
             .arg("mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -153,6 +154,31 @@ fn mcp_requires_approval_to_reenable_guard_escalation() {
 #[test]
 fn mcp_requires_approval_to_reenable_hints() {
     requires_approval_to_turn_back_on("hints.enabled");
+}
+
+#[test]
+fn setup_brief_and_skill_explain_guard_and_hint_switches() {
+    let mut s = Session::start("setup-switches");
+    let config = s.home.join(".poo/config/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(&config, "[safety]\nguard_escalate = false\n[hints]\nenabled = false\n").unwrap();
+    let result = s.call("setup_brief", json!({}));
+    assert_eq!(result["isError"], false, "{result}");
+    let brief = result["structuredContent"]["brief"].as_str().unwrap();
+
+    let out = poo(&s.home).arg("--skill").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let skill = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        (
+            brief.contains("`safety.guard_escalate = false`"),
+            brief.contains("`hints.enabled = false`"),
+            skill.contains("`safety.guard_escalate`"),
+            skill.contains("`hints.enabled`"),
+        ),
+        (true, true, true, true),
+        "setup should show both current values and the skill should explain both settings"
+    );
 }
 
 #[test]
