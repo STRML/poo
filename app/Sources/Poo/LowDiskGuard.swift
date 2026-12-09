@@ -71,7 +71,7 @@ final class LowDiskGuard {
         do {
             _ = try await PooCLI.run(["schedule", "run", "guard"])
         } catch {
-            store.error = "The low-disk guard couldn't clean: \(error.localizedDescription)"
+            store.error = String(localized: "The low-disk guard couldn't clean: \(error.localizedDescription)")
             return
         }
         await store.loadSchedules()
@@ -83,16 +83,16 @@ final class LowDiskGuard {
         let after = await Self.freeSpace()?.free ?? free
         store.lowDisk = after < threshold
         if freedBytes > 0, store.notifyCleans, g.schedule.notify != false {
-            Self.notify(title: "Freed \(Fmt.bytes(freedBytes))", body: Self.freedBody(free: after, message: run?.message))
+            Self.notify(title: String(localized: "Freed \(Fmt.bytes(freedBytes))"), body: Self.freedBody(free: after, message: run?.message))
         }
     }
 
     /// "Y free now.", and when the guard had to go past what nothing uses, says so.
     nonisolated static func freedBody(free: UInt64, message: String?) -> String {
-        var body = "\(Fmt.bytes(free)) free now."
+        var body = String(localized: "\(Fmt.bytes(free)) free now.")
         // The CLI notes in the run's message when it also cleaned items in use.
         if let m = message, m.contains("items in use") {
-            body += " Space was still low, so it also cleaned builds you use. They come back when you rebuild."
+            body += " " + String(localized: "Space was still low, so it also cleaned builds you use. They come back when you rebuild.")
         }
         return body
     }
@@ -103,10 +103,10 @@ final class LowDiskGuard {
         if free < t, !notifiedLow {
             notifiedLow = true
             let safe = store.report.map { $0.plan("stale")?.bytes ?? $0.notInUseBytes } ?? 0
-            Self.notify(title: "Space is getting low",
+            Self.notify(title: String(localized: "Space is getting low"),
                         body: safe > 0
-                            ? "\(Fmt.bytes(free)) free. \(Fmt.bytes(safe)) of builds and caches nothing is using can go safely."
-                            : "\(Fmt.bytes(free)) free. Nothing Poo tracks is safe to clean right now.")
+                            ? String(localized: "\(Fmt.bytes(free)) free. \(Fmt.bytes(safe)) of builds and caches nothing is using can go safely.")
+                            : String(localized: "\(Fmt.bytes(free)) free. Nothing Poo tracks is safe to clean right now."))
         } else if free > t + 2_000_000_000 {
             notifiedLow = false
         }

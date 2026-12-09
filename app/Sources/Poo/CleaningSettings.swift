@@ -8,10 +8,10 @@ struct CleaningSettings: View {
     @Environment(Store.self) private var store
 
     private static let autoTiers: [(String, String)] = [
-        ("junk", "Junk only"),
-        ("cold", "Unused"),
-        ("idle", "Unused and idle"),
-        ("warm", "Anything not active now"),
+        ("junk", String(localized: "Junk only")),
+        ("cold", String(localized: "Unused")),
+        ("idle", String(localized: "Unused and idle")),
+        ("warm", String(localized: "Anything not active now")),
     ]
 
     var body: some View {
@@ -49,13 +49,13 @@ struct CleaningSettings: View {
                     Text("Eager").tag("eager")
                 }
                 .pickerStyle(.segmented)
-                window(.hot, "Used in the last", w.hot_minutes ?? 60, "hot_minutes", \.hot_minutes, unit: ("minute", "minutes"), range: 5...720, step: 5)
-                window(.cold, "Untouched for", w.warm_days ?? 7, "warm_days", \.warm_days, unit: ("day", "days"), range: 1...365)
-                window(.idle, "Untouched, with nobody working there, for", w.idle_days ?? 3, "idle_days", \.idle_days, unit: ("day", "days"), range: 1...90)
-                window(.idle, "Builds of other checkouts of a repo, after", w.idle_hours ?? 6, "idle_hours", \.idle_hours, unit: ("hour", "hours"), range: 1...168)
-                window(.warm, "Newest checkouts per repo that stay in use", w.keep_recent_checkouts ?? 2, "keep_recent_checkouts", \.keep_recent_checkouts, unit: ("checkout", "checkouts"), range: 0...20)
-                window(.cold, "Worktrees whose work landed, quiet for", w.landed_idle_hours ?? 1, "landed_idle_hours", \.landed_idle_hours, unit: ("hour", "hours"), range: 1...168)
-                window(.idle, "Agent worktrees nobody has open, after", w.worktree_idle_hours ?? 4, "worktree_idle_hours", \.worktree_idle_hours, unit: ("hour", "hours"), range: 1...168)
+                window(.hot, "Used in the last", w.hot_minutes ?? 60, "hot_minutes", \.hot_minutes, unit: .minutes, range: 5...720, step: 5)
+                window(.cold, "Untouched for", w.warm_days ?? 7, "warm_days", \.warm_days, unit: .days, range: 1...365)
+                window(.idle, "Untouched, with nobody working there, for", w.idle_days ?? 3, "idle_days", \.idle_days, unit: .days, range: 1...90)
+                window(.idle, "Builds of other checkouts of a repo, after", w.idle_hours ?? 6, "idle_hours", \.idle_hours, unit: .hours, range: 1...168)
+                window(.warm, "Newest checkouts per repo that stay in use", w.keep_recent_checkouts ?? 2, "keep_recent_checkouts", \.keep_recent_checkouts, unit: .checkouts, range: 0...20)
+                window(.cold, "Worktrees whose work landed, quiet for", w.landed_idle_hours ?? 1, "landed_idle_hours", \.landed_idle_hours, unit: .hours, range: 1...168)
+                window(.idle, "Agent worktrees nobody has open, after", w.worktree_idle_hours ?? 4, "worktree_idle_hours", \.worktree_idle_hours, unit: .hours, range: 1...168)
             } header: {
                 Text("When things count as unused")
             } footer: {
@@ -83,11 +83,23 @@ struct CleaningSettings: View {
 
     /// One window: which tier it decides, what it measures, and a stepper. Each click shows at
     /// once; the CLI saves the clicks in order and one rescan follows when they stop.
-    private func window(_ tier: Tier, _ title: String, _ value: Int, _ key: String, _ path: WritableKeyPath<ScanWindows, Int?>,
-                        unit: (String, String), range: ClosedRange<Int>, step: Int = 1) -> some View {
+    private enum Unit {
+        case minutes, hours, days, checkouts
+        func text(_ n: Int) -> String {
+            switch self {
+            case .minutes: return String(localized: "\(n) minutes")
+            case .hours: return String(localized: "\(n) hours")
+            case .days: return String(localized: "\(n) days")
+            case .checkouts: return String(localized: "\(n) checkouts")
+            }
+        }
+    }
+
+    private func window(_ tier: Tier, _ title: LocalizedStringKey, _ value: Int, _ key: String, _ path: WritableKeyPath<ScanWindows, Int?>,
+                        unit: Unit, range: ClosedRange<Int>, step: Int = 1) -> some View {
         LabeledContent {
             Stepper(value: Binding(get: { value }, set: { v in Task { await store.setScan(key, path, v, text: "\(v)") } }), in: range, step: step) {
-                Text("\(value) \(value == 1 ? unit.0 : unit.1)").monospacedDigit()
+                Text(unit.text(value)).monospacedDigit()
             }
             .fixedSize()
         } label: {
@@ -147,7 +159,7 @@ struct SafetyListSection: View {
                     Button("Folder…") { pickFolder() }
                     Menu("Bucket") {
                         ForEach(store.catalog?.buckets ?? []) { b in
-                            Button(b.name) { Task { await store.setSafety("bucket:\(b.id)", list) } }
+                            Button(b.displayName) { Task { await store.setSafety("bucket:\(b.id)", list) } }
                         }
                     }
                 } label: {
@@ -177,7 +189,7 @@ struct SafetyListSection: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = true
-        panel.prompt = "Add"
+        panel.prompt = String(localized: "Add")
         if panel.runModal() == .OK {
             Task { for url in panel.urls { await store.setSafety(Fmt.tilde(url.path), list) } }
         }
@@ -193,12 +205,12 @@ struct SafetyListSection: View {
     /// "Bucket: Models", "Rule: Xcode DerivedData", or the path.
     private func display(_ e: String) -> String {
         if let id = e.stripping("bucket:") {
-            return "Bucket: " + (store.catalog?.buckets.first { $0.id == id }?.name ?? id)
+            return String(localized: "Bucket: \(store.catalog?.buckets.first { $0.id == id }?.displayName ?? id)")
         }
         if let id = e.stripping("rule:") {
-            return "Rule: " + (store.catalog?.rules.first { $0.id == id }?.name ?? id)
+            return String(localized: "Rule: \(store.catalog?.rules.first { $0.id == id }?.name ?? id)")
         }
-        if let t = e.stripping("tag:") { return "Tag: \(t)" }
+        if let t = e.stripping("tag:") { return String(localized: "Tag: \(t)") }
         return e
     }
 }

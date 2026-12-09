@@ -538,6 +538,8 @@ group = "Agent history"
 kind = "path"
 paths = ["~/.gemini/antigravity"]
 each = true
+# Worktrees are listed by the worktree provider, with its checks for unsaved work.
+exclude = ["worktrees"]
 cost = "data"
 tier = "review"
 tags = ["ai", "agent", "antigravity", "gemini", "history"]
@@ -545,27 +547,22 @@ stacks = ["ai", "gemini"]
 description = "Antigravity conversations, agent artifacts, browser recordings and code tracking, one item per folder."
 
 [[rule]]
-id = "agy.data"
+id = "antigravity.cli-history"
 name = "Antigravity CLI history"
 bucket = "ai"
 group = "Agent history"
 kind = "path"
-paths = [
-  "~/.gemini/antigravity-cli/brain",
-  "~/.gemini/antigravity-cli/conversations",
-  "~/.gemini/antigravity-cli/annotations",
-  "~/.gemini/antigravity-cli/scratch",
-]
+paths = ["~/.gemini/antigravity-cli/brain", "~/.gemini/antigravity-cli/conversations"]
 each = true
 cost = "data"
 tier = "review"
 tags = ["ai", "agent", "antigravity", "agy", "history"]
 stacks = ["ai", "antigravity"]
-description = "Antigravity CLI conversations, artifacts, annotations and scratch folders."
+description = "Antigravity CLI (agy) conversations and their artifacts, one item per conversation. `agy conversations clean` removes them from inside agy."
 
 [[rule]]
-id = "agy.state-db"
-name = "Antigravity CLI database"
+id = "antigravity.cli-summaries"
+name = "Antigravity CLI conversation index"
 bucket = "ai"
 group = "Agent history"
 kind = "path"
@@ -574,35 +571,7 @@ cost = "data"
 action = "none"
 tags = ["ai", "agent", "antigravity", "agy", "history"]
 stacks = ["ai", "antigravity"]
-description = "Antigravity CLI's conversation summary database, shown for its size and never deleted by poo because agy keeps it open."
-
-[[rule]]
-id = "agy.cache"
-name = "Antigravity CLI caches"
-bucket = "ai"
-group = "Agent caches"
-kind = "path"
-paths = ["~/.gemini/antigravity-cli/cache", "~/.gemini/antigravity-cli/updater"]
-cost = "rebuild"
-running_apps = ["agy"]
-warm_days = 7
-tags = ["ai", "agent", "antigravity", "agy", "cache"]
-stacks = ["ai", "antigravity"]
-description = "Caches and update downloads of the Antigravity CLI."
-
-[[rule]]
-id = "agy.logs"
-name = "Antigravity CLI logs"
-bucket = "junk"
-group = "Logs"
-kind = "path"
-paths = ["~/.gemini/antigravity-cli/log", "~/.gemini/antigravity-cli/crashes"]
-cost = "none"
-contents = true
-min_age_days = 7
-tags = ["ai", "agent", "antigravity", "agy", "logs"]
-stacks = ["ai", "antigravity"]
-description = "Antigravity CLI logs and crash dumps older than a week."
+description = "The database agy keeps of past conversations. Shown for its size; poo never deletes it."
 
 [[rule]]
 id = "qwen.tmp"

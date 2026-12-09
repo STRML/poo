@@ -205,3 +205,29 @@ children = ["CACHEDIR.TAG", "Cargo.toml", "src"]
 files = { "CACHEDIR.TAG" = "Signature: 8a477f597d28d172789f06886806bc55\n" }
 matches = false
 note = "a source folder never matches, even when tagged"
+
+[[fixture]]
+rule = "hint.folder"
+name = "8a558d94-ios"
+parent = ["8a558d94-macos"]
+children = [".poo.json", "Logs", "SourcePackages"]
+files = { ".poo.json" = "{\"owner\": \"/Users/me/dev/app\", \"kind\": \"xcode-derived-data\"}\n" }
+matches = true
+note = "DerivedData still resolving packages, labelled by the script that made it"
+
+[[fixture]]
+rule = "hint.folder"
+name = "app"
+parent = []
+children = [".poo.json", "package.json", "src"]
+files = { ".poo.json" = "{\"owner\": \"/Users/me/dev/app\"}\n" }
+matches = false
+note = "a source folder never matches, even with a hint"
+
+[[fixture]]
+rule = "hint.folder"
+name = "out"
+parent = ["Makefile"]
+children = ["bin", "obj"]
+matches = false
+note = "no hint, no match"

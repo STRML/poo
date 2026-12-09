@@ -262,15 +262,28 @@ pub fn prune(ids: &[String], older_than_days: Option<u32>, files_only: bool, dry
     res
 }
 
-/// Copies a files backup back into its source folder without overwriting anything.
-pub fn restore(id: &str) -> Result<(String, u64)> {
+/// Copies a files backup back into its source folder, or into `to` (an existing folder, such
+/// as the worktree recreated elsewhere), without overwriting anything.
+pub fn restore(id: &str, to: Option<&Path>) -> Result<(String, u64)> {
     let b = read_all().into_iter().find(|b| b.id == id).ok_or_else(|| anyhow!("no backup `{}`", id))?;
+    if to.is_some() && b.kind != "files" {
+        bail!("--to only applies to file backups; backup `{}` is a {}", id, b.kind);
+    }
     match b.kind.as_str() {
         "files" => {
             let from = PathBuf::from(b.path.clone().ok_or_else(|| anyhow!("backup has no path"))?);
-            let to = PathBuf::from(&b.source);
+            let to = match to {
+                Some(t) if !t.is_dir() => bail!("{} is not a folder; create it (git worktree add) first", tilde(t)),
+                Some(t) => t.to_path_buf(),
+                None => PathBuf::from(&b.source),
+            };
             if !to.is_dir() {
-                bail!("{} no longer exists; the files are in {}", tilde(&to), tilde(&from));
+                bail!(
+                    "{} no longer exists; the files are in {}. Recreate the worktree (git worktree add) and run poo backups restore {} --to <its folder>, or copy them from there",
+                    tilde(&to),
+                    tilde(&from),
+                    id
+                );
             }
             let mut n = 0;
             for f in walk(&from) {

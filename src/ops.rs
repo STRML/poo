@@ -14,17 +14,20 @@ use std::path::{Path, PathBuf};
 pub struct Ctx {
     pub cfg: Config,
     pub cat: Catalog,
+    /// `cfg.roots` on external volumes (`clean::safe_configured_roots`), for plans. A clean
+    /// computes its own when it starts.
+    pub allowed_roots: Vec<PathBuf>,
 }
 
 impl Ctx {
     pub fn load() -> Result<Ctx> {
         let cfg = Config::load()?;
         let cat = catalog::load(&cfg);
-        Ok(Ctx { cfg, cat })
+        let allowed_roots = crate::clean::safe_configured_roots(&cfg.roots);
+        Ok(Ctx { cfg, cat, allowed_roots })
     }
     pub fn reload(&mut self) -> Result<()> {
-        self.cfg = Config::load()?;
-        self.cat = catalog::load(&self.cfg);
+        *self = Ctx::load()?;
         Ok(())
     }
 }
@@ -67,11 +70,9 @@ pub fn report(ctx: &Ctx, rescan: bool, opts: ScanOptions) -> Result<Report> {
 /// cached one still serves. Missing ids or an old cache fall back to `report`.
 pub fn report_for_ids(ctx: &Ctx, keys: &[String], opts: ScanOptions) -> Result<Report> {
     let cached = scan::load_report().filter(|r| {
-        if r.version != crate::VERSION || now() - r.scanned_at >= ctx.cfg.scan.cache_minutes as i64 * 60 {
-            return false;
-        }
-        let id_set: std::collections::HashSet<&str> = r.items.iter().map(|i| i.id.as_str()).collect();
-        keys.iter().all(|k| id_set.contains(k.as_str()) || find_item(r, k).is_some())
+        r.version == crate::VERSION
+            && now() - r.scanned_at < ctx.cfg.scan.cache_minutes as i64 * 60
+            && keys.iter().all(|k| find_item(r, k).is_some())
     });
     match cached {
         Some(r) if now() - r.scanned_at < IDS_FRESH_SECS => Ok(r),
@@ -91,7 +92,7 @@ const IDS_FRESH_SECS: i64 = 120;
 
 /// Re-applies classification-independent changes (plans) to a cached report after config edits.
 pub fn refresh_plans(ctx: &Ctx, r: &mut Report) {
-    r.plans = plan::summaries(&ctx.cat, r);
+    r.plans = plan::summaries(&ctx.cat, r, &ctx.allowed_roots);
 }
 
 pub fn overview(r: &Report) -> Value {
@@ -163,11 +164,9 @@ impl std::error::Error for ReportOnlyError {}
 /// The items to clean for these ids or paths. Report-only items are refused here, so the
 /// CLI, the app and MCP all say the same thing.
 pub fn resolve_ids(r: &Report, keys: &[String]) -> Result<Vec<Item>> {
-    let by_id: std::collections::HashMap<&str, &Item> = r.items.iter().map(|i| (i.id.as_str(), i)).collect();
-    let mut out = Vec::with_capacity(keys.len());
+    let mut out = vec![];
     for k in keys {
-        let found = by_id.get(k.as_str()).copied().or_else(|| find_item(r, k));
-        match found {
+        match find_item(r, k) {
             Some(i) if i.report_only => {
                 return Err(ReportOnlyError(format!("{} is report-only: {}", i.name, crate::clean::report_only_message(i))).into())
             }
@@ -188,6 +187,7 @@ pub fn make_plan(ctx: &Ctx, r: &Report, id: &str, target: Option<u64>, f: &Filte
     if target.is_some() {
         p.greedy = true;
     }
+    let adm = plan::Admission { allowed_roots: &ctx.allowed_roots, ..adm };
     Ok(plan::evaluate(&p, r, f, target, &ctx.cat, adm))
 }
 
@@ -203,9 +203,8 @@ pub fn forget_cleaned(ctx: &Ctx, r: &mut Report, res: &crate::clean::CleanResult
     if gone.is_empty() {
         return;
     }
-    let gone_prefixes: Vec<String> = gone.iter().map(|g| format!("{}/", g)).collect();
     r.items.retain(|i| {
-        !gone.contains(i.path.as_str()) && !gone_prefixes.iter().any(|gp| i.path.starts_with(gp.as_str()))
+        !gone.contains(i.path.as_str()) && !gone.iter().any(|g| i.path.starts_with(&format!("{}/", g)))
     });
     r.total_bytes = r.items.iter().map(|i| i.bytes).sum();
     for b in &mut r.buckets {
@@ -323,9 +322,17 @@ pub fn explain(ctx: &Ctx, r: Option<&Report>, raw: &str) -> Value {
             .map(|s| s.success())
             .unwrap_or(false)
     });
+    // What hints say about it: its own or a registry entry, and its checkout's.
+    let checkout = p.ancestors().find(|a| a.join(".git").exists());
+    let hints = json!({
+        "artifact": crate::hints::artifact_hint(&p, &crate::hints::registry()),
+        "checkout": checkout.and_then(crate::hints::checkout_hint),
+        "checkout_path": checkout,
+    });
     json!({
         "path": p, "exists": exists, "git_ignored": ignored,
         "matching_rules": matches,
+        "hints": hints,
         "first_match_wins": "artifact rules are tried in catalog order; for path rules an exact path beats an `each` expansion",
         "in_report_as": item,
     })

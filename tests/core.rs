@@ -47,6 +47,16 @@ fn core_mod_loads_cleanly() {
     for r in &cat.rules {
         assert!(cat.bucket(&r.bucket).is_some(), "{} -> {}", r.id, r.bucket);
     }
+    // Providers that list folders hand back items with no command of their own: their
+    // rules must delete, or every clean fails with "no command" (Sentry POO-3).
+    for r in &cat.rules {
+        if matches!(r.provider.as_deref(), Some("versions" | "app-leftovers" | "git-ignored")) {
+            assert!(r.action != ActionKind::Command || r.command.is_some(), "{} runs a command it does not have", r.id);
+        }
+    }
+    for id in ["leftovers.caches", "browser.chrome-old-versions", "xcode.device-support", "git.ignored"] {
+        assert_eq!(cat.rule(id).unwrap().action, ActionKind::Delete, "{}", id);
+    }
 }
 
 #[test]
@@ -315,6 +325,19 @@ fn contrib_lint_and_scrub() {
     assert!(!errors(art(&["build"], Some(&["acme.json"]), None, None)).is_empty(), "marker but no proof");
     assert!(errors(art(&["build"], Some(&["acme.json"]), None, Some(true))).is_empty());
     assert!(errors(art(&[".acme-cache"], None, None, None)).is_empty(), "specific names need nothing else");
+    let model = |tier: Option<Tier>| RuleSpec {
+        id: "acme.models".into(),
+        bucket: Some("ai".into()),
+        group: Some("Model weights".into()),
+        paths: Some(vec!["~/.acme/models".into()]),
+        cost: Some(Cost::Redownload),
+        tier,
+        ..base()
+    };
+    assert!(!errors(model(None)).is_empty(), "Model weights without review tier must fail lint");
+    assert!(errors(model(Some(Tier::Review))).is_empty());
+    assert_eq!(cat.rule("ml.huggingface").unwrap().tier, Some(Tier::Review));
+    assert_eq!(cat.rule("ml.torch").unwrap().tier, Some(Tier::Review));
     assert_eq!(replace_word("Built by mo for inline-chat", "inline-chat", "<project>"), "Built by mo for <project>");
     assert_eq!(replace_word("inlined code", "inline", "<project>"), "inlined code");
 }

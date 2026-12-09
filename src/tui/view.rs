@@ -989,7 +989,8 @@ fn review(f: &mut Frame, area: Rect, app: &mut App, th: &Theme) {
     let w = body.width as usize;
     let name_w = w.saturating_sub(2 + 9 + 2 + 12).max(10);
     let mut lines: Vec<Line> = vec![];
-    for (i, a) in rv.items.iter().zip(&rv.admits) {
+    // The offset counts items (app.rs clamps it by item count), not rendered lines.
+    for (i, a) in rv.items.iter().zip(&rv.admits).skip(rv.offset) {
         match a {
             Ok(warn) => {
                 lines.push(Line::from(vec![
@@ -1017,8 +1018,7 @@ fn review(f: &mut Frame, area: Rect, app: &mut App, th: &Theme) {
             }
         }
     }
-    let off = rv.offset.min(lines.len().saturating_sub(1));
-    f.render_widget(Paragraph::new(lines.into_iter().skip(off).collect::<Vec<_>>()), body);
+    f.render_widget(Paragraph::new(lines), body);
 
     let mut fl = vec![];
     if rv.confirming {

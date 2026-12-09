@@ -59,6 +59,8 @@ cost = "rebuild"
     std::env::set_var("POO_READ_ONLY", "1");
     std::env::set_var("POO_CLEAN_ONLY_UNDER", &home);
     std::env::set_var("POO_NO_TELEMETRY", "1");
+    // Only the fake rules above: no Homebrew, simctl or system-wide paths.
+    std::env::set_var("POO_ISOLATED", "1");
 
     let guard = |below: Option<&str>| Schedule {
         when_free_below: below.map(String::from),

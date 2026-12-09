@@ -97,6 +97,11 @@ action = "delete"          # delete | trash | command
   location outside your home folder.
   An exact path in one rule beats the same path produced by another rule's `each`, and a
   path claimed by a more specific rule is subtracted from its parent's size.
+  `params.artifacts_below = 3` on an `each` rule looks up to that many levels below each
+  child for folders an artifact rule recognises (DerivedData a tool keeps per worktree in
+  `~/.cache/<tool>`): each becomes its own item, with its own tier and running-build check,
+  and the child keeps the rest. A child that is itself an artifact takes that rule. Checkouts
+  are not searched.
 - `provider` asks a provider for items. Built-in providers: `git-worktrees`,
   `git-ignored`, `xcode-derived-data`, `simulator-devices`, `simulator-runtimes`,
   `docker`, `homebrew`, `versions`, `exec`. Providers take parameters under `params`.
@@ -107,6 +112,10 @@ Matching extras for any kind:
 
 - `ignored = true` (artifact rules) only matches when git ignores the folder, so
   generic names like `dist` or `build` never hit committed folders.
+- `params.workspace = "xcode"` (artifact rules) reads the project a DerivedData folder
+  was built from (`info.plist`, else the build system's PIF cache), links the item to that
+  checkout, and marks it orphaned, so cold, once the project is gone.
+- Hints from agents and tools are read on every scan; see [Hints](#hints).
 - `running_apps = ["Google Chrome"]` makes items hot while one of those processes runs.
 - `tier = "review"` forces a tier (for example archives you should look at first).
 - `recommend` is advice shown to people and agents.
@@ -167,25 +176,67 @@ Every item carries `risks`. Each risk names the mode that may clean it anyway:
 |---|---|---|
 | `safe` | (default) | items without risks; plans and schedules only ever use this |
 | `in-use` | `--include-in-use` | `recent`, `agent-active`, `review`, `whole-checkout`, `dirty` (poo stashes the real changes first, never build output) |
-| `dangerous` | `--dangerously-include-protected` | `build-running`, `app-running`, `data`, `protected`, `unreachable-commits` (saved to a `poo/<name>` branch first), paths outside your home folder except system trees |
+| `dangerous` | `--dangerously-include-protected` | `build-running`, `app-running`, `data`, `protected`, `unreachable-commits` (saved to a `poo/<name>` branch first), paths outside your home folder except system trees (your own `roots` on an external drive need no flag) |
 
 Status labels people see: junk, unused (cold), idle, in use (warm), active now (hot), check
 first (review), kept (protected).
 
+## Hints
+
+Agents and scripts can tell poo what they made. A hint informs; it never decides alone.
+poo re-checks what it can on every scan and again before cleaning. A hint that asks for more
+care is taken as is. One that allows less only shortens a wait: running builds, recent use,
+an open agent or editor, uncommitted or unpushed work, `[safety]` and the floor still decide.
+
+| where | what |
+| --- | --- |
+| `.poo.json` in a folder | that folder is build output (rule `hint.folder` when no specific rule knows it) |
+| `~/.config/poo/hints/*.json` | the same with a `path`, one object or an array, for places poo does not walk (rule `hint.declared`) |
+| `poo.json` in a checkout's git dir | the agent working there, its task's status, and untracked `outputs` |
+
+Artifact fields: `owner` (absolute path of the project or worktree; gone means orphaned
+unless `"delete_with_owner": false`), `kind`, `by`, `session`, `rebuild` (shown instead of the
+rule's), `cost` (`rebuild`, `redownload` or `data`; only ever raises the rule's), `pid` and
+`process` (hot while that process runs under that name), `expires` (ISO 8601 or unix seconds:
+cold after), `idle_hours` (cold once unused that long), `keep_until` (warm until), `keep`
+(review first). A registry entry whose path is gone is ignored; a checkout is never taken.
+
+Checkout fields: `by`, `session`, `task`, `pr`, `pid` and `process` (an agent present while it
+runs), `status` (`active`: an agent is present, ignored after 72 hours without a rewrite or
+once its `pid` is gone; `done` or `abandoned`: skips `landed_idle_hours` and
+`worktree_idle_hours`, cancelled by any commit or edit after it; `keep`: review), `outputs`
+(paths inside the checkout; each becomes an item, and is not uncommitted work, only while it
+exists, is not a symlink, holds no checkout and git tracks nothing in it; a string or
+`{"path", "kind", "rebuild", "cost"}`), `keep_paths` (untracked paths that hold work; the
+checkout goes to review while one exists).
+
+`poo hint <folder> --owner <checkout> --rebuild "<command>"` writes a `.poo.json` (`--registry`
+for the registry), and `poo hint --checkout --status done` the checkout hint; both merge into
+what is there. `poo rules explain <path>` shows the hints poo read for a path.
+
 ## Backups
 
 Before removing a worktree poo copies small ignored files (`.env`, `Local.xcconfig`) into a
-dated folder (`~/.local/state/poo/backups/2026-11-15/194407-<name>`), stashes uncommitted
-work when you chose `--include-in-use`, and saves detached commits to a `poo/` branch.
-Every one is recorded: `poo backups` lists them, `poo backups restore <id>` copies files
-back, `poo backups prune <id>|--older-than 30d` removes them. File backups have a budget
+dated folder (`~/.local/state/poo/backups/2026-11-15/194407-<name>`). Other ignored content
+goes with the worktree. With `backup.ignored_data = true` (off by default) poo also copies
+ignored folders and ignored files no artifact rule calls build output (run output, notes,
+saves, and what checkouts inside ignored folders ignore); with `backup.config_files` on, the
+small top-level files are the config backup's, otherwise they count here too. Together they
+must fit in `backup.max_total_bytes` (50 MB), and a worktree holding more, or holding an
+ignored folder poo cannot read, stays (risk `ignored-data`) until
+`--dangerously-include-protected` erases it, so give recurring tool or scratch folders a rule
+in your mod. It also stashes uncommitted work when you chose `--include-in-use`, and saves
+detached commits to a `poo/` branch. Every one is recorded: `poo backups` lists them,
+`poo backups restore <id>` copies files back into the worktree (never overwriting); once the
+worktree is gone, recreate it and pass `--to <folder>`, or copy them from the backup folder
+`poo backups` shows. `poo backups prune <id>|--older-than 30d` removes them. File backups have a budget
 (`backup.max_backup_bytes`, 2 GB) and an age limit (`backup.auto_prune_days`, 90); stashes
 and branches stay until you prune them unless `backup.auto_prune_git = true`.
 `backup.use_trash = true` moves deleted folders to the Trash instead.
 
 ## Agent hooks (opt-in)
 
-`poo hooks install claude|codex|all` adds a hook (Claude Code `SessionEnd`, Codex `Stop`)
+`poo hooks install claude|codex|antigravity|all` adds a hook (Claude Code `SessionEnd`, Codex and Antigravity `Stop`)
 that runs `poo hook agent-done` in the background when an agent finishes in a linked
 worktree. With `hooks.on_agent_done = "landed"` (default) poo cleans that worktree's build
 output once its commits are in the main branch; `"always"` cleans after every Claude Code
@@ -369,7 +420,7 @@ agent = "codex"
 
 ```toml
 # ~/.config/poo/config.toml
-roots = ["~/dev", "~/Developer"]
+roots = ["~/dev", "~/Developer"]   # a root on an external drive (/Volumes/SSD/dev) cleans like one in home
 disabled_rules = ["system.downloads-installers"]
 disabled_mods = []
 

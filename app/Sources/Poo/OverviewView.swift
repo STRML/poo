@@ -28,7 +28,7 @@ struct OverviewView: View {
                         ContentUnavailableView {
                             Label("No dev storage found", systemImage: "internaldrive")
                         } description: {
-                            Text("Poo looked in \(r.roots.isEmpty ? "your dev folders" : r.roots.map(Fmt.tilde).joined(separator: ", ")) and your tool caches.")
+                            Text(r.roots.isEmpty ? "Poo looked in your dev folders and your tool caches." : "Poo looked in \(r.roots.map(Fmt.tilde).joined(separator: ", ")) and your tool caches.")
                         } actions: {
                             DevFoldersButton()
                         }
@@ -50,12 +50,12 @@ struct OverviewView: View {
             }
         }
         .navigationTitle("Overview")
-        .toolbar { ToolbarItem { AskAgentButton(target: "overview", title: "Ask") } }
+        .toolbar { ToolbarItem { AskAgentButton(target: "overview", title: String(localized: "Ask")) } }
         .task {
             await store.loadLight()
             await store.loadPurgeable()
         }
-        .freshSubtitle(store.report.map { Fmt.count($0.items.count, "item") } ?? "")
+        .freshSubtitle(store.report.map { Fmt.items($0.items.count) } ?? "")
     }
 
     // MARK: Summary
@@ -73,14 +73,14 @@ struct OverviewView: View {
                 Text("of \(Fmt.bytes(d.total))")
                     .textStyle(.callout)
                     .foregroundStyle(.secondary)
-                    .help(d.caption + (d.trackedExceedsUsed ? ". Poo tracks some data on other volumes (simulator runtimes), so it can exceed what this disk reports as used." : ""))
+                    .help(d.caption + (d.trackedExceedsUsed ? ". " + String(localized: "Poo tracks some data on other volumes (simulator runtimes), so it can exceed what this disk reports as used.") : ""))
                 Spacer(minLength: 8)
                 plansMenu(r)
                 if (stale?.count ?? 0) > 0 {
                     Button("Clean \(Fmt.bytes(stale?.bytes ?? 0))…") { nav.review(plan: "stale") }
                         .buttonStyle(.borderedProminent)
                         .disabled(store.busy)
-                        .help(stale?.description ?? "")
+                        .help(stale?.displayDescription ?? "")
                 } else {
                     Label("Nothing to clean", systemImage: "checkmark.circle")
                         .foregroundStyle(.secondary)
@@ -129,7 +129,7 @@ struct OverviewView: View {
             if let filter {
                 Button { nav.browse(statuses: filter) } label: { label }
                     .buttonStyle(.plain)
-                    .help(s.help + " Click to browse.")
+                    .help(s.help + " " + String(localized: "Click to browse."))
             } else {
                 label.help(s.help)
             }
@@ -139,7 +139,7 @@ struct OverviewView: View {
     private func plansMenu(_ r: Report) -> some View {
         Menu("More plans") {
             ForEach(r.plans.filter { $0.id != "stale" && $0.id != "emergency" }) { p in
-                Button("\(p.name) · \(Fmt.bytes(p.bytes))…") { nav.review(plan: p.id) }
+                Button("\(p.displayName) · \(Fmt.bytes(p.bytes))…") { nav.review(plan: p.id) }
                     .disabled(p.count == 0)
             }
             Menu("Emergency: free up to…") {
@@ -239,7 +239,7 @@ struct OverviewView: View {
         }
     }
 
-    private func header(_ title: String, action: String, perform: @escaping () -> Void) -> some View {
+    private func header(_ title: LocalizedStringKey, action: LocalizedStringKey, perform: @escaping () -> Void) -> some View {
         HStack {
             Text(title).textStyle(.headline)
             Spacer()
@@ -300,13 +300,13 @@ struct AreaRow: View {
             Text(area.group)
                 .lineLimit(1)
                 .frame(width: 190, alignment: .leading)
-            Text(area.bucket.name)
+            Text(area.bucket.displayName)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .frame(width: 170, alignment: .leading)
             PartBar(part: area.reclaim, whole: area.total, height: 5)
                 .frame(minWidth: 80, maxWidth: 240)
-            Text("\(area.count) item\(area.count == 1 ? "" : "s")")
+            Text("\(area.count) items")
                 .foregroundStyle(.secondary)
                 .frame(width: 64, alignment: .trailing)
             Text(Fmt.bytes(area.reclaim))
@@ -388,9 +388,9 @@ struct ItemContextMenu: View {
         Divider()
         Menu("Safety") {
             if !item.isVirtual {
-                SafetyPicker(entry: Fmt.tilde(item.path), title: "This Folder")
+                SafetyPicker(entry: Fmt.tilde(item.path), title: String(localized: "This Folder"))
             }
-            SafetyPicker(entry: "rule:\(item.rule)", title: "Every “\(store.catalog?.rules.first { $0.id == item.rule }?.name ?? item.rule)” Item")
+            SafetyPicker(entry: "rule:\(item.rule)", title: String(localized: "Every “\(store.catalog?.rules.first { $0.id == item.rule }?.name ?? item.rule)” Item"))
             Divider()
             Button("Cleaning Settings…") {
                 UserDefaults.standard.set("cleaning", forKey: "settingsTab")

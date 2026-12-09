@@ -85,7 +85,7 @@ struct CleaningView: View {
             }
             .frame(height: 80)
             VStack(spacing: 4) {
-                Text("\(session.dryRun ? "Would free" : "Freed") \(Fmt.bytes(r?.freed_bytes ?? session.freedBytes))")
+                Text(session.dryRun ? "Would free \(Fmt.bytes(r?.freed_bytes ?? session.freedBytes))" : "Freed \(Fmt.bytes(r?.freed_bytes ?? session.freedBytes))")
                     .textStyle(.title2, weight: .semibold)
                     .monospacedDigit()
                 if let before = session.freeBefore, let after = session.freeAfter, !session.dryRun {
@@ -147,15 +147,15 @@ struct CleaningView: View {
 
     private func summaryLine(_ r: CleanResult?) -> String {
         guard let r else { return "" }
-        var parts = ["\(r.cleaned) cleaned"]
-        if r.skipped > 0 { parts.append("\(r.skipped) skipped") }
-        if r.failed > 0 { parts.append("\(r.failed) failed") }
-        if r.cancelled == true { parts.append("stopped early") }
-        if r.dry_run { parts.append("dry run, nothing deleted") }
+        var parts = [String(localized: "\(r.cleaned) cleaned")]
+        if r.skipped > 0 { parts.append(String(localized: "\(r.skipped) skipped")) }
+        if r.failed > 0 { parts.append(String(localized: "\(r.failed) failed")) }
+        if r.cancelled == true { parts.append(String(localized: "stopped early")) }
+        if r.dry_run { parts.append(String(localized: "dry run, nothing deleted")) }
         return parts.joined(separator: " · ")
     }
 
-    private func group<C: View>(_ title: String, _ symbol: String, _ color: Color, @ViewBuilder _ content: () -> C) -> some View {
+    private func group<C: View>(_ title: LocalizedStringKey, _ symbol: String, _ color: Color, @ViewBuilder _ content: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Label(title, systemImage: symbol)
                 .textStyle(.callout, weight: .semibold)

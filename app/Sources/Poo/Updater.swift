@@ -61,7 +61,7 @@ final class Updater: NSObject {
         Self.shared = self
         controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: self)
         guard enabled else {
-            status = "Updates are off in this build (no Sparkle feed or key)."
+            status = String(localized: "Updates are off in this build (no Sparkle feed or key).")
             return
         }
         controller.startUpdater()

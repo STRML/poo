@@ -410,18 +410,6 @@ fn run_lock_path() -> PathBuf {
 }
 
 impl RunLock {
-    /// True when another process currently holds the run lock (non-blocking check).
-    pub fn is_busy() -> bool {
-        use std::os::unix::io::AsRawFd;
-        let Ok(f) = std::fs::OpenOptions::new().read(true).open(run_lock_path()) else {
-            return false;
-        };
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
-            return true;
-        }
-        false
-    }
-
     /// Takes the lock if nobody holds it.
     pub fn try_acquire(actor: &str) -> Option<RunLock> {
         use std::io::{Seek, Write};
@@ -461,6 +449,21 @@ impl RunLock {
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
     }
+}
+
+/// The holder note is cleared while the lock is still held, so the next reader of run.lock
+/// can tell a clean is running without touching the lock itself.
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        let _ = self.0.set_len(0);
+    }
+}
+
+/// Whether a clean holds the run lock now, read without taking it (taking it, even for an
+/// instant, could make a scheduled clean find it busy and skip). A note left by a process
+/// that has exited does not count.
+pub fn clean_running() -> bool {
+    holder().is_some_and(|h| h.pid != 0 && h.pid != std::process::id() && unsafe { libc::kill(h.pid as libc::pid_t, 0) } == 0)
 }
 
 /// The current holder of the run lock, if any. Only meaningful while the lock is held.
@@ -530,7 +533,7 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
     // Schedules and the guard clean no further than `safety.auto_max_tier`, whatever the plan
     // says: what nothing is using goes first, and items in use stay.
     let mut cap = ctx.cfg.safety.auto_tier();
-    let adm = |t: Tier| crate::plan::Admission { mode: RiskLevel::Standard, max_tier: Some(t) };
+    let adm = |t: Tier| crate::plan::Admission { mode: RiskLevel::Standard, max_tier: Some(t), ..Default::default() };
     let mut plan = crate::ops::make_plan(ctx, &report, &s.plan, target, &filter, adm(cap))?;
     // Unless that is not enough: a guard still below its trigger after cleaning everything up
     // to the cap is a disk about to fill, and builds failing for lack of space cost more than
