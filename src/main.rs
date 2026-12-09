@@ -245,6 +245,9 @@ enum Cmd {
         /// A duration like 7d or a UTC date (YYYY-MM-DD).
         #[arg(long, default_value = poo::audit::DEFAULT_SINCE)]
         since: String,
+        /// Include successful cleans and finished runs.
+        #[arg(long)]
+        all: bool,
     },
     /// What grew since a point in time, and how long free space lasts at this pace.
     ///
@@ -1851,17 +1854,17 @@ fn real_main(cli: Cli) -> R {
                 print_growth(&g);
             }
         }
-        Cmd::Audit { since } => {
+        Cmd::Audit { since, all } => {
             let since = poo::audit::since(&since)
                 .ok_or_else(|| CliError::new("usage", 2, poo::audit::SINCE_HELP))?;
-            let report = poo::audit::report(since)?;
+            let report = poo::audit::report(since, all)?;
             if out.json {
                 emit(&out, &serde_json::to_value(&report).map_err(anyhow::Error::from)?);
             } else {
                 print!("{}", report.text());
             }
             if report.exit_code != 0 {
-                return Err(CliError::new("audit_findings", report.exit_code, "audit found lost commits or interrupted runs"));
+                return Err(CliError::new("audit_findings", report.exit_code, "audit found lost commits, missing backups or interrupted runs"));
             }
         }
         Cmd::History { limit, rebuilt: true } => {

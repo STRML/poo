@@ -34,6 +34,7 @@ struct Summary {
 #[derive(Serialize)]
 struct AuditedRun {
     run: String,
+    status: &'static str,
     interrupted: bool,
     #[serde(flatten)]
     snapshot: Snapshot,
@@ -60,16 +61,15 @@ pub fn since(value: &str) -> Option<i64> {
     Some(date.midnight().assume_utc().unix_timestamp())
 }
 
-pub fn report(since: i64) -> Result<Report> {
+pub fn report(since: i64, all: bool) -> Result<Report> {
     let mut summary = Summary::default();
     let runs = read_runs(since)?;
     let mut items = Vec::new();
     let mut failed_runs: HashMap<String, HashSet<String>> = HashMap::new();
     let mut rebuilt_paths = HashSet::new();
     let mut measured = HashMap::new();
-    let interrupted = runs.iter().filter(|r| r.interrupted).count();
-    if interrupted > 0 {
-        summary.counts.insert("interrupted", interrupted);
+    for run in runs.iter().filter(|run| run.status != "finished") {
+        *summary.counts.entry(run.status).or_default() += 1;
     }
     for mut row in crate::clean::read_history()? {
         let Some(at) = row["at"].as_i64().filter(|at| *at >= since) else {
@@ -116,13 +116,15 @@ pub fn report(since: i64) -> Result<Report> {
             }
             _ => {}
         }
-        items.push(row);
+        if all || row["verdict"] != "ok" {
+            items.push(row);
+        }
     }
     summary.repeated_failures = failed_runs
         .into_iter()
         .filter_map(|(path, runs)| (runs.len() >= 2).then_some((path, runs.len())))
         .collect();
-    let exit_code = if interrupted > 0 || summary.counts.contains_key("LOST") {
+    let exit_code = if ["interrupted", "LOST", "backup-missing"].iter().any(|v| summary.counts.contains_key(v)) {
         3
     } else {
         0
@@ -130,7 +132,7 @@ pub fn report(since: i64) -> Result<Report> {
     Ok(Report {
         since,
         items,
-        runs,
+        runs: runs.into_iter().filter(|run| all || run.status != "finished").collect(),
         summary,
         exit_code,
     })
@@ -155,17 +157,29 @@ fn read_runs(since: i64) -> Result<Vec<AuditedRun>> {
                 fs::File::open(&path)?,
             ))?)
         };
-        let snapshot =
+        let mut snapshot =
             read().with_context(|| format!("reading run snapshot {}", path.display()))?;
         if snapshot.started_at >= since {
-            let interrupted = snapshot.finished_at.is_none()
-                && snapshot
-                    .items
-                    .iter()
-                    .any(|item| item.outcome == Outcome::Pending);
+            let run = entry.file_name().to_string_lossy().into_owned();
+            let status = if snapshot.finished_at.is_some() {
+                "finished"
+            } else if crate::schedule::snapshot_is_running(&run) {
+                "running"
+            } else {
+                // The final atomic rename may have happened between our read and the lock check.
+                snapshot = read().with_context(|| format!("reading run snapshot {}", path.display()))?;
+                if snapshot.finished_at.is_some() {
+                    "finished"
+                } else if snapshot.items.iter().any(|item| item.outcome == Outcome::Pending) {
+                    "interrupted"
+                } else {
+                    "unfinished"
+                }
+            };
             runs.push(AuditedRun {
-                run: entry.file_name().to_string_lossy().into_owned(),
-                interrupted,
+                run,
+                status,
+                interrupted: status == "interrupted",
                 snapshot,
             });
         }
@@ -189,6 +203,14 @@ fn audit_item(row: &mut Value) -> &'static str {
     {
         return "repo-missing";
     }
+    match backups_exist(repo, evidence, &row["notes"]) {
+        Some(true) => {}
+        Some(false) => return "backup-missing",
+        None => {
+            row["verdict_note"] = json!("could not check Git backups");
+            return "unverifiable";
+        }
+    }
     let Some(head) = evidence["head"]
         .as_str()
         .filter(|h| matches!(h.len(), 40 | 64) && h.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -196,11 +218,12 @@ fn audit_item(row: &mut Value) -> &'static str {
         return "unverifiable";
     };
     let reached = ref_reachability(repo, head);
-    let landed = matches!(
-        evidence["landed"].as_str(),
-        Some("ancestor" | "tree" | "patch" | "pr")
-    );
-    let unlanded = matches!(evidence["landed"].as_str(), Some("none" | "gone"));
+    let landed = match evidence["landed"].as_str() {
+        Some("ancestor" | "tree" | "patch") => Some(true),
+        Some("pr") => evidence["ahead"].as_u64().map(|ahead| ahead == 0),
+        Some("none" | "gone") => Some(false),
+        _ => None,
+    };
     let branch = evidence["branch"]
         .as_str()
         .map(|name| format!("refs/heads/{name}"));
@@ -212,15 +235,14 @@ fn audit_item(row: &mut Value) -> &'static str {
     match reached {
         Some(reached) => {
             row["head_reachable"] = json!(reached);
-            if reached {
-                "ok"
-            } else if landed {
-                row["verdict_note"] = json!("landed, branch since deleted or moved");
-                "ok"
-            } else if unlanded {
-                "LOST"
-            } else {
-                "unverifiable"
+            match (reached, landed) {
+                (true, _) => "ok",
+                (false, Some(true)) => {
+                    row["verdict_note"] = json!("landed, branch since deleted or moved");
+                    "ok"
+                }
+                (false, Some(false)) => "LOST",
+                (false, None) => "unverifiable",
             }
         }
         None => {
@@ -228,6 +250,36 @@ fn audit_item(row: &mut Value) -> &'static str {
             "unverifiable"
         }
     }
+}
+
+fn backups_exist(repo: &Path, evidence: &Value, notes: &Value) -> Option<bool> {
+    let note = |prefix: &str, suffix: &str| {
+        notes.as_array()?.iter().find_map(|note| {
+            let (name, _) = note.as_str()?.strip_prefix(prefix)?.rsplit_once(suffix)?;
+            Some(name)
+        })
+    };
+    let rescue = evidence["rescue_branch"].as_str()
+        .or_else(|| note("kept detached commits on branch ", " (backup "));
+    if let Some(branch) = rescue {
+        let name = format!("refs/heads/{branch}");
+        let refs = git::git(repo, &["for-each-ref", "--format=%(refname)", &name], 5)?;
+        if !refs.lines().any(|r| r == name) {
+            return Some(false);
+        }
+    }
+    let stash = evidence["stash"].as_str()
+        .or_else(|| note("stashed uncommitted work as \"", "\" in "));
+    if let Some(stash) = stash {
+        let list = git::git(repo, &["stash", "list", "--format=%gd%x00%H%x00%gs"], 5)?;
+        return Some(list.lines().any(|line| {
+            let Some((selector, entry)) = line.split_once('\0') else { return false };
+            let Some((head, subject)) = entry.split_once('\0') else { return false };
+            stash == head || stash == selector || (stash == "refs/stash" && selector == "stash@{0}")
+                || subject.strip_prefix("On ").and_then(|s| s.split_once(": ")).is_some_and(|(_, message)| message == stash)
+        }));
+    }
+    Some(true)
 }
 
 fn ref_reachability(repo: &Path, head: &str) -> Option<bool> {
@@ -288,25 +340,24 @@ impl Report {
             bytes(self.summary.rebuilt_bytes)
         ));
         if self.summary.counts.is_empty() {
-            line("No cleans or interrupted runs in this window.".into());
+            line("No cleans or unfinished runs in this window.".into());
         }
         for (verdict, count) in &self.summary.counts {
             line(format!("  {verdict:14} {count}"));
         }
         for item in &self.items {
-            if let Some(verdict) = item["verdict"].as_str() {
-                let path = tilde(Path::new(item["path"].as_str().unwrap_or_default()));
-                let timing = item["rebuilt_after_hours"]
-                    .as_i64()
-                    .map_or_else(String::new, |hours| format!(" after {hours}h"));
-                line(format!("{verdict}{timing}  {path}"));
-                if let Some(note) = item["verdict_note"].as_str() {
-                    line(format!("  {note}"));
-                }
+            let verdict = item["verdict"].as_str().or(item["status"].as_str()).unwrap_or("unknown");
+            let path = tilde(Path::new(item["path"].as_str().unwrap_or_default()));
+            let timing = item["rebuilt_after_hours"]
+                .as_i64()
+                .map_or_else(String::new, |hours| format!(" after {hours}h"));
+            line(format!("{verdict}{timing}  {path}"));
+            if let Some(note) = item["verdict_note"].as_str().or(item["reason"].as_str()) {
+                line(format!("  {note}"));
             }
         }
-        for run in self.runs.iter().filter(|r| r.interrupted) {
-            line(format!("interrupted  {}", run.run));
+        for run in &self.runs {
+            line(format!("{}  {}", run.status, run.run));
         }
         for (reason, count) in &self.summary.refusals_by_reason {
             line(format!("refused ×{count}  {reason}"));
