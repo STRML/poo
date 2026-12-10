@@ -24,6 +24,20 @@ fn hook_refuses_nested_linked_worktree_with_unpushed_commits() {
 }
 
 #[test]
+fn hook_keeps_artifacts_inside_a_nested_worktree_with_unpushed_commits() {
+    let s = audit_support::Sandbox::new("hook-nested-artifact");
+    let outer = hook_worktree(&s);
+    let nested = outer.join("nested");
+    s.git(&s.repo, &["worktree", "add", "-qb", "nested", nested.to_str().unwrap(), "main"]);
+    s.commit(&nested, "unpushed.txt");
+    let build = s.build(&nested);
+
+    let out = done_hook(&s, &outer).output().unwrap();
+    assert!(out.status.success(), "{}", audit_support::describe(&out));
+    assert!(build.exists(), "hook removed a build inside a nested worktree with unpushed commits");
+}
+
+#[test]
 fn hook_fails_closed_when_snapshot_is_blocked() {
     let s = audit_support::Sandbox::new("hook-unwritable");
     let wt = hook_worktree(&s);
