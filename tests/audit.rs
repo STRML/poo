@@ -801,6 +801,31 @@ exec /usr/bin/git "$@"
 }
 
 #[test]
+fn backups_prune_keeps_a_rescue_branch_being_rebased() {
+    let s = Sandbox::new("prune-rebasing-rescue");
+    let (head, branch) = clean_detached(&s, false);
+    let id = s.json(&["backups", "list"])["backups"][0]["id"].as_str().unwrap().to_owned();
+    fs::write(s.repo.join("detached.txt"), "conflicts with the rescue commit").unwrap();
+    s.git(&s.repo, &["add", "--", "detached.txt"]);
+    s.git(&s.repo, &["commit", "-qm", "add conflicting file"]);
+    s.git(&s.repo, &["switch", &branch]);
+    let rebase = std::process::Command::new("/usr/bin/git")
+        .args(["-c", "user.name=poo test", "-c", "user.email=poo@example.invalid", "rebase", "main"])
+        .current_dir(&s.repo)
+        .env("HOME", &s.home)
+        .env("TMPDIR", s.root.join("tmp"))
+        .output().unwrap();
+    assert!(!rebase.status.success());
+    let state = fs::read_to_string(s.repo.join(".git/rebase-merge/head-name")).unwrap();
+    assert_eq!(state.trim_end(), format!("refs/heads/{branch}"));
+
+    let result = s.json(&["backups", "prune", &id, "--yes"]);
+    assert_eq!(result["pruned"], json!([]), "{result}");
+    assert_eq!(result["failed"][0][0], id);
+    assert_eq!(s.git(&s.repo, &["rev-parse", &branch]), head);
+}
+
+#[test]
 fn audit_keeps_missing_rescue_and_failed_stash_lookup_visible() {
     let s = Sandbox::new("rescue-missing-stash-unknown");
     let (_, rescue) = clean_detached(&s, true);
