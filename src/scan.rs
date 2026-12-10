@@ -338,39 +338,30 @@ impl<'a> Walker<'a> {
 
 struct ArtifactWalk<'a> {
     rules: Vec<&'a Rule>,
+    registry: Vec<(PathBuf, hints::ArtifactHint)>,
+    registry_fingerprint: String,
     registered: HashSet<PathBuf>,
 }
 
 impl<'a> ArtifactWalk<'a> {
     fn new(cat: &'a Catalog, include_registry: bool) -> Self {
         let rules = cat.enabled_rules().filter(|r| r.kind == RuleKind::Artifact).collect();
+        let entries = hints::registry_entries();
+        let registry_fingerprint = hints::registry_fingerprint(&entries);
+        let registry = hints::registry_hints(entries);
         let registered = if include_registry {
-            hints::registry().into_iter().map(|(p, _)| p)
-                .filter(|p| std::fs::symlink_metadata(p.join(".git")).is_err()).collect()
+            registry.iter().map(|(p, _)| p)
+                .filter(|p| std::fs::symlink_metadata(p.join(".git")).is_err()).cloned().collect()
         } else {
             HashSet::new()
         };
-        Self { rules, registered }
+        Self { rules, registry, registry_fingerprint, registered }
     }
 
     fn matching_rule(&self, name: &str, path: &Path, parent: &[String], children: &[String], ignored: bool) -> Option<&'a Rule> {
         self.rules.iter().copied().find(|r| {
             (!r.ignored || ignored) && r.matches_artifact(name, path, parent, children)
         })
-    }
-
-    fn matches_folder_hint(&self, path: &Path) -> bool {
-        if std::fs::symlink_metadata(path.join(hints::FOLDER_HINT)).is_err() {
-            return false;
-        }
-        let children = names(&read_entries_lite(path));
-        if children.iter().any(|name| name == ".git") {
-            return false;
-        }
-        let parent = path.parent().map(|d| names(&read_entries_lite(d))).unwrap_or_default();
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        self.matching_rule(&name, path, &parent, &children, false)
-            .is_some_and(|r| r.id == "hint.folder")
     }
 }
 
@@ -649,12 +640,11 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
     let roots: Vec<PathBuf> = dedupe_roots(
         roots.into_iter().filter_map(|r| std::fs::canonicalize(&r).ok()).collect(),
     );
-    let artifacts = ArtifactWalk::new(cat, !opts.roots_only && !rule_with_provider(cat, "hints").is_empty());
-
-    let done = std::sync::atomic::AtomicBool::new(false);
-    let procs_list: Vec<Proc> = procs::list();
     // Journal position before walking: changes during the walk replay next time.
     let event_id = crate::fsevents::current_id();
+    let artifacts = ArtifactWalk::new(cat, !opts.roots_only && !rule_with_provider(cat, "hints").is_empty());
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let procs_list: Vec<Proc> = procs::list();
 
     let report_progress = |final_tick: bool| {
         if let Some(cb) = &opts.on_progress {
@@ -809,7 +799,7 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
         trace(&started, "worktree items");
         // Save what this scan saw, so the next one only re-measures what changed.
         if opts.roots.is_none() && !opts.no_providers && !opts.roots_only {
-            let parts = fingerprint_parts(cfg, cat, &roots);
+            let parts = fingerprint_parts(cfg, cat, &roots, &artifacts);
             save_index(&Index {
                 version: INDEX_VERSION,
                 fingerprint: fingerprint_of(&parts),
@@ -821,7 +811,6 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
                 full_at: now(),
                 updated_at: now(),
                 roots: roots.clone(),
-                registered: artifacts.registered.clone(),
                 raws: raws.clone(),
                 projects: found_projects.clone(),
                 slow_at: now(),
@@ -834,7 +823,7 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
 
     *phase.lock().unwrap() = "classifying".into();
     warnings.extend(blocked_warnings());
-    let report = build_report(cfg, cat, raws, found_projects, &procs_list, roots, warnings, started, scan_hints, &artifacts.registered);
+    let report = build_report(cfg, cat, raws, found_projects, &procs_list, roots, warnings, started, scan_hints, &artifacts);
     trace(&started, "report built");
     report_progress(true);
     report
@@ -1295,6 +1284,20 @@ struct Verdict {
     risks: Vec<Risk>,
 }
 
+impl Verdict {
+    fn add_protection(&mut self, other: Self) {
+        if other.tier > self.tier {
+            self.tier = other.tier;
+            self.reasons = other.reasons;
+        }
+        for risk in other.risks {
+            if !self.risks.contains(&risk) {
+                self.risks.push(risk);
+            }
+        }
+    }
+}
+
 /// The owner's command ran on this folder and left it as it was: what remains is what the
 /// tool keeps, so it is in use, not offered again until it grows or a week passes.
 fn tool_keeps(k: &crate::clean::Kept, bytes: u64, now: i64, tier: &mut Tier, reasons: &mut Vec<String>, risks: &mut Vec<Risk>) {
@@ -1598,7 +1601,7 @@ fn build_report(
     warnings: Vec<String>,
     started: Instant,
     scan_hints: ScanHints,
-    registered: &HashSet<PathBuf>,
+    artifacts: &ArtifactWalk<'_>,
 ) -> Report {
     // Projects by path, for activity lookups (longest prefix wins).
     // The deepest project folder above a path is its longest prefix; on duplicates the first wins.
@@ -1614,7 +1617,7 @@ fn build_report(
     // Drop raws nested inside another non-worktree item (already counted there).
     let mut raws = raws;
     if !cfg.hints.enabled {
-        mark_report_only_hints(cfg, cat, &mut raws, &roots, registered, &scan_hints.outputs);
+        mark_report_only_hints(cfg, cat, &mut raws, &roots, &artifacts.registered, &scan_hints.outputs);
     }
     raws.sort_by(|a, b| a.path.cmp(&b.path));
     let mut kept: Vec<Raw> = Vec::with_capacity(raws.len());
@@ -1631,7 +1634,6 @@ fn build_report(
 
     // What the makers of build output and the agents in each checkout said (`hints`). Read
     // fresh for every report: hints change without anything in the folder changing.
-    let registry = hints::registry();
     let checkout_hints = &scan_hints.checkouts;
     let outputs: HashMap<&Path, (&Path, &crate::hints::CheckoutHint, &crate::hints::Output)> = checkout_hints
         .iter()
@@ -1639,7 +1641,7 @@ fn build_report(
         .filter(|(p, _)| cfg.hints.enabled || scan_hints.outputs.contains(*p))
         .collect();
     let artifact_hint = |path: &Path| {
-        hints::artifact_hint(path, &registry, cfg.hints.enabled).or_else(|| {
+        hints::artifact_hint(path, &artifacts.registry, cfg.hints.enabled).or_else(|| {
             outputs.get(path).map(|(k, h, o)| h.output_hint(k, o, cfg.hints.enabled))
         })
     };
@@ -1765,20 +1767,52 @@ fn build_report(
         if sized.bytes < cfg.scan.min_item_bytes.max(rule.min_bytes) && raw.action != Some(ActionKind::WorktreeRemove) && !size_unknown {
             continue;
         }
-        let hint_owner = (!cfg.hints.enabled && raw.project.is_none() && !raw.meta.contains_key("workspace"))
+        let hint_owner = (!cfg.hints.enabled)
             .then(|| raw.hint.as_ref().and_then(|h| h.owner.as_deref()))
             .flatten()
-            .filter(|owner| !providers::gone(owner));
-        let protection_only = hint_owner.is_some();
-        if let Some(owner) = hint_owner {
-            raw.project = Some(find_project(owner).map_or_else(|| owner.to_path_buf(), |p| p.path.clone()));
+            .filter(|owner| !providers::gone(owner))
+            .map(|owner| find_project(owner).map_or(owner, |p| p.path.as_path()))
+            .filter(|owner| Some(*owner) != raw.project.as_deref());
+        let checkout_info = |p: &Path, protection_only: bool| {
+            let fp = find_project(p);
+            let last_activity = fp.and_then(|f| f.last_activity);
+            let r = rank.get(p).filter(|_| !protection_only);
+            let policy = match cfg.policy_for(&p.to_string_lossy()) {
+                ProjectPolicy::Stale if protection_only => ProjectPolicy::Auto,
+                policy => policy,
+            };
+            let mut info = CheckoutInfo {
+                last_activity,
+                policy,
+                rank: r.map(|x| x.0),
+                siblings: r.map_or(1, |x| x.1),
+                repo_name: r.map(|x| x.2.clone()).unwrap_or_default(),
+                landed: landed.get(p).filter(|_| !protection_only).cloned(),
+                agent_worktree: fp.filter(|f| !protection_only && f.kind == "worktree").and_then(|f| f.agent.clone()),
+                presence: presence.get(p).cloned().unwrap_or_default(),
+                builds: builds.get(p).cloned().unwrap_or_default(),
+                path: p.to_path_buf(),
+                done: None,
+            };
+            let note = checkout_hints.get(p).and_then(|h| {
+                let (present, done, note) = read_checkout_hint(h, last_activity, procs_list);
+                info.presence.extend(present);
+                if !protection_only {
+                    info.done = done;
+                }
+                note
+            });
+            (info, note)
+        };
+        let owner_info = hint_owner.map(|owner| checkout_info(owner, true).0);
+        let (info, note) = raw.project.as_deref().map(|p| checkout_info(p, false)).unzip();
+        if let (Some(note), Some(ActionKind::WorktreeRemove)) = (note.flatten(), raw.action) {
+            raw.reasons.push(note);
+        }
+        if raw.project.is_none() && !raw.meta.contains_key("workspace") {
+            raw.project = hint_owner.map(Path::to_path_buf);
         }
         let fp = raw.project.as_deref().and_then(find_project);
-        if raw.project.is_none() {
-            if let Some(fp) = (!raw.is_virtual).then(|| find_project(&raw.path)).flatten() {
-                raw.project = Some(fp.path.clone());
-            }
-        }
         if let Some(fp) = fp {
             if raw.repo.is_none() {
                 raw.repo = fp.repo.clone().or_else(|| (fp.kind == "repo").then(|| fp.path.clone()));
@@ -1788,38 +1822,6 @@ fn build_report(
             }
         }
         let proj_key = raw.project.as_ref().map(|p| p.to_string_lossy().to_string());
-        let info = raw.project.as_ref().map(|p| {
-            let key = p.to_string_lossy().to_string();
-            let r = rank.get(p).filter(|_| !protection_only);
-            let policy = match cfg.policy_for(&key) {
-                ProjectPolicy::Stale if protection_only => ProjectPolicy::Auto,
-                policy => policy,
-            };
-            CheckoutInfo {
-                last_activity: fp.and_then(|f| f.last_activity),
-                policy,
-                rank: r.map(|x| x.0),
-                siblings: r.map_or(1, |x| x.1),
-                repo_name: r.map(|x| x.2.clone()).unwrap_or_default(),
-                landed: landed.get(p).filter(|_| !protection_only).cloned(),
-                agent_worktree: fp.filter(|f| !protection_only && f.kind == "worktree").and_then(|f| f.agent.clone()),
-                presence: presence.get(p).cloned().unwrap_or_default(),
-                builds: builds.get(p).cloned().unwrap_or_default(),
-                path: p.clone(),
-                done: None,
-            }
-        });
-        let info = info.map(|mut i| {
-            if let Some(h) = checkout_hints.get(&i.path) {
-                let (present, done, note) = read_checkout_hint(h, fp.and_then(|f| f.last_activity), procs_list);
-                i.presence.extend(present);
-                i.done = done;
-                if let (Some(n), true) = (note, raw.action == Some(ActionKind::WorktreeRemove)) {
-                    raw.reasons.push(n);
-                }
-            }
-            i
-        });
         if raw.last_used.is_none() && sized.newest > 0 {
             raw.last_used = Some(sized.newest);
         } else if let (Some(l), true) = (raw.last_used, sized.newest > 0) {
@@ -1832,7 +1834,11 @@ fn build_report(
                 }
             }
         }
-        let verdict = classify(&raw, rule, cat, cfg, &safety, info.as_ref(), procs_list, &extra_tools);
+        let classify_with = |info| classify(&raw, rule, cat, cfg, &safety, info, procs_list, &extra_tools);
+        let mut verdict = classify_with(info.as_ref());
+        if let Some(owner) = &owner_info {
+            verdict.add_protection(classify_with(Some(owner)));
+        }
         let (mut tier, mut reasons, mut risks) = (verdict.tier, verdict.reasons, verdict.risks);
         if let Some(k) = tool_kept.get(raw.path.to_string_lossy().as_ref()) {
             tool_keeps(k, sized.bytes, now(), &mut tier, &mut reasons, &mut risks);
@@ -1996,7 +2002,7 @@ fn build_report(
         schema: SCHEMA,
         version: env!("CARGO_PKG_VERSION").into(),
         scanned_at: now(),
-        hints_enabled: cfg.hints.enabled,
+        hints_enabled: Some(cfg.hints.enabled),
         duration_ms: started.elapsed().as_millis() as u64,
         disk,
         roots: roots.iter().map(|r| r.to_string_lossy().to_string()).collect(),
@@ -2161,7 +2167,7 @@ pub fn load_report() -> Option<Report> {
 }
 
 pub fn load_current_report(cfg: &Config) -> Option<Report> {
-    load_report().filter(|r| r.version == crate::VERSION && r.hints_enabled == cfg.hints.enabled)
+    load_report().filter(|r| r.version == crate::VERSION && r.hints_enabled == Some(cfg.hints.enabled))
 }
 
 // ---------------------------------------------------------------------------
@@ -2418,7 +2424,7 @@ fn brew_signature() -> String {
 // Scan index and incremental rescans
 // ---------------------------------------------------------------------------
 
-const INDEX_VERSION: u32 = 4;
+const INDEX_VERSION: u32 = 5;
 /// Slow providers (Docker, Homebrew, app leftovers, runtimes) are reused this long.
 const SLOW_TTL: i64 = 15 * 60;
 /// A full walk at least this often catches anything the journal cannot tell.
@@ -2432,8 +2438,6 @@ pub struct Index {
     pub full_at: i64,
     pub updated_at: i64,
     pub roots: Vec<PathBuf>,
-    #[serde(default)]
-    registered: HashSet<PathBuf>,
     pub raws: Vec<Raw>,
     pub projects: Vec<FoundProject>,
     pub slow_at: i64,
@@ -2504,7 +2508,7 @@ pub fn forget_in_index(paths: &[String]) {
 /// A rule that needs Full Disk Access counts as the config leaves it, not as this process's
 /// access makes it: the app, a terminal and launchd jobs differ in access, and the rules
 /// it gates are path rules and leftovers, which incremental scans list afresh anyway.
-fn fingerprint_parts(cfg: &Config, cat: &Catalog, roots: &[PathBuf]) -> std::collections::BTreeMap<String, String> {
+fn fingerprint_parts(cfg: &Config, cat: &Catalog, roots: &[PathBuf], artifacts: &ArtifactWalk<'_>) -> std::collections::BTreeMap<String, String> {
     let rules: Vec<(&str, &RuleSpec)> = cat.rules.iter().map(|r| (r.id.as_str(), &r.spec)).collect();
     let enabled: Vec<(&str, bool)> = cat.rules.iter().map(|r| (r.id.as_str(), configured_enabled(cfg, r))).collect();
     let parts = [
@@ -2520,7 +2524,9 @@ fn fingerprint_parts(cfg: &Config, cat: &Catalog, roots: &[PathBuf]) -> std::col
         // An isolated scan finds less; it must not seed a normal scan's index, or the reverse.
         ("isolated", serde_json::json!(isolated())),
     ];
-    parts.into_iter().map(|(k, v)| (k.to_string(), crate::util::short_hash(&v.to_string()))).collect()
+    parts.into_iter().map(|(k, v)| (k.to_string(), crate::util::short_hash(&v.to_string())))
+        .chain([("hint registry".into(), artifacts.registry_fingerprint.clone())])
+        .collect()
 }
 
 fn fingerprint_of(parts: &std::collections::BTreeMap<String, String>) -> String {
@@ -2632,7 +2638,7 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     // Same roots and rules as when the index was built.
     let (roots, homes, detected) = scan_roots(cfg, cat);
     let artifacts = ArtifactWalk::new(cat, !rule_with_provider(cat, "hints").is_empty());
-    let parts = fingerprint_parts(cfg, cat, &roots);
+    let parts = fingerprint_parts(cfg, cat, &roots, &artifacts);
     if fingerprint_of(&parts) != idx.fingerprint {
         let changed: Vec<&str> = parts.iter().filter(|(k, v)| idx.parts.get(*k) != Some(v)).map(|(k, _)| k.as_str()).collect();
         let what = if idx.parts.is_empty() { "index from an older poo".to_string() } else { changed.join(", ") };
@@ -2659,6 +2665,9 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     }
     trace(&started, "replay");
     let state = state_dir();
+    if let Some(hint) = changes.folder_hints.iter().find(|p| !p.starts_with(&state)) {
+        return full_walk_because(&started, format!("folder hint changed at {}", hint.display()));
+    }
     let changed: Vec<PathBuf> = changes.paths.into_iter().filter(|p| !p.starts_with(&state)).collect();
     if let Some(d) = changes.rescan_dirs.iter().find(|d| roots.iter().any(|r| d.starts_with(r) || r.starts_with(d))) {
         return full_walk_because(&started, format!("file-change journal asks to rescan {}", d.display()));
@@ -2701,26 +2710,8 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     raws.retain(|_| !gone_iter.next().unwrap_or(false));
     trace(&started, "retain gone");
     let known: HashSet<PathBuf> = raws.iter().filter(|r| !r.is_virtual).map(|r| r.path.clone()).collect();
-    let known_index = PathIndex::new(known.iter().map(|k| k.as_path()));
-    let covers_indexed = |path: &Path| known.contains(path) || known_index.below(path).next().is_some();
-    // Registry edits can land outside the watched roots. A removed barrier exposes
-    // unindexed descendants unless the entire registered directory is gone.
-    let new_registration = artifacts.registered.difference(&idx.registered)
-        .map(PathBuf::as_path)
-        .find(|p| covers_indexed(p));
-    let removed_registration = idx.registered.difference(&artifacts.registered)
-        .find(|p| p.is_dir());
-    let indexed_folder_hints: HashSet<_> = raws.iter().filter(|r| r.rule == "hint.folder")
-        .map(|r| r.path.as_path()).collect();
-    let added_folder_hint = || changed_set.iter().map(PathBuf::as_path)
-        .find(|p| !indexed_folder_hints.contains(p) && covers_indexed(p) && artifacts.matches_folder_hint(p));
-    let removed_folder_hint = || indexed_folder_hints.iter().copied()
-        .find(|p| changed_set.contains(*p) && !artifacts.matches_folder_hint(p));
-    if let Some(barrier) = new_registration.or(removed_registration.map(PathBuf::as_path))
-        .or_else(added_folder_hint).or_else(removed_folder_hint)
-    {
-        return full_walk_because(&started, format!("hint barrier changed at {}", barrier.display()));
-    }
+    // Registry candidates can reappear before they have an indexed item again.
+    let sizing_exclusions = PathIndex::new(known.union(&artifacts.registered).map(PathBuf::as_path));
     let project_paths: HashSet<PathBuf> = projects.iter().map(|p| p.path.clone()).collect();
 
     // Folders the journal could not itemize (outside dev roots): measure what is inside afresh.
@@ -2745,7 +2736,7 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
         }
     }
     // Re-measure dirty items, excluding other items nested inside them.
-    let descendants = |p: &Path| -> HashSet<PathBuf> { known_index.below(p).map(|o| o.to_path_buf()).collect() };
+    let descendants = |p: &Path| -> HashSet<PathBuf> { sizing_exclusions.below(p).map(Path::to_path_buf).collect() };
     trace(&started, "dirty sets");
     let mut changed_in: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
     for c in &changed {
@@ -3005,7 +2996,6 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
         full_at: idx.full_at,
         updated_at: now(),
         roots: roots.clone(),
-        registered: artifacts.registered.clone(),
         raws: raws.clone(),
         projects: projects.clone(),
         slow_at,
@@ -3013,7 +3003,7 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     });
     trace(&started, "index");
     warnings.extend(blocked_warnings());
-    let mut report = build_report(cfg, cat, raws, projects, &procs_list, roots, warnings, started, scan_hints, &artifacts.registered);
+    let mut report = build_report(cfg, cat, raws, projects, &procs_list, roots, warnings, started, scan_hints, &artifacts);
     trace(&started, "report");
     report.warnings.retain(|w| !w.is_empty());
     Some(report)

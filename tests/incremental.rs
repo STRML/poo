@@ -102,11 +102,15 @@ impl Env {
 
 impl Env {
     fn hint_fixture(name: &str, enabled: bool) -> Self {
+        Self::hint_fixture_with_providers(name, enabled, &["hint.declared"])
+    }
+
+    fn hint_fixture_with_providers(name: &str, enabled: bool, providers: &[&str]) -> Self {
         let env = Self::new(name);
         let cat = poo::catalog::load(&poo::config::Config::default());
         let off: Vec<_> = cat.rules.iter().filter(|r| {
             (r.kind == RuleKind::Path && r.id != "system.xdg-cache")
-                || (r.kind == RuleKind::Provider && r.id != "hint.declared")
+                || (r.kind == RuleKind::Provider && !providers.contains(&r.id.as_str()))
         }).map(|r| r.id.as_str()).collect();
         fs::write(env.config(), format!(
             "roots = [{:?}]\ndisabled_rules = {off:?}\n[scan]\nmin_item_bytes = 1\nhot_minutes = 0\npr_lookup = false\n[hints]\nenabled = {enabled}\n[hooks]\nnotify = false\n",
@@ -152,6 +156,126 @@ fn node_modules(project: &Path) -> PathBuf {
     write_mb(&modules.join("blob"), 1);
     fs::write(project.join("package.json"), "{}").unwrap();
     modules
+}
+
+fn indexed_ignored_folder(env: &Env) -> (PathBuf, PathBuf) {
+    let repo = env.root().join("repo");
+    init_repo(&repo);
+    fs::write(repo.join(".gitignore"), "ignored/\n").unwrap();
+    let mods = env.dir.join("poo/config/mods");
+    fs::create_dir_all(&mods).unwrap();
+    fs::write(
+        mods.join("ignored.toml"),
+        "[[rule]]\nid = \"git.ignored\"\nparams.min_bytes = 1\n",
+    )
+    .unwrap();
+    let parent = repo.join("ignored");
+    let child = parent.join("child");
+    write_mb(&parent.join("blob"), 1);
+    write_mb(&child.join("blob"), 1);
+    env.scan(true);
+    let report = env.report();
+    assert_eq!(item(&report, &parent).unwrap()["rule"], "git.ignored");
+    assert!(item(&report, &parent).unwrap()["report_only"].is_null());
+    assert!(item(&report, &child).is_none());
+    (parent, child)
+}
+
+#[test]
+fn new_folder_hint_inside_indexed_ignored_output_protects_the_parent() {
+    let env = Env::hint_fixture_with_providers("hint-in-indexed-ignored", false, &["hint.declared", "git.ignored"]);
+    let (parent, child) = indexed_ignored_folder(&env);
+    fs::write(child.join(".poo.json"), "{}").unwrap();
+    settle();
+    let trace = env.scan(false);
+    let report = env.report();
+    assert_eq!(item(&report, &parent).unwrap()["report_only"], true, "{trace}");
+    assert_eq!(item(&report, &child).unwrap()["rule"], "hint.folder");
+    assert_eq!(item(&report, &child).unwrap()["report_only"], true);
+    assert!(trace.contains("full walk:"), "{trace}");
+
+    fs::remove_file(child.join(".poo.json")).unwrap();
+    settle();
+    let trace = env.scan(false);
+    let report = env.report();
+    assert!(item(&report, &child).is_none());
+    assert!(item(&report, &parent).unwrap()["report_only"].is_null());
+    assert!(trace.contains("full walk:"), "{trace}");
+}
+
+#[test]
+fn moving_a_subtree_with_a_hint_into_indexed_output_protects_the_parent() {
+    let env = Env::hint_fixture_with_providers("moved-hint", false, &["hint.declared", "git.ignored"]);
+    let (parent, child) = indexed_ignored_folder(&env);
+    let staged = env.dir.join("staged");
+    let hinted = staged.join("nested");
+    write_mb(&hinted.join("blob"), 1);
+    fs::write(hinted.join(".poo.json"), "{}").unwrap();
+    settle();
+
+    fs::rename(staged, child.join("moved")).unwrap();
+    settle();
+    let trace = env.scan(false);
+    let report = env.report();
+    assert_eq!(item(&report, &parent).unwrap()["report_only"], true, "{trace}");
+    assert_eq!(item(&report, &child.join("moved/nested")).unwrap()["rule"], "hint.folder");
+}
+
+#[test]
+fn registration_inside_indexed_ignored_output_remeasures_the_parent() {
+    let env = Env::hint_fixture_with_providers("registry-in-indexed-ignored", false, &["hint.declared", "git.ignored"]);
+    let (parent, child) = indexed_ignored_folder(&env);
+    env.register(&child);
+    let trace = env.scan(false);
+    let report = env.report();
+    env.scan(true);
+    let full = env.report();
+    let parent_bytes = &item(&full, &parent).unwrap()["bytes"];
+    assert_eq!(item(&report, &parent).unwrap()["bytes"], *parent_bytes);
+    assert_eq!(item(&report, &child).unwrap()["report_only"], true);
+    assert!(trace.contains("full walk:"), "{trace}");
+
+    fs::remove_dir_all(&child).unwrap();
+    settle();
+    assert_incremental(&env.scan(false));
+    assert!(item(&env.report(), &child).is_none());
+
+    write_mb(&child.join("blob"), 1);
+    settle();
+    assert_incremental(&env.scan(false));
+    let report = env.report();
+    assert_eq!(item(&report, &parent).unwrap()["bytes"], *parent_bytes);
+    assert_eq!(item(&report, &child).unwrap()["report_only"], true);
+}
+
+#[test]
+fn editing_hint_fields_forces_a_full_walk() {
+    let env = Env::hint_fixture("edit-hint-fields", false);
+    let folder = env.root().join("folder");
+    let registered = env.root().join("registered");
+    for path in [&folder, &registered] {
+        write_mb(&path.join("blob"), 1);
+    }
+    let hint = folder.join(".poo.json");
+    fs::write(&hint, "{}").unwrap();
+    env.register(&registered);
+    settle();
+    env.scan(true);
+
+    fs::write(&hint, r#"{"cost":"data"}"#).unwrap();
+    settle();
+    let folder_trace = env.scan(false);
+    fs::write(
+        env.dir.join("poo/config/hints/registered.json"),
+        json!({"path": registered, "cost": "data"}).to_string(),
+    )
+    .unwrap();
+    let registry_trace = env.scan(false);
+    let report = env.report();
+    assert!(folder_trace.contains("full walk:") && registry_trace.contains("full walk:"),
+        "folder edit: {folder_trace}\nregistry edit: {registry_trace}");
+    assert_eq!(item(&report, &folder).unwrap()["cost"], "data");
+    assert_eq!(item(&report, &registered).unwrap()["cost"], "data");
 }
 
 #[test]
@@ -271,7 +395,7 @@ fn incremental_walk_skips_changed_folders_inside_existing_hints() {
 }
 
 #[test]
-fn incremental_shallow_walk_respects_hint_rule_order() {
+fn adding_a_hint_forces_a_full_walk_with_normal_rule_order() {
     let env = Env::hint_fixture("shallow-hint", false);
     let mods = env.dir.join("poo/config/mods");
     fs::create_dir_all(&mods).unwrap();
@@ -294,7 +418,8 @@ cost = "rebuild"
     }
     fs::write(hidden.join(".poo.json"), "{}").unwrap();
     settle();
-    assert_incremental(&env.scan(false));
+    let trace = env.scan(false);
+    assert!(trace.contains("full walk:"), "{trace}");
     let report = env.report();
     assert_eq!(item(&report, &visible).unwrap()["rule"], "test.output");
     assert_eq!(item(&report, &hidden).unwrap()["rule"], "hint.folder");
@@ -332,7 +457,7 @@ fn extra_worktree_walk_keeps_hints_on_discovery() {
 }
 
 #[test]
-fn incremental_path_candidates_keep_registered_cache_containers_report_only() {
+fn new_registry_child_makes_a_cache_container_report_only() {
     let env = Env::hint_fixture("cache-candidates", false);
     let cache = env.dir.join("home/.cache/tool");
     let output = cache.join("registered");
@@ -345,7 +470,8 @@ fn incremental_path_candidates_keep_registered_cache_containers_report_only() {
     assert!(item(&env.report(), &cache).is_some());
 
     env.register(&output);
-    assert_incremental(&env.scan(false));
+    let trace = env.scan(false);
+    assert!(trace.contains("full walk:"), "{trace}");
     let report = env.report();
     assert!(item(&report, &visible).is_some());
     assert_eq!(item(&report, &cache).unwrap()["report_only"], true);

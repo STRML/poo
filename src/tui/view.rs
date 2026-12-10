@@ -1173,7 +1173,7 @@ mod tests {
     #[test]
     fn disk_parts_add_up() {
         let mut r: Report = serde_json::from_value(serde_json::json!({
-            "schema": SCHEMA, "version": "x", "scanned_at": 0, "duration_ms": 0,
+            "schema": SCHEMA, "version": "x", "scanned_at": 0, "duration_ms": 0, "hints_enabled": true,
             "disk": {"total": 1000, "free": 300, "used": 700}, "roots": [], "total_bytes": 400,
             "buckets": [], "plans": [], "projects": [], "items": [], "warnings": []
         }))
@@ -1194,7 +1194,7 @@ mod tests {
                 "hidden": false, "report_only": report_only, "bytes": 100, "count": 1, "tiers": {"cold": 100}, "groups": []})
         };
         let r: Report = serde_json::from_value(serde_json::json!({
-            "schema": SCHEMA, "version": "x", "scanned_at": 0, "duration_ms": 0,
+            "schema": SCHEMA, "version": "x", "scanned_at": 0, "duration_ms": 0, "hints_enabled": true,
             "disk": {"total": 1000, "free": 300, "used": 700}, "roots": [], "total_bytes": 100,
             "buckets": [bucket("build", false), bucket("elsewhere", true)], "plans": [], "projects": [], "items": [], "warnings": []
         }))

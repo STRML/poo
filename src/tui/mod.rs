@@ -155,7 +155,7 @@ fn start_clean(app: &mut App, tx: &Sender<Msg>, busy: &Arc<AtomicBool>, items: V
         }
     };
     let opts = app.clean_options(mode, trash, dry);
-    let hints_enabled = app.report.as_ref().map(|r| r.hints_enabled);
+    let hints_enabled = app.report.as_ref().and_then(|r| r.hints_enabled);
     let total_bytes: u64 = items.iter().map(|i| i.total_bytes).sum();
     app.modal = Modal::Cleaning(Cleaning { total: items.len(), total_bytes, progress: None, started: Instant::now(), cancel_requested: false, dry });
     clean::CANCEL.store(false, Ordering::SeqCst);

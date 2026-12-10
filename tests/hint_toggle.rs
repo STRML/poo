@@ -343,6 +343,64 @@ fn hints_off_preserves_a_verified_xcode_workspace_link() {
 }
 
 #[test]
+fn hints_off_applies_owner_policy_and_presence_to_an_assigned_item() {
+    let f = Fixture::new("assigned-owner");
+    let owner = f.checkout(json!({}));
+    let assigned = f.root.join("app");
+    let path = modules(&assigned);
+    let config = fs::read_to_string(&f.config).unwrap();
+    let with_assigned = format!("{config}\n[projects.{:?}]\npolicy = \"stale\"\n", assigned.to_str().unwrap());
+    fs::write(&f.config, &with_assigned).unwrap();
+    let baseline = f.scan();
+    assert_eq!(at(&baseline, &path).unwrap()["tier"], "cold");
+
+    write_json(&path.join(".poo.json"), json!({"owner": owner}));
+    fs::write(
+        &f.config,
+        format!("{with_assigned}\n[projects.{:?}]\npolicy = \"protected\"\n", owner.to_str().unwrap()),
+    )
+    .unwrap();
+    let protected = f.scan();
+    let item = at(&protected, &path).unwrap();
+    assert_eq!(item["project"], json!(assigned));
+    assert_eq!(item["tier"], "protected", "{item}");
+
+    fs::write(&f.config, &with_assigned).unwrap();
+    write_json(&owner.join(".git/poo.json"), json!({"status": "active", "by": "fixture agent"}));
+    let active = f.scan();
+    let item = at(&active, &path).unwrap();
+    assert_eq!(item["tier"], "warm", "{item}");
+    assert!(item["risks"].as_array().unwrap().iter().any(|risk| risk["tag"] == "agent-active"), "{item}");
+}
+
+fn assert_cached_report_rejected(name: &str, edit: impl FnOnce(&mut Value)) {
+    let f = Fixture::new(name);
+    f.configure(true, "");
+    f.scan();
+    assert!(f.cli(&["doctor"])["report_age_seconds"].is_number());
+    let path = f.base.join("poo/state/report.json");
+    let mut report: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    edit(&mut report);
+    write_json(&path, report);
+    assert_eq!(f.cli(&["doctor"])["report_age_seconds"], Value::Null);
+}
+
+#[test]
+fn cached_report_from_the_earlier_schema_three_build_is_rejected() {
+    assert_cached_report_rejected("old-schema", |report| {
+        report["schema"] = json!(3);
+        report["version"] = json!("0.1.0");
+    });
+}
+
+#[test]
+fn cached_report_without_a_hints_setting_is_rejected() {
+    assert_cached_report_rejected("missing-hints-setting", |report| {
+        report.as_object_mut().unwrap().remove("hints_enabled");
+    });
+}
+
+#[test]
 fn hints_on_keeps_discovery_and_normal_cleanup_tiers() {
     let f = Fixture::new("hints-on");
     f.configure(true, "");

@@ -257,13 +257,18 @@ pub(crate) fn is_hint_rule(id: &str, provider: Option<&str>) -> bool {
     matches!(id, "hint.folder" | "hint.declared") || provider == Some("hints")
 }
 
-/// Every entry in the registry: one object with a `path` per file, or an array of them.
-/// Entries whose path is gone are left out; nothing here is ever deleted by poo.
-pub fn registry() -> Vec<(PathBuf, ArtifactHint)> {
+pub(crate) struct RegistryEntry {
+    path: PathBuf,
+    fields: Value,
+    written: i64,
+}
+
+/// One object with a `path` per file, or an array of them.
+pub(crate) fn registry_entries() -> Vec<RegistryEntry> {
     let Ok(rd) = std::fs::read_dir(registry_dir()) else { return vec![] };
     let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().map_or(false, |x| x == "json")).collect();
     files.sort();
-    let mut out: Vec<(PathBuf, ArtifactHint)> = vec![];
+    let mut out = vec![];
     for f in files {
         let Some((v, written)) = read_json(&f) else { continue };
         let list = match v {
@@ -271,15 +276,35 @@ pub fn registry() -> Vec<(PathBuf, ArtifactHint)> {
             Value::Object(_) => vec![v],
             _ => continue,
         };
-        for e in list.iter().take(1000) {
-            let Some(p) = abs_path(e, "path") else { continue };
-            if std::fs::symlink_metadata(&p).map_or(true, |m| m.file_type().is_symlink()) || out.iter().any(|(q, _)| q == &p) {
-                continue;
-            }
-            out.push((p, parse_artifact(e, "registry", written)));
+        for fields in list.into_iter().take(1000) {
+            let Some(path) = abs_path(&fields, "path") else { continue };
+            out.push(RegistryEntry { path, fields, written });
         }
     }
     out
+}
+
+pub(crate) fn registry_fingerprint(entries: &[RegistryEntry]) -> String {
+    let declarations: Vec<_> = entries.iter().map(|entry| (&entry.path, &entry.fields)).collect();
+    crate::util::short_hash(&serde_json::json!(declarations).to_string())
+}
+
+pub(crate) fn registry_hints(entries: Vec<RegistryEntry>) -> Vec<(PathBuf, ArtifactHint)> {
+    let mut out: Vec<(PathBuf, ArtifactHint)> = vec![];
+    for RegistryEntry { path, fields, written } in entries {
+        if std::fs::symlink_metadata(&path).map_or(true, |m| m.file_type().is_symlink())
+            || out.iter().any(|(p, _)| p == &path)
+        {
+            continue;
+        }
+        out.push((path, parse_artifact(&fields, "registry", written)));
+    }
+    out
+}
+
+/// Registry hints for existing paths.
+pub fn registry() -> Vec<(PathBuf, ArtifactHint)> {
+    registry_hints(registry_entries())
 }
 
 /// The hint for a folder: its own `.poo.json`, else its registry entry.
