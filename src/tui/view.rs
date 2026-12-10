@@ -522,7 +522,7 @@ fn browse(f: &mut Frame, area: Rect, app: &mut App, th: &Theme) {
         l.push(Span::styled(rpad(&bytes(r.bytes), 9), th.bold()));
         l.push(Span::raw("  "));
         match r.tier {
-            _ if r.report_only => l.push(Span::styled(pad("in its app", 11), th.dim())),
+            _ if r.report_only => l.push(Span::styled(pad("report only", 11), th.dim())),
             Some(t) => l.push(tier_span(t, 11, th)),
             None => l.push(Span::styled(pad(&if r.free_bytes > 0 { bytes(r.free_bytes) } else { "–".into() }, 11), if r.free_bytes > 0 { th.good() } else { th.dim() })),
         }
@@ -640,7 +640,7 @@ pub fn item_lines(i: &Item, app: &App, w: usize, th: &Theme) -> Vec<Line<'static
     let size = if i.total_bytes > i.bytes { format!("{}  ({} with nested)", bytes(i.bytes), bytes(i.total_bytes)) } else { bytes(i.bytes) };
     lines.push(kv("size", Span::raw(format!("{}  ·  {} files", size, thousands(i.files))), th));
     if i.report_only {
-        lines.push(Line::from(vec![Span::styled(format!("{:<10}", "status"), th.dim()), Span::styled("report only  shown for context; manage it in its app".to_string(), th.dim())]));
+        lines.push(Line::from(vec![Span::styled(format!("{:<10}", "status"), th.dim()), Span::styled("report only", th.dim())]));
     } else {
         lines.push(Line::from(vec![Span::styled(format!("{:<10}", "status"), th.dim()), Span::styled(i.tier.label().to_string(), th.tier(i.tier)), Span::styled(format!("  {}", i.tier.describe()), th.dim())]));
     }
@@ -676,7 +676,7 @@ pub fn item_lines(i: &Item, app: &App, w: usize, th: &Theme) -> Vec<Line<'static
     for g in &i.safeguards {
         lines.push(Line::from(vec![Span::styled("↺ ", th.good()), Span::styled(g.clone(), th.dim())]));
     }
-    let action = if i.report_only { "none; manage it in its app".into() } else { match i.action.kind {
+    let action = if i.report_only { "none".into() } else { match i.action.kind {
         ActionKind::Command => format!("runs `{}`", i.action.command.clone().unwrap_or_default().join(" ")),
         ActionKind::WorktreeRemove => "git worktree remove".into(),
         ActionKind::Delete => "delete".into(),

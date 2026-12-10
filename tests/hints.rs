@@ -192,10 +192,13 @@ fn hints_inform_but_never_decide_alone() {
     let disabled = Config::load().unwrap();
     let disabled_cat = catalog::load(&disabled);
     let quiet = scan::scan(&disabled, &disabled_cat, &opts);
-    for p in [dd, scratch.join("expired"), done.join("out")] {
-        assert!(!quiet.items.iter().any(|i| Path::new(&i.path) == p), "hint still found {}", p.display());
-    }
     let quiet_at = |p: &Path| quiet.items.iter().find(|i| Path::new(&i.path) == p).unwrap();
+    for p in [&dd, &scratch.join("expired"), &done.join("out"), &done] {
+        let item = quiet_at(p);
+        assert!(item.report_only, "{item:?}");
+        let reason = poo::clean::admit(item, &disabled_cat, &danger, &procs).unwrap_err();
+        assert!(reason.contains("hints.enabled"), "{reason}");
+    }
     let a = quiet_at(&active);
     assert!(a.risks.iter().any(|r| r.tag == "agent-active"), "{a:?}");
     let k = quiet_at(&keep);
@@ -205,10 +208,9 @@ fn hints_inform_but_never_decide_alone() {
     let quiet_done = quiet_at(&done);
     assert_ne!(quiet_done.tier, Tier::Cold, "{quiet_done:?}");
     assert!(!quiet_done.reasons.iter().any(|r| r.contains("marked the task done")), "{quiet_done:?}");
-    assert!(quiet_done.meta["hint"]["outputs"].is_null(), "{quiet_done:?}");
-    assert!(poo::clean::admit(&e, &disabled_cat, &danger, &procs).is_err());
-    let warnings = poo::clean::admit(&d, &disabled_cat, &danger, &procs).unwrap();
-    assert!(warnings.iter().any(|w| w.contains("is using it, says its hint")), "{warnings:?}");
+    assert!(quiet_done.meta["hint"]["status"].is_null(), "{quiet_done:?}");
+    assert_eq!(quiet_done.meta["hint"]["outputs"][0]["path"], serde_json::json!(done.join("out")));
+    assert_eq!(quiet_at(&dd).tier, Tier::Hot, "the live hint still applies");
     std::fs::remove_file(live_hint).unwrap();
     std::fs::write(&config_path, enabled_config).unwrap();
 

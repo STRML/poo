@@ -297,7 +297,6 @@ pub struct WorktreeHome {
 
 #[derive(Debug, Default)]
 pub struct Catalog {
-    pub(crate) hints_disabled: bool,
     pub mods: Vec<ModInfo>,
     pub rules: Vec<Rule>,
     pub buckets: Vec<Bucket>,
@@ -787,7 +786,6 @@ pub fn load(cfg: &Config) -> Catalog {
     compiled.sort_by_key(|r| r.tags.iter().any(|t| t == "fallback"));
 
     Catalog {
-        hints_disabled: false,
         mods,
         rules: compiled,
         buckets: bucket_list,

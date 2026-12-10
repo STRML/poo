@@ -1167,9 +1167,6 @@ const PROBE_TIMEOUT_SECS: u64 = 30;
 /// Plans use it too, so a plan lists only what `clean` with the same flags would clean.
 pub fn admit_static(item: &Item, cat: &Catalog, mode: RiskLevel, max_tier: Option<Tier>, allowed_roots: &[PathBuf]) -> Result<Vec<String>, String> {
     let mut warnings = vec![];
-    if cat.hints_disabled && crate::hints::is_hint_rule(&item.rule, cat.rule(&item.rule).and_then(|r| r.provider.as_deref())) {
-        return Err("hints are disabled by hints.enabled".into());
-    }
     // Report-only items are never cleaned, in any mode.
     if item.report_only || cat.rule(&item.rule).map_or(false, |r| r.report_only) {
         return Err(report_only_message(item));

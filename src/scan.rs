@@ -219,9 +219,6 @@ impl<'a> Walker<'a> {
                 self.artifacts.matching_rule(&e.name, &e.path, &entry_names, &child_names, is_ignored)
             };
             if let Some(rule) = matched {
-                if !rule.enabled {
-                    continue;
-                }
                 // Sizing needs private sizes, which the structural read skipped.
                 let (mut s, children) = self.ctx.size_entries(&read_entries(&e.path), dev, &HashSet::new());
                 s.bytes += e.alloc;
@@ -315,7 +312,7 @@ impl<'a> Walker<'a> {
                 continue;
             }
             let is_ignored = proj.as_ref().map_or(false, |p| p.ignored.contains(&e.path));
-            if let Some(rule) = self.artifacts.matching_rule(&e.name, &e.path, &entry_names, &child_names, is_ignored).filter(|r| r.enabled) {
+            if let Some(rule) = self.artifacts.matching_rule(&e.name, &e.path, &entry_names, &child_names, is_ignored) {
                 let (mut s, children) = self.ctx.size_entries(&read_entries(&e.path), dev, &HashSet::new());
                 s.bytes += e.alloc;
                 s.frees += e.alloc;
@@ -333,9 +330,6 @@ impl<'a> Walker<'a> {
     }
 
     fn walk_root(&self, root: &Path) {
-        if self.artifacts.hidden_ancestor(root).is_some() {
-            return;
-        }
         let Some(dev) = crate::fsutil::dev_of(root) else { return };
         let entries = read_entries_lite(root);
         self.visit(root, &entries, 0, None, dev);
@@ -345,22 +339,18 @@ impl<'a> Walker<'a> {
 struct ArtifactWalk<'a> {
     rules: Vec<&'a Rule>,
     registered: HashSet<PathBuf>,
-    hints_disabled: bool,
 }
 
 impl<'a> ArtifactWalk<'a> {
     fn new(cat: &'a Catalog, include_registry: bool) -> Self {
-        let rules = cat.rules.iter().filter(|r| {
-            r.kind == RuleKind::Artifact
-                && (r.enabled || (cat.hints_disabled && crate::hints::is_hint_rule(&r.id, r.provider.as_deref())))
-        }).collect();
-        let registered = if include_registry || cat.hints_disabled {
-            crate::hints::registry().into_iter().map(|(p, _)| p)
+        let rules = cat.enabled_rules().filter(|r| r.kind == RuleKind::Artifact).collect();
+        let registered = if include_registry {
+            hints::registry().into_iter().map(|(p, _)| p)
                 .filter(|p| std::fs::symlink_metadata(p.join(".git")).is_err()).collect()
         } else {
             HashSet::new()
         };
-        Self { rules, registered, hints_disabled: cat.hints_disabled }
+        Self { rules, registered }
     }
 
     fn matching_rule(&self, name: &str, path: &Path, parent: &[String], children: &[String], ignored: bool) -> Option<&'a Rule> {
@@ -374,31 +364,13 @@ impl<'a> ArtifactWalk<'a> {
             return false;
         }
         let children = names(&read_entries_lite(path));
+        if children.iter().any(|name| name == ".git") {
+            return false;
+        }
         let parent = path.parent().map(|d| names(&read_entries_lite(d))).unwrap_or_default();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         self.matching_rule(&name, path, &parent, &children, false)
             .is_some_and(|r| r.id == "hint.folder")
-    }
-
-    // Roots and journal paths can start inside a barrier without walking through its parent.
-    fn hidden_ancestor<'p>(&self, path: &'p Path) -> Option<&'p Path> {
-        if !self.hints_disabled {
-            return None;
-        }
-        path.ancestors().find(|p| self.registered.contains(*p) || self.hidden_folder(p))
-    }
-
-    fn hidden_folder(&self, path: &Path) -> bool {
-        if std::fs::symlink_metadata(path.join(crate::hints::FOLDER_HINT)).is_err() {
-            return false;
-        }
-        let children = names(&read_entries_lite(path));
-        if children.iter().any(|n| n == ".git") {
-            return false;
-        }
-        let parent = path.parent().map(|d| names(&read_entries_lite(d))).unwrap_or_default();
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        self.matching_rule(&name, path, &parent, &children, false).is_some_and(|r| !r.enabled)
     }
 }
 
@@ -468,12 +440,6 @@ fn path_candidates<'a>(cat: &'a Catalog, artifacts: &ArtifactWalk<'a>) -> Vec<Pa
     // Rules expand in parallel; collecting keeps catalog order, which the dedupe below relies on.
     let per_rule: Vec<_> = rules.par_iter().map(|rule| rule_candidates(rule)).collect();
     let mut found: Vec<_> = per_rule.into_iter().flatten().collect();
-    if artifacts.hints_disabled {
-        let registered = PathIndex::new(artifacts.registered.iter().map(PathBuf::as_path));
-        found.retain(|c| {
-            artifacts.hidden_ancestor(&c.path).is_none() && registered.below(&c.path).next().is_none()
-        });
-    }
     // Children of `each` rules that opt in: what an artifact rule recognises below one becomes
     // its own item, and the child keeps the rest (a tool cache holding DerivedData per worktree).
     // A child that is itself one (an agent's `-derivedDataPath $TMPDIR/x`) takes that rule.
@@ -503,38 +469,32 @@ fn path_candidates<'a>(cat: &'a Catalog, artifacts: &ArtifactWalk<'a>) -> Vec<Pa
         .map(|&i| {
             let PathCandidate { path: p, rule: r, .. } = &found[i];
             if artifacts.registered.contains(p) {
-                return (i, None, vec![], false);
+                return (i, None, vec![]);
             }
             let Some(dev) = std::fs::symlink_metadata(p).ok().filter(|m| m.is_dir()).map(|m| std::os::unix::fs::MetadataExt::dev(&m)) else {
-                return (i, None, vec![], false);
+                return (i, None, vec![]);
             };
             let entries = read_entries_lite(p);
             let here = names(&entries);
             if here.iter().any(|n| n == ".git") {
-                return (i, None, vec![], false);
+                return (i, None, vec![]);
             }
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let siblings = p.parent().and_then(|d| parent_names.get(d)).map(Vec::as_slice).unwrap_or(&[]);
             if let Some(own) = artifacts.matching_rule(&name, p, siblings, &here, false) {
-                return (i, Some(own), vec![], !own.enabled);
+                return (i, Some(own), vec![]);
             }
             let mut below = vec![];
-            let contains_hidden = artifacts_below(&entries, artifacts, depth_of(r), dev, &mut below);
-            (i, None, below, contains_hidden)
+            artifacts_below(&entries, artifacts, depth_of(r), dev, &mut below);
+            (i, None, below)
         })
         .collect();
-    let mut covered = HashSet::new();
-    for (i, own, below, contains_hidden) in looked {
+    for (i, own, below) in looked {
         if let Some(own) = own {
             found[i].rule = own;
         }
-        if contains_hidden {
-            covered.insert(found[i].path.clone());
-        }
         found.extend(below);
     }
-    // Deleting the generic container would also delete the output the walk skipped.
-    found.retain(|c| !covered.contains(&c.path));
     dedupe_candidates(found)
 }
 
@@ -544,12 +504,11 @@ const MAX_ARTIFACTS_BELOW: u64 = 4;
 /// Folders below an `each` child (whose entries are `entries`) that an artifact rule matches,
 /// looking `depth` levels down. A match ends the descent; checkouts and other volumes are left
 /// alone, as the walk of dev roots does.
-fn artifacts_below<'a>(entries: &[Entry], artifacts: &ArtifactWalk<'a>, depth: u64, dev: u64, out: &mut Vec<PathCandidate<'a>>) -> bool {
+fn artifacts_below<'a>(entries: &[Entry], artifacts: &ArtifactWalk<'a>, depth: u64, dev: u64, out: &mut Vec<PathCandidate<'a>>) {
     let here = names(entries);
     if depth == 0 || here.iter().any(|n| n == ".git") {
-        return false;
+        return;
     }
-    let mut contains_hidden = false;
     for e in entries {
         if !e.is_dir || e.is_symlink || e.dev != dev || e.name == ".git" || artifacts.registered.contains(&e.path) {
             continue;
@@ -560,12 +519,10 @@ fn artifacts_below<'a>(entries: &[Entry], artifacts: &ArtifactWalk<'a>, depth: u
             continue;
         }
         match artifacts.matching_rule(&e.name, &e.path, &here, &child_names, false) {
-            Some(r) if r.enabled => out.push(PathCandidate { path: e.path.clone(), rule: r, each: false }),
-            Some(_) => contains_hidden = true,
-            None => contains_hidden |= artifacts_below(&child, artifacts, depth - 1, dev, out),
+            Some(rule) => out.push(PathCandidate { path: e.path.clone(), rule, each: false }),
+            None => artifacts_below(&child, artifacts, depth - 1, dev, out),
         }
     }
-    contains_hidden
 }
 
 fn rule_candidates(rule: &Rule) -> Vec<PathCandidate<'_>> {
@@ -1563,7 +1520,7 @@ fn mark_report_only_hints(
     let system_dirs = walk_exclude_paths();
     let [library, ..] = &system_dirs;
     let claimed: HashSet<_> = raws.iter()
-        .filter(|r| !r.is_virtual && r.action != Some(ActionKind::WorktreeRemove))
+        .filter(|r| !r.is_virtual && matches!(r.origin.as_str(), "walk" | "global" | "provider"))
         .map(|r| r.path.as_path()).collect();
     let walk_reaches = |path: &Path| {
         if path.starts_with(library) {
@@ -1600,7 +1557,7 @@ fn mark_report_only_hints(
     }
     for raw in raws.iter_mut().filter(|r| !r.is_virtual && report_only.contains(&r.path)) {
         raw.report_only = true;
-        raw.meta.insert("recommend".into(), Value::from("This item is report-only while hints.enabled is false."));
+        raw.meta.insert("recommend".into(), Value::from("Cleanup of hint-only output is disabled by hints.enabled = false."));
     }
 }
 
@@ -2832,7 +2789,7 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
     for d in &outside {
         let d = path_forms(d).into_iter().find(|f| roots.iter().any(|r| f.starts_with(r))).unwrap_or_else(|| d.clone());
-        if !roots.iter().any(|r| d.starts_with(r)) || !seen_dirs.insert(d.clone()) || artifacts.hidden_ancestor(&d).is_some() {
+        if !roots.iter().any(|r| d.starts_with(r)) || !seen_dirs.insert(d.clone()) {
             continue;
         }
         let proj = proj_sorted.iter().find(|p| d.starts_with(p)).cloned();

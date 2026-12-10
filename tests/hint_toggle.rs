@@ -87,6 +87,16 @@ impl Fixture {
         );
     }
 
+    fn list_small_ignored_folders(&self) {
+        let mods = self.config.parent().unwrap().join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        fs::write(
+            mods.join("ignored.toml"),
+            "[[rule]]\nid = \"git.ignored\"\nparams.min_bytes = 1\n",
+        )
+        .unwrap();
+    }
+
     fn checkout(&self, hint: Value) -> PathBuf {
         let repo = self.root.join("repo");
         fs::create_dir(&repo).unwrap();
@@ -185,20 +195,30 @@ fn kept_folder_hint_is_listed_without_exposing_nested_artifacts() {
 fn registered_modules_in_walk_reach_use_the_ordinary_tier() {
     let f = Fixture::new("ordinary-registry");
     let path = modules(&f.root.join("app"));
+    let repo = f.checkout(json!({}));
+    let ignored = repo.join("ignored");
+    output(&ignored);
+    let ignored_modules = modules(&ignored);
+    fs::write(repo.join(".gitignore"), "ignored/\n").unwrap();
+    f.list_small_ignored_folders();
     let fallback = f.root.join("extra/node_modules");
     output(&fallback);
     let ordinary = f.scan();
-    let expected = at(&ordinary, &path).unwrap();
+    assert_eq!(at(&ordinary, &ignored).unwrap()["rule"], "git.ignored");
     f.register(json!([
         {"path": path, "expires": "2020-01-01", "idle_hours": 0},
+        {"path": ignored_modules, "expires": "2020-01-01"},
         {"path": fallback}
     ]));
     let report = f.scan();
-    let item = at(&report, &path).unwrap_or_else(|| panic!("missing ordinary modules: {report}"));
-    assert_eq!(item["rule"], "node.modules");
-    assert_eq!(item["tier"], expected["tier"], "{item}");
-    assert!(item["report_only"].is_null(), "{item}");
-    assert!(at(&f.cli(&["plan", "deep"]), &path).is_some());
+    let plan = f.cli(&["plan", "deep"]);
+    for path in [&path, &ignored_modules] {
+        let item = at(&report, path).unwrap_or_else(|| panic!("missing ordinary modules: {report}"));
+        assert_eq!(item["rule"], "node.modules");
+        assert_eq!(item["tier"], at(&ordinary, path).unwrap()["tier"], "{item}");
+        assert!(item["report_only"].is_null(), "{item}");
+        assert!(at(&plan, path).is_some(), "{plan}");
+    }
     f.assert_report_only(&report, &fallback, "hint.declared");
 }
 
@@ -272,14 +292,7 @@ fn declaration_replacing_git_ignored_output_is_report_only() {
     let path = repo.join("custom-output");
     output(&path);
     fs::write(repo.join(".gitignore"), "custom-output/\n").unwrap();
-    // Lower the built-in threshold so the fixture can exercise the ignored provider.
-    let mods = f.config.parent().unwrap().join("mods");
-    fs::create_dir_all(&mods).unwrap();
-    fs::write(
-        mods.join("ignored.toml"),
-        "[[rule]]\nid = \"git.ignored\"\nparams.min_bytes = 1\n",
-    )
-    .unwrap();
+    f.list_small_ignored_folders();
     assert_eq!(at(&f.scan(), &path).unwrap()["rule"], "git.ignored");
     write_json(
         &repo.join(".git/poo.json"),
