@@ -145,6 +145,8 @@ pub struct CleanResult {
     pub disk_free_before: u64,
     pub disk_free_after: u64,
     pub results: Vec<ItemResult>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -819,11 +821,14 @@ impl CheckoutChecks {
                 return Ok(Some(identity));
             }
         }
-        if worktree && opts.mode < RiskLevel::Force {
+        if worktree && (opts.mode < RiskLevel::Force || opts.unpushed_guard.is_some()) {
             let repo = item.repo.as_deref().ok_or("worktree has no repo")?;
-            return self.check_checkout(path, || Ok(PathBuf::from(repo)))
-                .map(Some)
-                .map_err(|reason| format!("{reason} (needs --include-in-use)"));
+            let checked = self.check_checkout(path, || Ok(PathBuf::from(repo))).map(Some);
+            return if opts.unpushed_guard.is_some() {
+                checked
+            } else {
+                checked.map_err(|reason| format!("{reason} (needs --include-in-use)"))
+            };
         }
         Ok(None)
     }
@@ -1024,8 +1029,11 @@ fn stash_worktree(
         note.push_str(&format!(" (backup {})", backup.id));
     }
     notes.push(note);
-    recorded.map_err(|e| format!("could not record worktree stash: {e}"))?;
-    pushed.map_err(|e| format!("could not stash the worktree changes: {e}"))?;
+    let push_error = pushed.err().map(|error| format!("could not stash the worktree changes: {error}"));
+    let index_error = recorded.err().map(|error| format!("could not record worktree stash: {error}"));
+    if push_error.is_some() || index_error.is_some() {
+        return Err([push_error, index_error].into_iter().flatten().collect::<Vec<_>>().join(". ").into());
+    }
     let oid = oid.ok_or("could not capture the new stash OID; left the worktree in place")?;
     if !matches!(git::stash_by_oid(Path::new(repo), &oid), Some(Some(_))) {
         return Err("could not verify the new stash OID in Git; left the worktree in place".into());
@@ -1591,6 +1599,7 @@ pub fn not_started(opts: &CleanOptions) -> CleanResult {
         disk_free_before: free,
         disk_free_after: free,
         results: vec![],
+        notes: vec![],
         snapshot_note: None,
         snapshot_warning: None,
         read_only: None,
@@ -1616,7 +1625,7 @@ pub fn clean_recorded(
         Recorder::start(&items, &opts.actor, context.plan, before, opts.backup.auto_prune_days, context.allow_snapshot_failure, context.lock)?
     };
     let mut result = clean_ordered(&items, cat, opts, progress, before, &mut recorder);
-    recorder.finish(result.disk_free_after, result.cancelled);
+    recorder.finish(result.disk_free_after, result.cancelled, &result.notes);
     result.snapshot_warning = recorder.warning;
     Ok(result)
 }
@@ -1642,8 +1651,9 @@ fn clean_ordered<'a>(
     let total_count = items.len();
     let total_bytes: u64 = items.iter().map(|i| i.total_bytes).sum();
     let mut cancelled = false;
+    let mut run_notes = Vec::new();
     if !opts.dry_run {
-        let _ = crate::backup::enforce(&opts.backup);
+        enforce_backup_retention(opts, &mut run_notes);
         // Folders an interrupted clean moved aside go back (or to the reaper) first.
         crate::delete::recover_staging();
     }
@@ -1799,7 +1809,7 @@ fn clean_ordered<'a>(
     }
     if !opts.dry_run {
         // New backups may push past the budget.
-        let _ = crate::backup::enforce(&opts.backup);
+        enforce_backup_retention(opts, &mut run_notes);
     }
     // A detached reaper erases what this clean (or an interrupted earlier one) buried.
     let graveyard_busy = !opts.dry_run && opts.background_delete && !crate::delete::pending().is_empty();
@@ -1826,9 +1836,24 @@ fn clean_ordered<'a>(
         disk_free_before: before,
         disk_free_after: after,
         results,
+        notes: run_notes,
         snapshot_note,
         snapshot_warning: None,
         read_only: (read_only() && opts.dry_run).then(|| READ_ONLY_NOTE.to_string()),
+    }
+}
+
+fn enforce_backup_retention(opts: &CleanOptions, notes: &mut Vec<String>) {
+    let failures = match crate::backup::enforce(&opts.backup) {
+        Ok(result) => result.failed.into_iter()
+            .map(|(id, error)| format!("backup retention kept {id}: {error}"))
+            .collect(),
+        Err(error) => vec![format!("could not enforce backup retention: {error:#}")],
+    };
+    for note in failures {
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
     }
 }
 

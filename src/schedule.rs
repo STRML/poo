@@ -611,6 +611,9 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
     if let Some(message) = &res.snapshot_warning {
         log_line(&format!("{}: {}", s.id, message));
     }
+    for note in &res.notes {
+        log_line(&format!("{}: {}", s.id, note));
+    }
     let mut report = report;
     if !dry_run {
         crate::ops::forget_cleaned(ctx, &mut report, &res);
@@ -624,7 +627,8 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
         skipped: res.skipped,
         failed: res.failed,
         free_after: res.disk_free_after,
-        message: res.snapshot_warning.or(res.read_only).or(res.snapshot_note).unwrap_or_else(|| {
+        message: res.snapshot_warning.or(res.read_only).or(res.snapshot_note)
+            .or_else(|| (!res.notes.is_empty()).then(|| res.notes.join("\n"))).unwrap_or_else(|| {
             if escalated {
                 format!("still below {} after cleaning what nothing uses, so it also cleaned items in use", s.when_free_below.as_deref().unwrap_or_default())
             } else {

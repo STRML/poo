@@ -75,6 +75,7 @@ struct CleaningView: View {
         let skipped = results.filter { $0.status == "skipped" }
         let failed = results.filter { $0.status == "failed" }
         let notes = results.flatMap { $0.notes ?? [] }.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+        let runNotes = r?.notes ?? []
         VStack(spacing: 14) {
             ZStack {
                 SuccessBurst()
@@ -102,7 +103,7 @@ struct CleaningView: View {
                 Text(summaryLine(r)).textStyle(.callout).foregroundStyle(.secondary)
             }
             .animation(.smooth, value: session.erasingBytes)
-            if !skipped.isEmpty || !failed.isEmpty || !notes.isEmpty || r?.snapshot_note != nil {
+            if !skipped.isEmpty || !failed.isEmpty || !notes.isEmpty || !runNotes.isEmpty || r?.snapshot_note != nil {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         if !notes.isEmpty {
@@ -118,6 +119,11 @@ struct CleaningView: View {
                         if !failed.isEmpty {
                             group("Couldn't clean", "exclamationmark.triangle", .orange) {
                                 ForEach(failed) { i in resultRow(i) }
+                            }
+                        }
+                        if !runNotes.isEmpty {
+                            group("Notes", "exclamationmark.triangle", .orange) {
+                                ForEach(runNotes, id: \.self) { Text($0) }
                             }
                         }
                         if let note = r?.snapshot_note {

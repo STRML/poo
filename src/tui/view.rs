@@ -1145,6 +1145,9 @@ fn summary(f: &mut Frame, area: Rect, app: &mut App, th: &Theme) {
     if let Some(warning) = &res.snapshot_warning {
         body.push(Line::from(format!("Warning: {warning}")));
     }
+    for note in &res.notes {
+        body.push(Line::from(Span::styled(note.clone(), th.note())));
+    }
     let off = s2.offset.min(body.len().saturating_sub(1));
     lines.extend(body.into_iter().skip(off));
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);

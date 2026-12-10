@@ -661,6 +661,12 @@ enum BackupsCmd {
         #[arg(long, short)]
         yes: bool,
     },
+    /// Remove a record from the backup index and leave the backup itself in place.
+    Forget {
+        id: String,
+        #[arg(long, short)]
+        yes: bool,
+    },
     /// Copy a file backup back into its folder (never overwrites).
     Restore {
         id: String,
@@ -1271,6 +1277,9 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
         }
         if let Some(warning) = &res.snapshot_warning {
             eprintln!("warning: {warning}");
+        }
+        for note in &res.notes {
+            eprintln!("warning: {note}");
         }
         if res.cancelled {
             println!("\nCancelled after the item in flight.");
@@ -2541,14 +2550,17 @@ fn backups_cmd(ctx: &Ctx, out: &Out, cmd: BackupsCmd) -> R {
     use poo::backup;
     match cmd {
         BackupsCmd::Ls => {
-            let list = backup::list()?;
+            let (list, warnings) = backup::list_with_warnings()?;
             let total = backup::total_bytes(&list);
             if out.json {
-                emit(out, &json!({"backups": list, "total_bytes": total, "dir": backup::dir(), "budget_bytes": ctx.cfg.backup.max_backup_bytes, "auto_prune_days": ctx.cfg.backup.auto_prune_days}));
-            } else if list.is_empty() {
-                println!("No backups. poo saves ignored config files and data, stashes and rescue branches here before removing worktrees.");
+                emit(out, &json!({"backups": list, "warnings": warnings, "total_bytes": total, "dir": backup::dir(), "budget_bytes": ctx.cfg.backup.max_backup_bytes, "auto_prune_days": ctx.cfg.backup.auto_prune_days}));
             } else {
-                render::backups(&list, total, &ctx.cfg.backup);
+                backup::print_warnings(&warnings);
+                if list.is_empty() {
+                    println!("No backups. poo saves ignored config files and data, stashes and rescue branches here before removing worktrees.");
+                } else {
+                    render::backups(&list, total, &ctx.cfg.backup);
+                }
             }
             Ok(())
         }
@@ -2561,37 +2573,50 @@ fn backups_cmd(ctx: &Ctx, out: &Out, cmd: BackupsCmd) -> R {
             if ids.is_empty() && days.is_none() {
                 return Err(CliError::new("usage", 2, "pass backup ids, --older-than 30d or --all"));
             }
-            if !dry_run && !yes && (!is_tty(0) || out.json) {
-                return Err(CliError::new("needs_approval", 5, "pruning backups is permanent").hint("pass --yes"));
-            }
-            if !dry_run && !yes && !confirm("Prune these backups permanently (stashes are dropped, rescue branches deleted)?") {
-                println!("Cancelled.");
+            if !dry_run && !confirm_backup_change(out, yes, "pruning backups is permanent", "Prune these backups permanently (stashes are dropped, rescue branches deleted)?")? {
                 return Ok(());
             }
             let _lock = backup::lock_mutation(dry_run)
                 .map_err(|busy| CliError::new("busy", 9, busy.message()))?;
             let r = backup::prune(&ids, days, false, dry_run)?;
+            print_backup_prune(out, &r);
+            Ok(())
+        }
+        BackupsCmd::Forget { id, yes } => {
+            if !confirm_backup_change(out, yes, "forgetting a backup record is permanent", &format!("Remove backup record {id} from the index?"))? {
+                return Ok(());
+            }
+            let dry = clean::read_only();
+            let _lock = backup::lock_mutation(dry)
+                .map_err(|busy| CliError::new("busy", 9, busy.message()))?;
+            if !backup::forget(&id, dry)? {
+                return Err(backup_not_found(&id));
+            }
             if out.json {
-                emit(out, &serde_json::to_value(&r).unwrap_or_default());
+                emit(out, &if dry { json!({"would_forget": id, "dry_run": true}) } else { json!({"forgotten": id}) });
+            } else if dry {
+                println!("Would forget backup record {id}.");
             } else {
-                println!("{} {} backup(s), {}.", if dry_run { "Would prune" } else { "Pruned" }, r.pruned.len(), bytes(r.freed_bytes));
-                for (id, e) in &r.failed {
-                    println!("✗ {}: {}", id, e);
-                }
+                println!("Forgot backup record {id}.");
             }
             Ok(())
         }
         BackupsCmd::Restore { id, to, yes } => {
-            // An unknown id fails before asking for --yes.
-            if !backup::list()?.iter().any(|b| b.id == id) {
-                return Err(CliError::new("not_found", 3, format!("no backup `{}`", id)).hint("ids come from `poo backups`"));
+            let (record, warnings) = backup::find(&id)?;
+            if !out.json || record.is_none() {
+                backup::print_warnings(&warnings);
             }
+            let record = record.ok_or_else(|| backup_not_found(&id))?;
             if !yes && !is_tty(0) {
                 return Err(CliError::new("needs_approval", 5, "restoring writes files into the original folder (or --to)").hint("pass --yes"));
             }
-            let (msg, n) = backup::restore(&id, to.as_deref())?;
+            let (msg, n) = backup::restore_record(&record, to.as_deref()).inspect_err(|_| {
+                if out.json {
+                    backup::print_warnings(&warnings);
+                }
+            })?;
             if out.json {
-                emit(out, &json!({"ok": true, "message": msg, "files": n}));
+                emit(out, &json!({"ok": true, "message": msg, "files": n, "warnings": warnings}));
             } else {
                 println!("{}", msg);
             }
@@ -2601,11 +2626,7 @@ fn backups_cmd(ctx: &Ctx, out: &Out, cmd: BackupsCmd) -> R {
             let _lock = backup::lock_mutation(false)
                 .map_err(|busy| CliError::new("busy", 9, busy.message()))?;
             let r = backup::enforce(&ctx.cfg.backup)?;
-            if out.json {
-                emit(out, &serde_json::to_value(&r).unwrap_or_default());
-            } else {
-                println!("Pruned {} backup(s), {}.", r.pruned.len(), bytes(r.freed_bytes));
-            }
+            print_backup_prune(out, &r);
             Ok(())
         }
         BackupsCmd::Path => {
@@ -2613,6 +2634,36 @@ fn backups_cmd(ctx: &Ctx, out: &Out, cmd: BackupsCmd) -> R {
             Ok(())
         }
     }
+}
+
+fn print_backup_prune(out: &Out, result: &poo::backup::PruneResult) {
+    if out.json {
+        emit(out, &serde_json::to_value(result).unwrap_or_default());
+        return;
+    }
+    let action = if result.dry_run { "Would prune" } else { "Pruned" };
+    println!("{action} {} backup(s), {}.", result.pruned.len(), bytes(result.freed_bytes));
+    for (id, error) in &result.failed {
+        println!("✗ {id}: {error}");
+    }
+}
+
+fn backup_not_found(id: &str) -> CliError {
+    CliError::new("not_found", 3, format!("no backup `{id}`")).hint("ids come from `poo backups`")
+}
+
+fn confirm_backup_change(out: &Out, yes: bool, message: &str, prompt: &str) -> Result<bool, CliError> {
+    if yes {
+        return Ok(true);
+    }
+    if !is_tty(0) || out.json {
+        return Err(CliError::new("needs_approval", 5, message).hint("pass --yes"));
+    }
+    let approved = confirm(prompt);
+    if !approved {
+        println!("Cancelled.");
+    }
+    Ok(approved)
 }
 
 fn select_rules(ctx: &Ctx, sel: &RuleSelect) -> Vec<String> {
