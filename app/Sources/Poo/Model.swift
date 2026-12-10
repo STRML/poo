@@ -381,6 +381,7 @@ struct CleanResult: Codable {
     var failed: Int
     var disk_free_after: UInt64
     var results: [CleanItemResult]
+    var notes: [String]?
     var snapshot_note: String?
     var cancelled: Bool?
     var disk_free_before: UInt64?
@@ -565,6 +566,7 @@ struct Backup: Codable, Identifiable, Hashable {
     var files: UInt64?
     var bytes: UInt64?
     var exists: Bool?
+    var unverified: Bool?
 
     var date: Date { Date(timeIntervalSince1970: TimeInterval(at)) }
     var title: String { label ?? source.map { URL(fileURLWithPath: $0).lastPathComponent } ?? id }
@@ -590,6 +592,7 @@ struct Backup: Codable, Identifiable, Hashable {
 
 struct BackupList: Codable {
     var backups: [Backup]
+    var warnings: [String]?
     var total_bytes: UInt64?
     var dir: String?
     var budget_bytes: UInt64?

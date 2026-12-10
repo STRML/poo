@@ -171,7 +171,7 @@ pub fn report(since: i64, all: bool) -> Result<Report> {
     Ok(Report {
         since,
         items,
-        runs: runs.into_iter().filter(|run| all || run.status != "finished").collect(),
+        runs: runs.into_iter().filter(|run| all || run.status != "finished" || !run.snapshot.notes.is_empty()).collect(),
         summary,
         malformed_history_lines,
         history_read_error,
@@ -271,14 +271,18 @@ fn audit_row(mut row: Value, summary: &mut Summary) -> AuditedItem {
     for check in checks.iter().filter(|check| check.verdict != "ok") {
         *summary.counts.entry(check.verdict).or_default() += 1;
     }
-    if verdict == Some("ok") {
+    if verdict == Some("ok") && was_cleaned(&row) {
         *summary.counts.entry("ok").or_default() += 1;
     }
     AuditedItem { row, verdict, checks }
 }
 
+fn was_cleaned(row: &Value) -> bool {
+    matches!(row["status"].as_str(), None | Some("cleaned"))
+}
+
 fn check_item_and_backups(row: &mut Value) -> Vec<Check> {
-    let cleaned = matches!(row["status"].as_str(), None | Some("cleaned"));
+    let cleaned = was_cleaned(row);
     let evidence = &row["evidence"];
     let repo = evidence["repo"].as_str().map(Path::new);
     let rescue = evidence["rescue_branch"].as_str().or_else(|| {
@@ -474,7 +478,7 @@ fn rescue_state(repo: &Path, branch: &str, oid: &str) -> (&'static str, Option<&
     }
 }
 
-fn branch_tip(repo: &Path, name: &str) -> Lookup<String> {
+pub(crate) fn branch_tip(repo: &Path, name: &str) -> Lookup<String> {
     if !git::git_quiet_status(repo, &["check-ref-format", name], 5)
         .is_some_and(|(status, _)| status.success()) {
         return Lookup::Unknown;
@@ -574,12 +578,16 @@ impl Report {
             line(format!("  could not read history.jsonl: {error}"));
         }
         for item in &self.items {
-            let verdict = item.verdict.or(item.row["status"].as_str()).unwrap_or("unknown");
+            let status = item.row["status"].as_str().unwrap_or("cleaned");
+            let heading = match item.verdict {
+                Some(verdict) => format!("{status} ({verdict})"),
+                None => status.to_owned(),
+            };
             let path = tilde(Path::new(item.row["path"].as_str().unwrap_or_default()));
             let timing = item.row["rebuilt_after_hours"]
                 .as_i64()
                 .map_or_else(String::new, |hours| format!(" after {hours}h"));
-            write_path(&mut text, &format!("{verdict}{timing}"), &path);
+            write_path(&mut text, &format!("{heading}{timing}"), &path);
             for check in item.checks.iter().filter(|check| check.verdict != "ok") {
                 let note = check.note.map_or_else(String::new, |note| format!("  {note}"));
                 write_line(&mut text, &format!("  {}: {}{note}", check.check, check.verdict));
@@ -590,6 +598,9 @@ impl Report {
         }
         for run in &self.runs {
             write_line(&mut text, &format!("{}  {}", run.status, run.run));
+            for note in &run.snapshot.notes {
+                write_line(&mut text, &format!("  {note}"));
+            }
             for item in &run.snapshot.items {
                 if let Some(note) = item.history_error() {
                     write_path(&mut text, "  history-error", &tilde(Path::new(&item.path)));

@@ -389,6 +389,9 @@ pub fn agent_done(agent: &str, cwd: Option<String>, detached: bool) -> Result<()
     if let Some(message) = &res.snapshot_warning {
         log(&format!("{} {}: {}", agent, tilde(&wt), message));
     }
+    for note in &res.notes {
+        log(&format!("{} {}: {}", agent, tilde(&wt), note));
+    }
     for result in &res.results {
         if let Some(reason) = &result.reason {
             log(&format!("{} {}: {}", agent, tilde(Path::new(&result.path)), reason));

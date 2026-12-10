@@ -41,18 +41,21 @@ including successful ones. If the repository is missing or unreadable, the
 `rebuild` records that a cleaned path grew back.
 
 The row's `verdict` is its most severe check. The summary counts every
-non-`ok` check and counts each fully successful row once. A refused or
-failed clean keeps its original `status` and `reason`. When a row has
-no applicable checks, its array is empty and it has no `verdict`.
+non-`ok` check. The `ok` count includes one entry for each completed
+clean that passed every applicable check. Failed and refused cleans keep
+their original `status` and `reason` even when their backup checks pass.
+Rows without applicable checks have an empty array and omit `verdict`.
 
-Text shows the row verdict and path, followed by one labelled line for
+Text shows the clean status, check verdict, and path, followed by one labelled line for
 each check with a finding. It prints paths, notes, and reasons in full. If a
 heading and path exceed 80 terminal cells, the path goes on its own line.
 
 ```text
-LOST  ~/dev/worktrees/feature
+cleaned (LOST)  ~/dev/worktrees/feature
   head: LOST
   stash: backup-missing  recorded OID is absent from the stash list
+refused (ok)  ~/dev/worktrees/other
+  worktree HEAD or branch changed during cleanup
 ```
 
 A squash or rebase can land the same changes under a different commit ID.
@@ -82,14 +85,14 @@ refuses to stash. The snapshot adds the stash OID and recovery note before
 poo updates the backup index or appends to history. A rescue branch record
 includes the commit it was created at. Audit text prints recovery details
 for each item in the displayed runs. Older stash or rescue records without
-a verified commit remain unverifiable. Backup pruning keeps Git records
-when the repository cannot be accessed.
+a verified commit remain unverifiable.
 
 Scheduled, hook, command-line, MCP, and terminal UI cleans save their selected items in
 `runs/<timestamp>-<actor>.json` before deleting them. The run snapshot records
 each outcome and the free space before and after the run. The `run` field on a
-history row names its matching file. `backup.auto_prune_days` controls how
-long poo retains snapshots.
+history row names its matching file. Dry runs skip snapshots.
+`backup.auto_prune_days` controls snapshot retention. Poo keeps a snapshot
+past that age if it contains a recovery record missing from the backup index.
 
 Schedules and agent hooks require an initial snapshot before deleting.
 An `emergency` schedule can proceed with a `snapshot unwritable` warning
@@ -97,3 +100,21 @@ when free space is below its `when_free_below` threshold. Interactive CLI and
 terminal cleans can also proceed with that warning. Poo retries snapshot
 writes when it can associate the receipt with the run lock. If a clean stops
 abruptly, the last saved snapshot can still show pending outcomes.
+
+## Managing recovery records
+
+`poo backups list` and `poo backups restore <id>` use valid records and
+report malformed index lines. Text output prints warnings on stderr.
+Successful JSON and MCP responses include a `warnings` array.
+
+`poo backups prune` validates the entire index before deleting anything.
+If backup retention fails during a clean, the clean reports the error in
+its run notes. Prune keeps Git records when it cannot access the repository.
+It deletes a rescue branch only if its tip still matches the recorded
+commit. Audit and restore also accept descendants of that commit.
+
+To remove a record while keeping the backup itself, run
+`poo backups forget <id> --yes`. The MCP `backups` action `forget` previews
+the record by default. After the user approves the preview, pass
+`dry_run: false` and `approved_by_user: true`. Forget only rewrites the
+index and preserves other lines, including malformed ones.

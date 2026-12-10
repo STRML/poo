@@ -66,6 +66,36 @@ impl RunItem {
     }
 }
 
+impl Recovery {
+    fn is_indexed(&self, backups: &[crate::backup::Backup]) -> bool {
+        let worktree = &self.worktree;
+        if worktree.stash.is_none() && worktree.stash_message.is_none()
+            && worktree.rescue_branch.is_none() && worktree.rescue_oid.is_none()
+        {
+            return false;
+        }
+        let matching = |kind, oid: Option<&str>, name: Option<&str>| {
+            backups.iter().any(|backup| {
+                backup.kind == kind
+                    && backup.repo.as_deref() == Some(self.repo.as_str())
+                    && oid.is_none_or(|oid| backup.oid.as_deref() == Some(oid))
+                    && name.is_none_or(|name| backup.r#ref.as_deref() == Some(name))
+            })
+        };
+        let stash = match (&worktree.stash, &worktree.stash_message) {
+            (Some(oid), _) => matching("stash", Some(oid), None),
+            (None, Some(message)) => matching("stash", None, Some(message)),
+            (None, None) => true,
+        };
+        let branch = match (&worktree.rescue_branch, &worktree.rescue_oid) {
+            (Some(name), Some(oid)) => matching("branch", Some(oid), Some(name)),
+            (None, None) => true,
+            _ => false,
+        };
+        stash && branch
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Totals {
     cleaned: usize,
@@ -83,6 +113,8 @@ pub(crate) struct Snapshot {
     pub(crate) started_at: i64,
     free_before: u64,
     pub(crate) items: Vec<RunItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) notes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) finished_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -185,6 +217,7 @@ impl Recorder {
                         recovery: None,
                     })
                     .collect(),
+                    notes: vec![],
                 finished_at: None,
                 free_after: None,
                 totals: None,
@@ -236,8 +269,9 @@ impl Recorder {
         }
     }
 
-    pub(crate) fn finish(&mut self, free_after: u64, cancelled: bool) {
+    pub(crate) fn finish(&mut self, free_after: u64, cancelled: bool, notes: &[String]) {
         if let Some((_, run)) = &mut self.run {
+            run.notes = notes.to_vec();
             let mut totals = Totals::default();
             for item in &mut run.items {
                 if cancelled && item.outcome == Outcome::Pending {
@@ -313,6 +347,7 @@ fn prune(days: u32) {
     let Ok(entries) = fs::read_dir(directory()) else {
         return;
     };
+    let mut backups = None;
     for entry in entries.flatten() {
         if !entry.file_type().is_ok_and(|ty| ty.is_file()) {
             continue;
@@ -327,7 +362,16 @@ fn prune(days: u32) {
                 .and_then(|t| t.elapsed().ok())
                 .is_some_and(|age| age > age_limit)
         {
-            let _ = fs::remove_file(entry.path());
+            let path = entry.path();
+            let Ok(file) = fs::File::open(&path) else { continue };
+            let Ok(snapshot) = serde_json::from_reader::<_, Snapshot>(io::BufReader::new(file)) else { continue };
+            let keep = snapshot.items.iter().filter_map(|item| item.recovery.as_ref()).any(|recovery| {
+                let records = backups.get_or_insert_with(|| crate::backup::read_available().unwrap_or_default().0);
+                !recovery.is_indexed(records)
+            });
+            if !keep {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 }
