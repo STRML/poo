@@ -2424,7 +2424,7 @@ fn brew_signature() -> String {
 // Scan index and incremental rescans
 // ---------------------------------------------------------------------------
 
-const INDEX_VERSION: u32 = 5;
+const INDEX_VERSION: u32 = 6;
 /// Slow providers (Docker, Homebrew, app leftovers, runtimes) are reused this long.
 const SLOW_TTL: i64 = 15 * 60;
 /// A full walk at least this often catches anything the journal cannot tell.
@@ -2622,6 +2622,49 @@ pub fn nearest_known(p: &Path, known: &HashSet<PathBuf>) -> Option<PathBuf> {
     None
 }
 
+fn checkout_barrier_changed(path: &Path, idx: &Index) -> bool {
+    let marker = std::fs::symlink_metadata(path.join(".git")).ok();
+    let project = idx.projects.iter().find(|p| p.path == path);
+    match (project, marker) {
+        (Some(p), Some(marker)) => p.kind == "folder" || (p.kind == "repo") != marker.is_dir(),
+        (Some(p), None) => p.kind != "folder" && path.is_dir(),
+        (None, Some(_)) => idx.projects.iter().any(|p| p.path.starts_with(path))
+            || idx.raws.iter().any(|r| !r.is_virtual && (r.path.starts_with(path) || path.starts_with(&r.path))),
+        (None, None) => false,
+    }
+}
+
+fn folder_hint_match_changed(raw: &Raw, changed: &HashSet<PathBuf>, artifacts: &ArtifactWalk<'_>, check_ignored: bool) -> bool {
+    let Some(parent) = raw.path.parent() else { return false };
+    if raw.origin != "walk" || !(changed.contains(&raw.path) || changed.contains(parent)) {
+        return false;
+    }
+    if !std::fs::symlink_metadata(&raw.path).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    if raw.rule != "hint.folder" && std::fs::symlink_metadata(raw.path.join(hints::FOLDER_HINT)).is_err() {
+        return false;
+    }
+    let children = names(&read_entries_lite(&raw.path));
+    if children.iter().any(|n| n == ".git") {
+        return true;
+    }
+    let siblings = names(&read_entries_lite(parent));
+    let name = raw.path.file_name().unwrap_or_default().to_string_lossy();
+    let ignored = check_ignored && artifacts.rules.iter().any(|r| r.ignored && r.matches_artifact(&name, &raw.path, &siblings, &children))
+        && raw.project.as_deref().is_some_and(|p| git::ignored_dirs(p).contains(&raw.path));
+    artifacts.matching_rule(&name, &raw.path, &siblings, &children, ignored).map(|r| r.id.as_str()) != Some(&raw.rule)
+}
+
+fn dropped_discovery_barrier<'a>(previous: &'a [(PathBuf, String, String)], raws: &[Raw]) -> Option<&'a Path> {
+    let current: HashSet<_> = raws.iter().filter(|r| !r.is_virtual)
+        .map(|r| (r.path.as_path(), r.rule.as_str(), r.origin.as_str())).collect();
+    previous.iter().find(|(path, rule, origin)| {
+        !current.contains(&(path.as_path(), rule.as_str(), origin.as_str()))
+            && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+    }).map(|(p, _, _)| p.as_path())
+}
+
 /// Rescans using the index and the FSEvents journal. None when a full scan is needed.
 pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Option<Report> {
     let started = Instant::now();
@@ -2676,6 +2719,15 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
         cb(&Progress { phase: "updating".into(), detail: format!("{} changed folders", changed.len()), files: 0, bytes: 0, items: idx.raws.len(), elapsed_ms: started.elapsed().as_millis() as u64 });
     }
 
+    let changed_set: HashSet<PathBuf> = changed.iter().flat_map(|c| path_forms(c)).collect();
+    let checkout_barrier = changes.checkout_markers.iter().filter(|p| !p.starts_with(&state))
+        .filter_map(|p| p.parent())
+        .flat_map(path_forms)
+        .find(|p| checkout_barrier_changed(p, &idx));
+    let ignored_rule = rule_with_provider(cat, "git-ignored").into_iter().next();
+    let hint_barrier = idx.raws.iter().find(|r| folder_hint_match_changed(r, &changed_set, &artifacts, ignored_rule.is_some())).map(|r| r.path.clone());
+    let previous_items: Vec<_> = idx.raws.iter().filter(|r| !r.is_virtual)
+        .map(|r| (r.path.clone(), r.rule.clone(), r.origin.clone())).collect();
     let ctx = SizeCtx::recording(idx.dirs.iter().cloned().collect());
     let old_dirs = idx.dirs;
     let mut raws = idx.raws;
@@ -2701,7 +2753,6 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     let mut projects = idx.projects;
     // Gone items drop out. A removed folder shows up as a change in one of its ancestors,
     // so only items below a changed folder need a look.
-    let changed_set: HashSet<PathBuf> = changed.iter().flat_map(|c| path_forms(c)).collect();
     let maybe_gone: Vec<bool> = raws
         .par_iter()
         .map(|r| !r.is_virtual && r.path.ancestors().any(|a| changed_set.contains(a)) && std::fs::symlink_metadata(&r.path).is_err())
@@ -2773,7 +2824,7 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     let walker = Walker {
         cat,
         artifacts: &artifacts,
-        ignored_rule: rule_with_provider(cat, "git-ignored").into_iter().next(),
+        ignored_rule,
         ctx: &ctx,
         exclude,
         exclude_globs: walk_exclude_globs(cfg),
@@ -2961,6 +3012,12 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     // Worktrees that are gone.
     raws.retain(|r| r.origin != "worktree" || r.path.exists());
     projects.retain(|p| p.path.exists());
+
+    // Discovery used the old item paths as exclusions. A changed barrier can invalidate any
+    // of the shallow walk, enclosing project context, or sizes, so discard this replay.
+    if let Some(path) = checkout_barrier.as_deref().or(hint_barrier.as_deref()).or_else(|| dropped_discovery_barrier(&previous_items, &raws)) {
+        return full_walk_because(&started, format!("discovery barrier changed at {}", path.display()));
+    }
 
     trace(&started, "worktrees");
     warnings.extend(access_warnings(cat));

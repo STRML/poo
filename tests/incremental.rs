@@ -338,6 +338,135 @@ fn incremental_registry_removal_reveals_descendants() {
     }
 }
 
+fn project_kind<'a>(report: &'a Value, path: &Path) -> Option<&'a str> {
+    report["projects"].as_array().unwrap().iter()
+        .find(|p| p["path"] == json!(path))
+        .and_then(|p| p["kind"].as_str())
+}
+
+fn assert_checkout_transition(env: &Env, output: &Path, modules: &Path, checkout: bool) {
+    settle();
+    env.scan(false);
+    let updated = env.report();
+    env.scan(true);
+    let full = env.report();
+    assert_eq!(project_kind(&full, output), checkout.then_some("repo"));
+    assert_eq!(project_kind(&updated, output), project_kind(&full, output));
+    assert_eq!(item(&full, output).is_none(), checkout);
+    assert_eq!(item(&full, modules).is_some(), checkout);
+    assert_eq!(item(&updated, output), item(&full, output));
+    assert_eq!(item(&updated, modules), item(&full, modules));
+}
+
+#[test]
+fn incremental_registered_folder_becomes_checkout() {
+    let env = Env::hint_fixture("registered-becomes-checkout", true);
+    let output = env.root().join("registered");
+    let modules = node_modules(&output);
+    env.register(&output);
+    env.scan(true);
+    assert_eq!(item(&env.report(), &output).unwrap()["rule"], "hint.declared");
+
+    fs::create_dir(output.join(".git")).unwrap();
+    assert_checkout_transition(&env, &output, &modules, true);
+}
+
+#[test]
+fn incremental_checkout_becomes_registered_folder_again() {
+    let env = Env::hint_fixture("checkout-becomes-registered", false);
+    let output = env.root().join("registered");
+    let modules = node_modules(&output);
+    env.register(&output);
+    fs::create_dir(output.join(".git")).unwrap();
+    env.scan(true);
+    assert_eq!(project_kind(&env.report(), &output), Some("repo"));
+
+    fs::remove_dir(output.join(".git")).unwrap();
+    assert_checkout_transition(&env, &output, &modules, false);
+}
+
+#[test]
+fn incremental_folder_hint_becomes_checkout() {
+    let env = Env::hint_fixture("folder-hint-becomes-checkout", false);
+    let output = env.root().join("hinted");
+    let modules = node_modules(&output.join("app"));
+    fs::write(output.join(".poo.json"), "{}").unwrap();
+    env.scan(true);
+    assert_eq!(item(&env.report(), &output).unwrap()["rule"], "hint.folder");
+
+    fs::create_dir(output.join(".git")).unwrap();
+    assert_checkout_transition(&env, &output, &modules, true);
+}
+
+#[test]
+fn incremental_folder_hint_stops_matching_when_package_marker_appears() {
+    let env = Env::hint_fixture("folder-hint-loses-match", true);
+    let output = env.root().join("hinted");
+    let modules = node_modules(&output.join("app"));
+    fs::write(output.join(".poo.json"), "{}").unwrap();
+    env.scan(true);
+    assert_eq!(item(&env.report(), &output).unwrap()["rule"], "hint.folder");
+    assert!(item(&env.report(), &modules).is_none());
+
+    fs::write(output.join("package.json"), "{}").unwrap();
+    settle();
+    env.scan(false);
+    let updated = env.report();
+    env.scan(true);
+    let full = env.report();
+    assert!(item(&full, &output).is_none());
+    assert_eq!(item(&full, &modules).unwrap()["rule"], "node.modules");
+    assert_eq!(item(&updated, &output), item(&full, &output));
+    assert_eq!(item(&updated, &modules), item(&full, &modules));
+}
+
+#[test]
+fn incremental_checkout_marker_reclassifies_the_hinted_items_parent() {
+    let env = Env::hint_fixture("checkout-above-folder-hint", true);
+    let project = env.root().join("project");
+    let output = project.join("hinted");
+    write_mb(&output.join("blob"), 1);
+    fs::write(output.join(".poo.json"), "{}").unwrap();
+    fs::write(project.join("package.json"), "{}").unwrap();
+    env.scan(true);
+    assert_eq!(project_kind(&env.report(), &project), Some("folder"));
+    assert_eq!(item(&env.report(), &output).unwrap()["rule"], "hint.folder");
+
+    fs::write(project.join(".git"), "gitdir: absent\n").unwrap();
+    settle();
+    env.scan(false);
+    let updated = env.report();
+    env.scan(true);
+    let full = env.report();
+    assert_eq!(project_kind(&full, &project), Some("orphan"));
+    assert_eq!(project_kind(&updated, &project), project_kind(&full, &project));
+    assert_eq!(item(&updated, &output), item(&full, &output));
+}
+
+#[test]
+fn incremental_dropped_checkout_output_reveals_descendants() {
+    let env = Env::hint_fixture("dropped-checkout-output", true);
+    let repo = env.root().join("repo");
+    init_repo(&repo);
+    let output = repo.join("declared");
+    write_mb(&output.join("blob"), 1);
+    fs::write(repo.join(".git/poo.json"), r#"{"outputs":["declared"]}"#).unwrap();
+    env.scan(true);
+    assert_eq!(item(&env.report(), &output).unwrap()["rule"], "hint.declared");
+
+    let modules = node_modules(&output.join("app"));
+    git(&repo, &["add", "declared/blob"]);
+    settle();
+    env.scan(false);
+    let updated = env.report();
+    env.scan(true);
+    let full = env.report();
+    assert!(item(&full, &output).is_none());
+    assert_eq!(item(&full, &modules).unwrap()["rule"], "node.modules");
+    assert_eq!(item(&updated, &output), item(&full, &output));
+    assert_eq!(item(&updated, &modules), item(&full, &modules));
+}
+
 #[test]
 fn incremental_folder_hint_changes_match_a_full_scan() {
     for enabled in [false, true] {
