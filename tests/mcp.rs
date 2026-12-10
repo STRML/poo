@@ -239,8 +239,8 @@ fn enabling_hints_invalidates_cached_cli_and_mcp_answers() {
 }
 
 #[test]
-fn a_report_without_a_hints_setting_counts_as_hints_enabled() {
-    check_cached_hint_transition("legacy-hints", true, true);
+fn older_schema_report_is_rejected_even_when_hints_match() {
+    check_cached_hint_transition("legacy-hints", false, true);
 }
 
 fn check_cached_hint_transition(name: &str, before: bool, legacy: bool) {
@@ -301,7 +301,7 @@ fn check_cached_hint_transition(name: &str, before: bool, legacy: bool) {
             assert!(error.contains("run `poo scan` first"), "{args:?}: {error}");
         }
     };
-    let assert_scan = |s: &mut Session, hints_enabled| {
+    let assert_scan = |s: &mut Session, hints_enabled: bool| {
         assert!(cli(&["doctor"])["report_age_seconds"].is_i64());
         let nearby = explain(s, &registered);
         let deep = explain(s, &declared);
@@ -310,13 +310,11 @@ fn check_cached_hint_transition(name: &str, before: bool, legacy: bool) {
             .find(|i| i["path"] == json!(owned)).unwrap();
         assert_eq!(owned["rule"], "node.next", "{owned}");
         assert_eq!(owned["meta"]["hint"]["owner"], json!(repo), "{owned}");
-        if hints_enabled {
-            assert_eq!(nearby["in_report_as"]["rule"], "node.modules", "{nearby}");
-            assert_eq!(deep["in_report_as"]["rule"], "node.modules", "{deep}");
-        } else {
-            assert!(nearby["in_report_as"].is_null(), "{nearby}");
-            assert!(deep["in_report_as"].is_null(), "{deep}");
-        }
+        assert_eq!(nearby["in_report_as"]["rule"], "node.modules", "{nearby}");
+        assert_eq!(deep["in_report_as"]["rule"], "node.modules", "{deep}");
+        assert_ne!(nearby["in_report_as"]["report_only"], true, "{nearby}");
+        assert_eq!(deep["in_report_as"]["report_only"] == true, !hints_enabled, "{deep}");
+        assert_eq!(owned["report_only"] == true, !hints_enabled, "{owned}");
         let bytes = |answer: Value| answer["in_report_as"]["bytes"].as_u64().unwrap_or(0);
         assert_eq!(cli(&["buckets", "ls"])["sizes"]["deps"], bytes(nearby) + bytes(deep));
     };
@@ -327,8 +325,14 @@ fn check_cached_hint_transition(name: &str, before: bool, legacy: bool) {
     cli(&["scan", "--no-providers"]);
     if legacy {
         let mut report: Value = serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
-        assert_eq!(report.as_object_mut().unwrap().remove("hints_enabled"), Some(json!(true)));
+        report["schema"] = json!(2);
         std::fs::write(&report_path, report.to_string()).unwrap();
+        no_scan(&mut s);
+        cli(&["scan", "--no-providers"]);
+        let current: Value = serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
+        assert_ne!(current["schema"], 2);
+        assert_scan(&mut s, before);
+        return;
     }
     assert_scan(&mut s, before);
     set_hints(!before);

@@ -6,7 +6,7 @@ use poo::model::RuleKind;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -109,7 +109,7 @@ impl Env {
                 || (r.kind == RuleKind::Provider && r.id != "hint.declared")
         }).map(|r| r.id.as_str()).collect();
         fs::write(env.config(), format!(
-            "roots = [{:?}]\ndisabled_rules = {off:?}\n[scan]\nmin_item_bytes = 1\npr_lookup = false\n[hints]\nenabled = {enabled}\n[hooks]\nnotify = false\n",
+            "roots = [{:?}]\ndisabled_rules = {off:?}\n[scan]\nmin_item_bytes = 1\nhot_minutes = 0\npr_lookup = false\n[hints]\nenabled = {enabled}\n[hooks]\nnotify = false\n",
             env.root().to_string_lossy(),
         )).unwrap();
         env
@@ -162,7 +162,7 @@ fn registered_output_churn_stays_incremental() {
         write_mb(&output.join("blob"), 1);
         env.register(&output);
         env.scan(true);
-        assert_eq!(item(&env.report(), &output).is_some(), enabled);
+        assert_eq!(item(&env.report(), &output).unwrap()["report_only"] == true, !enabled);
 
         fs::remove_dir_all(&output).unwrap();
         settle();
@@ -172,7 +172,7 @@ fn registered_output_churn_stays_incremental() {
         write_mb(&output.join("blob"), 1);
         settle();
         assert_incremental(&env.scan(false));
-        assert_eq!(item(&env.report(), &output).is_some(), enabled);
+        assert_eq!(item(&env.report(), &output).unwrap()["report_only"] == true, !enabled);
     }
 }
 
@@ -186,28 +186,66 @@ fn new_registry_entry_rewalks_an_indexed_descendant() {
         assert!(item(&env.report(), &modules).is_some());
 
         env.register(&output);
-        let trace = env.scan(false);
-        assert!(trace.contains("full walk: hint now covers an indexed item under"), "{trace}");
+        env.scan(false);
         let report = env.report();
         assert!(item(&report, &modules).is_none());
-        assert_eq!(item(&report, &output).is_some(), enabled);
+        assert_eq!(item(&report, &output).unwrap()["report_only"] == true, !enabled);
         assert_incremental(&env.scan(false));
     }
 }
 
 #[test]
-fn incremental_new_folder_hint_hides_indexed_descendants() {
-    let env = Env::hint_fixture("indexed-folder-hint", false);
+fn incremental_registry_removal_reveals_descendants() {
+    for enabled in [false, true] {
+        let env = Env::hint_fixture(&format!("registry-removal-{enabled}"), enabled);
+        let output = env.root().join("registered");
+        let modules = node_modules(&output.join("project"));
+        env.register(&output);
+        env.scan(true);
+        assert!(item(&env.report(), &modules).is_none());
+
+        fs::remove_file(env.dir.join("poo/config/hints/registered.json")).unwrap();
+        env.scan(false);
+        let replayed = env.report();
+        env.scan(true);
+        assert!(item(&replayed, &output).is_none(), "{replayed}");
+        assert_eq!(item(&replayed, &modules).unwrap()["rule"], "node.modules");
+        assert_eq!(item(&replayed, &modules), item(&env.report(), &modules));
+    }
+}
+
+#[test]
+fn incremental_folder_hint_changes_match_a_full_scan() {
+    for enabled in [false, true] {
+        let env = Env::hint_fixture(&format!("indexed-folder-hint-{enabled}"), enabled);
+        check_incremental_folder_hint_changes(&env, enabled);
+    }
+}
+
+fn check_incremental_folder_hint_changes(env: &Env, enabled: bool) {
     let output = env.root().join("output");
     let modules = node_modules(&output.join("app"));
     env.scan(true);
     assert!(item(&env.report(), &modules).is_some());
 
-    fs::write(output.join(".poo.json"), "{}").unwrap();
+    let hint = output.join(".poo.json");
+    fs::write(&hint, "{}").unwrap();
     settle();
-    let trace = env.scan(false);
-    assert!(trace.contains("full walk: hint now covers an indexed item under"), "{trace}");
-    assert!(item(&env.report(), &modules).is_none());
+    env.scan(false);
+    let added = env.report();
+    env.scan(true);
+    assert!(item(&added, &modules).is_none(), "{added}");
+    assert_eq!(item(&added, &output).unwrap()["report_only"] == true, !enabled);
+    assert_eq!(item(&added, &output), item(&env.report(), &output));
+
+    fs::remove_file(hint).unwrap();
+    settle();
+    env.scan(false);
+    let removed = env.report();
+    env.scan(true);
+    assert!(item(&removed, &output).is_none(), "{removed}");
+    assert_eq!(item(&removed, &modules).unwrap()["rule"], "node.modules");
+    assert_eq!(item(&removed, &modules), item(&env.report(), &modules));
 }
 
 #[test]
@@ -228,7 +266,8 @@ fn incremental_walk_skips_changed_folders_inside_existing_hints() {
     assert_incremental(&env.scan(false));
     let report = env.report();
     assert!(item(&report, &visible).is_some());
-    assert!(item(&report, &hidden).is_none(), "replay entered a hidden hinted folder");
+    assert!(item(&report, &hidden).is_none(), "replay entered a hinted folder");
+    assert_eq!(item(&report, &output).unwrap()["report_only"], true);
 }
 
 #[test]
@@ -258,7 +297,8 @@ cost = "rebuild"
     assert_incremental(&env.scan(false));
     let report = env.report();
     assert_eq!(item(&report, &visible).unwrap()["rule"], "test.output");
-    assert!(item(&report, &hidden).is_none(), "shallow walk bypassed the disabled hint match");
+    assert_eq!(item(&report, &hidden).unwrap()["rule"], "hint.folder");
+    assert_eq!(item(&report, &hidden).unwrap()["report_only"], true);
 }
 
 fn init_repo(repo: &Path) {
@@ -272,7 +312,7 @@ fn add_worktree(repo: &Path, worktree: &Path) {
 }
 
 #[test]
-fn extra_worktree_walk_respects_hint_ancestors() {
+fn extra_worktree_walk_keeps_hints_on_discovery() {
     let env = Env::hint_fixture("extra-worktree-hint", false);
     let repo = env.root().join("repo");
     init_repo(&repo);
@@ -288,11 +328,11 @@ fn extra_worktree_walk_respects_hint_ancestors() {
     env.scan(true);
     let report = env.report();
     assert!(item(&report, &visible.join("node_modules")).is_some());
-    assert!(item(&report, &hidden.join("node_modules")).is_none(), "extra worktree walk entered hinted output");
+    assert_eq!(item(&report, &hidden.join("node_modules")).unwrap()["rule"], "node.modules");
 }
 
 #[test]
-fn incremental_path_candidates_skip_registered_cache_containers() {
+fn incremental_path_candidates_keep_registered_cache_containers_report_only() {
     let env = Env::hint_fixture("cache-candidates", false);
     let cache = env.dir.join("home/.cache/tool");
     let output = cache.join("registered");
@@ -307,7 +347,8 @@ fn incremental_path_candidates_skip_registered_cache_containers() {
     assert_incremental(&env.scan(false));
     let report = env.report();
     assert!(item(&report, &visible).is_some());
-    assert!(item(&report, &cache).is_none(), "generic cache would delete registered output");
+    assert_eq!(item(&report, &cache).unwrap()["report_only"], true);
+    assert_eq!(item(&report, &output).unwrap()["report_only"], true);
 }
 
 #[test]
@@ -345,6 +386,94 @@ fn hook_keeps_the_report_from_a_different_hints_setting() {
     let log = fs::read_to_string(env.dir.join("poo/state/hooks.log")).unwrap_or_default();
     assert!(!modules.exists(), "hook did not clean the fixture: {log}");
     assert!(fs::read(env.report_path()).unwrap() == old, "hook rewrote a report from the previous hints setting");
+}
+
+#[test]
+fn force_hook_keeps_declared_output_and_cleans_ordinary_output() {
+    let env = Env::hint_fixture("hook-declared-output", false);
+    let repo = env.root().join("repo");
+    let worktree = env.dir.join("home/worktree");
+    init_repo(&repo);
+    add_worktree(&repo, &worktree);
+    let declared = node_modules(&worktree.join("declared"));
+    let ordinary = node_modules(&worktree.join("ordinary"));
+    fs::write(repo.join(".git/worktrees/worktree/poo.json"), r#"{"outputs":["declared/node_modules"]}"#).unwrap();
+    env.poo(&["hook", "agent-done", "--agent", "claude", "--cwd", worktree.to_str().unwrap(), "--detached"]);
+    let log = fs::read_to_string(env.dir.join("poo/state/hooks.log")).unwrap_or_default();
+    assert!(!ordinary.exists(), "hook did not clean ordinary output: {log}");
+    assert!(declared.exists(), "hook deleted declared output: {log}");
+}
+
+#[test]
+fn tui_reloads_a_report_after_the_hints_setting_changes() {
+    let env = Env::hint_fixture("tui-hints-toggle", true);
+    let output = env.root().join("output");
+    write_mb(&output.join("blob"), 1);
+    fs::write(output.join(".poo.json"), "{}").unwrap();
+    env.scan(true);
+    assert!(item(&env.report(), &output).is_some());
+
+    let tty_log = env.dir.join("tui.log");
+    let cli = env.command();
+    let mut command = Command::new("/usr/bin/script");
+    for (key, value) in cli.get_envs() {
+        match value {
+            Some(value) => { command.env(key, value); }
+            None => { command.env_remove(key); }
+        }
+    }
+    let mut tui = command.args(["-Fq", tty_log.to_str().unwrap(), env!("CARGO_BIN_EXE_poo"), "ui"])
+        .env("TERM", "xterm-256color")
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().unwrap();
+    let mut send = |keys| tui.stdin.as_mut().unwrap().write_all(keys);
+    let wait_until = |ready: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !ready() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        ready()
+    };
+    let opened = wait_until(&|| fs::read_to_string(&tty_log).is_ok_and(|s| s.contains("\u{1b}[?1049h")));
+    let config = fs::read_to_string(env.config()).unwrap().replace("enabled = true", "enabled = false");
+    fs::write(env.config(), config).unwrap();
+    let reloaded = opened && send(b"r").is_ok() && wait_until(&|| env.report()["hints_enabled"] == false);
+    let _ = send(b"q");
+    let start = Instant::now();
+    while tui.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = tui.kill();
+    let _ = tui.wait();
+    assert!(opened, "TUI did not start: {:?}", fs::read_to_string(tty_log));
+    assert!(reloaded, "TUI reused the old report");
+    assert_eq!(item(&env.report(), &output).unwrap()["report_only"], true);
+}
+
+#[test]
+fn hints_off_worktree_status_done_does_not_shorten_waits() {
+    let env = Env::hint_fixture("checkout-done", false);
+    let repo = env.root().join("repo");
+    let worktree = env.root().join("worktree");
+    init_repo(&repo);
+    add_worktree(&repo, &worktree);
+    let modules = node_modules(&worktree);
+    env.scan(true);
+    let before = env.report();
+    let checkout = repo.join(".git/worktrees/worktree/poo.json");
+    fs::write(&checkout, r#"{"status":"done","outputs":["declared"]}"#).unwrap();
+    env.scan(true);
+    let after = env.report();
+    assert_eq!(item(&after, &modules).unwrap()["tier"], item(&before, &modules).unwrap()["tier"]);
+    let explained = env.poo(&["rules", "explain", worktree.to_str().unwrap(), "--json"]).0;
+    assert!(explained["hints"]["checkout"]["status"].is_null());
+    assert_eq!(explained["hints"]["checkout"]["outputs"][0]["path"], json!(worktree.join("declared")));
+
+    // With the same hint, the checkout's ordinary landed wait only changes when hints are on.
+    let config = fs::read_to_string(env.config()).unwrap().replace("enabled = false", "enabled = true");
+    fs::write(env.config(), config).unwrap();
+    env.scan(true);
+    assert_eq!(item(&env.report(), &modules).unwrap()["tier"], "cold");
 }
 
 struct Watch {
@@ -412,7 +541,7 @@ fn watch_reloads_a_same_size_same_mtime_config() {
     watch.wait_for("report");
     let report = env.report();
     assert_eq!(report["hints_enabled"], false);
-    assert!(item(&report, &output).is_none());
+    assert_eq!(item(&report, &output).unwrap()["report_only"], true);
 }
 
 #[test]

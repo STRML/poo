@@ -1,196 +1,400 @@
-//! The CLI rechecks cached hints when hints are switched off.
+//! Hints-off discovery and cleanup through the CLI.
 #![cfg(unix)]
 
-use std::path::Path;
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn write(p: &Path, bytes: usize) {
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, vec![7u8; bytes]).unwrap();
+struct Fixture {
+    base: PathBuf,
+    home: PathBuf,
+    root: PathBuf,
+    config: PathBuf,
 }
 
-fn json(p: &Path, v: serde_json::Value) {
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, v.to_string()).unwrap();
-}
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let base = std::env::temp_dir().join(format!("poo-hints-{}-{name}", std::process::id()));
+        let home = base.join("home");
+        let root = home.join("dev");
+        let config = base.join("poo/config/config.toml");
+        for path in [&root, config.parent().unwrap(), &base.join("tmp")] {
+            fs::create_dir_all(path).unwrap();
+        }
+        let base = base.canonicalize().unwrap();
+        let fixture = Self {
+            home: base.join("home"),
+            root: base.join("home/dev"),
+            config: base.join("poo/config/config.toml"),
+            base,
+        };
+        fixture.configure(false, "");
+        fixture
+    }
 
-#[test]
-fn disabling_folder_hints_invalidates_a_cached_item_and_refuses_writes() {
-    let base = std::env::temp_dir().join(format!("poo-hints-toggle-{}", std::process::id()));
-    let home = base.join("home");
-    let root = home.join("dev");
-    let hinted = root.join("custom-output");
-    let unhinted = root.join("new-output");
-    let config = base.join("poo/config/config.toml");
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-    std::fs::create_dir_all(base.join("tmp")).unwrap();
-    write(&hinted.join("blob"), 300_000);
-    json(
-        &hinted.join(".poo.json"),
-        serde_json::json!({"kind": "custom-output"}),
-    );
-    write(&unhinted.join("blob"), 300_000);
+    fn configure(&self, enabled: bool, scan: &str) {
+        // Run the Git providers and hint discovery, with only the fixture's path rule.
+        let rules = self.cli(&["rules", "ls"]);
+        let off: Vec<_> = rules["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["kind"] == "path" && r["id"] != "system.xdg-cache")
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        fs::write(
+            &self.config,
+            format!(
+                "roots = [\"~/dev\"]\ndisabled_rules = {off:?}\n[scan]\nmin_item_bytes = 1\nhot_minutes = 0\npr_lookup = false\n{scan}\n[hints]\nenabled = {enabled}\n"
+            ),
+        )
+        .unwrap();
+    }
 
-    let poo = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_poo"))
-            .args(args)
-            .env("HOME", &home)
-            .env("POO_HOME", base.join("poo"))
-            .env("TMPDIR", base.join("tmp"))
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_poo"));
+        cmd.env("HOME", &self.home)
+            .env("POO_HOME", self.base.join("poo"))
+            .env("TMPDIR", self.base.join("tmp"))
             .env("POO_AGENT", "0")
             .env("POO_NO_UPDATE_CHECK", "1")
             .env("POO_NO_TELEMETRY", "1")
-            .env("POO_ISOLATED", "1")
-            .env("POO_CLEAN_ONLY_UNDER", &home)
-            .output()
-            .unwrap()
-    };
-    let ok = |args: &[&str]| -> serde_json::Value {
-        let out = poo(args);
+            .env("POO_CLEAN_ONLY_UNDER", &self.home)
+            .env_remove("POO_ISOLATED");
+        cmd
+    }
+
+    fn cli(&self, args: &[&str]) -> Value {
+        let out = self.command().args(args).arg("--json").output().unwrap();
         assert!(
             out.status.success(),
             "{args:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         serde_json::from_slice(&out.stdout).unwrap()
-    };
-    let scan = || {
-        ok(&["scan", "--root", root.to_str().unwrap(), "--json"]);
-        ok(&["ls", "-n", "0", "--json"])
-    };
-    let base_config = "roots = [\"~/dev\"]\n[scan]\nmin_item_bytes = 1\n";
-    std::fs::write(&config, base_config).unwrap();
-    let enabled = scan();
-    let item = enabled["items"]
+    }
+
+    fn scan(&self) -> Value {
+        self.cli(&["scan", "--no-providers"]);
+        self.cli(&["ls", "-n", "0"])
+    }
+
+    fn register(&self, hints: Value) {
+        write_json(
+            &self.config.parent().unwrap().join("hints/test.json"),
+            hints,
+        );
+    }
+
+    fn checkout(&self, hint: Value) -> PathBuf {
+        let repo = self.root.join("repo");
+        fs::create_dir(&repo).unwrap();
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        write_json(&repo.join(".git/poo.json"), hint);
+        repo
+    }
+
+    fn assert_report_only(&self, report: &Value, path: &Path, rule: &str) {
+        let i = at(report, path).unwrap_or_else(|| panic!("missing {}: {report}", path.display()));
+        assert_eq!(i["rule"], rule, "{i}");
+        assert_eq!(i["report_only"], true, "{i}");
+        assert!(i["bytes"].as_u64().unwrap() > 0, "{i}");
+        assert!(
+            i["recommend"].as_str().unwrap().contains("hints.enabled"),
+            "{i}"
+        );
+        let plan = self.cli(&["plan", "deep", "--dangerously-include-protected"]);
+        assert!(at(&plan, path).is_none(), "{plan}");
+        let clean = self
+            .command()
+            .args([
+                "clean",
+                i["id"].as_str().unwrap(),
+                "--dry-run",
+                "--dangerously-include-protected",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(clean.status.code(), Some(2), "{clean:?}");
+        let clean: Value = serde_json::from_slice(&clean.stderr).unwrap();
+        assert_eq!(clean["error"]["kind"], "report_only", "{clean}");
+        assert!(
+            clean["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("hints.enabled"),
+            "{clean}"
+        );
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.base);
+    }
+}
+
+fn write_json(path: &Path, value: Value) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, value.to_string()).unwrap();
+}
+
+fn output(path: &Path) {
+    fs::create_dir_all(path).unwrap();
+    fs::write(path.join("blob"), vec![7u8; 300_000]).unwrap();
+}
+
+fn modules(parent: &Path) -> PathBuf {
+    let path = parent.join("node_modules");
+    output(&path);
+    write_json(&parent.join("package.json"), json!({}));
+    path
+}
+
+fn at<'a>(report: &'a Value, path: &Path) -> Option<&'a Value> {
+    report["items"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|i| i["rule"] == "hint.folder")
-        .expect("folder hint is on by default");
-    assert!(item["path"]
-        .as_str()
-        .unwrap()
-        .ends_with("/dev/custom-output"));
-    let id = item["id"].as_str().unwrap();
+        .find(|i| i["path"] == json!(path))
+}
 
-    std::fs::write(
-        &config,
-        format!("{base_config}\n[hints]\nenabled = false\n"),
+#[test]
+fn kept_folder_hint_is_listed_without_exposing_nested_artifacts() {
+    let f = Fixture::new("folder");
+    let hinted = f.root.join("output");
+    let nested = modules(&hinted.join("app"));
+    write_json(&hinted.join(".poo.json"), json!({"keep": true}));
+    let report = f.scan();
+    f.assert_report_only(&report, &hinted, "hint.folder");
+    assert!(at(&report, &nested).is_none(), "{report}");
+    assert!(f.cli(&["plan", "deep"])["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn registered_modules_in_walk_reach_use_the_ordinary_tier() {
+    let f = Fixture::new("ordinary-registry");
+    let path = modules(&f.root.join("app"));
+    let fallback = f.root.join("extra/node_modules");
+    output(&fallback);
+    let ordinary = f.scan();
+    let expected = at(&ordinary, &path).unwrap();
+    f.register(json!([
+        {"path": path, "expires": "2020-01-01", "idle_hours": 0},
+        {"path": fallback}
+    ]));
+    let report = f.scan();
+    let item = at(&report, &path).unwrap_or_else(|| panic!("missing ordinary modules: {report}"));
+    assert_eq!(item["rule"], "node.modules");
+    assert_eq!(item["tier"], expected["tier"], "{item}");
+    assert!(item["report_only"].is_null(), "{item}");
+    assert!(at(&f.cli(&["plan", "deep"]), &path).is_some());
+    f.assert_report_only(&report, &fallback, "hint.declared");
+}
+
+#[test]
+fn declared_modules_below_max_depth_are_report_only() {
+    let f = Fixture::new("deep-output");
+    f.configure(false, "max_depth = 1");
+    let repo = f.checkout(json!({"outputs": ["packages/deep/node_modules"]}));
+    let path = modules(&repo.join("packages/deep"));
+    f.assert_report_only(&f.scan(), &path, "node.modules");
+}
+
+#[test]
+fn registered_modules_outside_walk_reach_are_report_only() {
+    let f = Fixture::new("registry-boundaries");
+    f.configure(false, "max_depth = 2\nexclude = [\"~/dev/excluded\"]");
+    let paths = [
+        modules(&f.home.join("outside")),
+        modules(&f.home.join("Library/dev")),
+        modules(&f.root.join("excluded/child")),
+        modules(&f.root.join("past/max/depth")),
+    ];
+    f.register(json!(paths
+        .iter()
+        .map(|path| json!({"path": path}))
+        .collect::<Vec<_>>()));
+    let report = f.scan();
+    for path in paths {
+        f.assert_report_only(&report, &path, "node.modules");
+    }
+}
+
+#[test]
+fn registered_each_child_is_report_only() {
+    let f = Fixture::new("each-child");
+    let child = f.home.join(".cache/fixture");
+    output(&child);
+    f.register(json!({"path": child}));
+    f.assert_report_only(&f.scan(), &child, "hint.declared");
+}
+
+#[test]
+fn each_containers_with_hint_only_children_are_report_only() {
+    let f = Fixture::new("containers");
+    let folder_cache = f.home.join(".cache/folder-cache");
+    let registry_cache = f.home.join(".cache/registry-cache");
+    let folder = folder_cache.join("output");
+    let registered = registry_cache.join("output");
+    for cache in [&folder_cache, &registry_cache] {
+        output(cache);
+    }
+    for child in [&folder, &registered] {
+        output(child);
+    }
+    write_json(&folder.join(".poo.json"), json!({}));
+    f.register(json!({"path": registered}));
+    let report = f.scan();
+    for (cache, child, rule) in [
+        (&folder_cache, &folder, "hint.folder"),
+        (&registry_cache, &registered, "hint.declared"),
+    ] {
+        f.assert_report_only(&report, cache, "system.xdg-cache");
+        f.assert_report_only(&report, child, rule);
+    }
+}
+
+#[test]
+fn declaration_replacing_git_ignored_output_is_report_only() {
+    let f = Fixture::new("ignored-output");
+    let repo = f.checkout(json!({}));
+    let path = repo.join("custom-output");
+    output(&path);
+    fs::write(repo.join(".gitignore"), "custom-output/\n").unwrap();
+    // Lower the built-in threshold so the fixture can exercise the ignored provider.
+    let mods = f.config.parent().unwrap().join("mods");
+    fs::create_dir_all(&mods).unwrap();
+    fs::write(
+        mods.join("ignored.toml"),
+        "[[rule]]\nid = \"git.ignored\"\nparams.min_bytes = 1\n",
     )
     .unwrap();
-    let out = poo(&[
-        "clean",
-        id,
-        "--dry-run",
-        "--dangerously-include-protected",
-        "--json",
-    ]);
-    assert_eq!(
-        out.status.code(),
-        Some(3),
-        "the cached hint item must be gone: {}",
-        String::from_utf8_lossy(&out.stderr)
+    assert_eq!(at(&f.scan(), &path).unwrap()["rule"], "git.ignored");
+    write_json(
+        &repo.join(".git/poo.json"),
+        json!({"outputs": ["custom-output"]}),
     );
-    assert!(hinted.is_dir());
-    assert!(scan()["items"].as_array().unwrap().is_empty());
-
-    let out = poo(&[
-        "hint",
-        unhinted.to_str().unwrap(),
-        "--kind",
-        "output",
-        "--text",
-    ]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("hints.enabled"));
-    assert!(!unhinted.join(".poo.json").exists());
-
-    std::fs::write(&config, format!("{base_config}\n[hints]\nenabled = true\n")).unwrap();
-    assert_eq!(scan()["items"][0]["id"], id);
-    std::fs::remove_dir_all(base).unwrap();
+    f.assert_report_only(&f.scan(), &path, "hint.declared");
 }
 
 #[test]
-fn disabling_folder_hints_keeps_nested_artifacts_hidden() {
-    check_nested_artifacts(false);
+fn declared_output_with_an_independent_rule_is_report_only() {
+    let f = Fixture::new("independent-output");
+    let repo = f.checkout(json!({"outputs": [{"path": "node_modules", "cost": "data"}]}));
+    let path = modules(&repo);
+    let report = f.scan();
+    f.assert_report_only(&report, &path, "node.modules");
+    assert_eq!(at(&report, &path).unwrap()["cost"], "data");
 }
 
 #[test]
-fn disabling_registry_hints_keeps_nested_artifacts_hidden() {
-    check_nested_artifacts(true);
-}
-
-fn check_nested_artifacts(registered: bool) {
-    let base = std::env::temp_dir().join(format!(
-        "poo-hints-nested-{}-{registered}",
-        std::process::id()
-    ));
-    let home = base.join("home");
-    let config_dir = base.join("poo/config");
-    let hinted = home.join("dev/output");
-    let nested = hinted.join("app/node_modules");
-    let cache = home.join(".cache/tool");
-    let hinted_cache = cache.join("output");
-    let nested_cache = hinted_cache.join("app/node_modules");
-    let sibling = home.join("dev/sibling/node_modules");
-    for artifact in [&nested, &nested_cache, &sibling] {
-        write(&artifact.join("blob"), 300_000);
-        json(&artifact.parent().unwrap().join("package.json"), serde_json::json!({}));
+fn hints_off_preserves_a_verified_xcode_workspace_link() {
+    let f = Fixture::new("xcode-workspace");
+    let project = f.root.join("real");
+    let workspace = project.join("Project.xcodeproj");
+    let owner = f.root.join("hint-owner");
+    for dir in [&workspace, &owner] {
+        fs::create_dir_all(dir).unwrap();
     }
-    write(&cache.join("log"), 300_000);
-    let hint = |path: &Path| serde_json::json!({"path": path, "keep": true, "cost": "data"});
-    if registered {
-        json(
-            &config_dir.join("hints/fixture.json"),
-            serde_json::json!([hint(&hinted), hint(&hinted_cache)]),
-        );
-    } else {
-        for path in [&hinted, &hinted_cache] {
-            json(&path.join(".poo.json"), hint(path));
+    let cache = f.root.join("custom-derived-data");
+    output(&cache);
+    for dir in ["Build", "Logs"] {
+        fs::create_dir(cache.join(dir)).unwrap();
+    }
+    plist::Value::Dictionary(
+        [(
+            "WorkspacePath",
+            plist::Value::String(workspace.to_str().unwrap().into()),
+        )]
+        .into_iter()
+        .collect(),
+    )
+    .to_file_xml(cache.join("info.plist"))
+    .unwrap();
+    write_json(&cache.join(".poo.json"), json!({"owner": owner}));
+    let report = f.scan();
+    let item = at(&report, &cache).unwrap();
+    assert_eq!(item["rule"], "xcode.custom-derived-data");
+    assert_eq!(item["project"], json!(project), "{item}");
+}
+
+#[test]
+fn hints_on_keeps_discovery_and_normal_cleanup_tiers() {
+    let f = Fixture::new("hints-on");
+    f.configure(true, "");
+    let repo = f.checkout(json!({"outputs": ["declared"]}));
+    let declared = repo.join("declared");
+    let folder = f.root.join("folder");
+    let registered = f.home.join(".cache/registered");
+    for path in [&declared, &folder, &registered] {
+        output(path);
+    }
+    write_json(&folder.join(".poo.json"), json!({}));
+    f.register(json!({"path": registered}));
+    let on = f.scan();
+    f.configure(false, "");
+    let off = f.scan();
+    for (path, rule) in [
+        (&declared, "hint.declared"),
+        (&folder, "hint.folder"),
+        (&registered, "hint.declared"),
+    ] {
+        let enabled = at(&on, path).unwrap();
+        let disabled =
+            at(&off, path).unwrap_or_else(|| panic!("missing {}: {off}", path.display()));
+        assert_eq!(enabled["rule"], rule, "{enabled}");
+        assert!(enabled["report_only"].is_null(), "{enabled}");
+        for key in ["id", "rule", "bytes"] {
+            assert_eq!(enabled[key], disabled[key], "{key}: {}", path.display());
         }
     }
-    std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::create_dir_all(base.join("tmp")).unwrap();
+}
 
-    let cli = |args: &[&str]| -> serde_json::Value {
-        let out = Command::new(env!("CARGO_BIN_EXE_poo"))
-            .args(args)
-            .arg("--json")
-            .env("HOME", &home)
-            .env("POO_HOME", base.join("poo"))
-            .env("TMPDIR", base.join("tmp"))
-            .env("POO_NO_UPDATE_CHECK", "1")
-            .env("POO_NO_TELEMETRY", "1")
-            .env_remove("POO_ISOLATED")
+#[test]
+fn cli_turns_off_hints_without_approval_then_requires_approval_to_reenable() {
+    let f = Fixture::new("approval");
+    f.configure(true, "");
+    let hinted = f.root.join("output");
+    output(&hinted);
+    write_json(&hinted.join(".poo.json"), json!({}));
+    let old = f.scan();
+    let id = at(&old, &hinted).unwrap()["id"].as_str().unwrap();
+    let set = |value| {
+        f.command()
+            .env("POO_AGENT", "claude")
+            .args(["config", "set", "hints.enabled", value, "--json"])
             .output()
-            .unwrap();
-        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        serde_json::from_slice(&out.stdout).unwrap()
+            .unwrap()
     };
-    let rules = cli(&["rules", "ls"]);
-    let path_rules: Vec<_> = rules["rules"].as_array().unwrap().iter()
-        .filter(|r| r["kind"] == "path" && r["id"] != "system.xdg-cache")
-        .map(|r| r["id"].as_str().unwrap()).collect();
-    for enabled in [true, false] {
-        std::fs::write(
-            config_dir.join("config.toml"),
-            format!("roots = [\"~/dev\"]\ndisabled_rules = {path_rules:?}\n[scan]\nmin_item_bytes = 1\n[hints]\nenabled = {enabled}\n"),
-        )
+    let disabled = set("false");
+    assert!(disabled.status.success(), "{disabled:?}");
+    let refused = set("true");
+    assert_eq!(refused.status.code(), Some(5), "{refused:?}");
+    assert_eq!(f.cli(&["config", "get", "hints.enabled"]), false);
+
+    let rebuilt = f.cli(&["ls", "-n", "0"]);
+    assert_eq!(at(&rebuilt, &hinted).unwrap()["id"], id);
+    f.assert_report_only(&rebuilt, &hinted, "hint.folder");
+    let out = f
+        .command()
+        .args(["hint", hinted.to_str().unwrap(), "--kind", "fixture"])
+        .output()
         .unwrap();
-        cli(&["scan", "--no-providers"]);
-        let report = cli(&["ls", "-n", "0"]);
-        let items = report["items"].as_array().unwrap();
-        let at = |path| items.iter().find(|i| i["path"] == serde_json::json!(path));
-        assert_eq!(at(&sibling).unwrap()["rule"], "node.modules");
-        for (container, child) in [(&hinted, &nested), (&hinted_cache, &nested_cache)] {
-            assert!(at(child).is_none(), "hints enabled={enabled}: {report}");
-            if enabled {
-                assert_eq!(at(container).unwrap()["cost"], "data");
-            } else {
-                assert!(at(container).is_none(), "{report}");
-            }
-        }
-        assert_eq!(at(&cache).is_some(), enabled, "hints enabled={enabled}: {report}");
-    }
-    std::fs::remove_dir_all(base).unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("hints.enabled"),
+        "{out:?}"
+    );
+    assert_eq!(fs::read_to_string(hinted.join(".poo.json")).unwrap(), "{}");
 }
