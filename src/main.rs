@@ -4,7 +4,7 @@ use poo::model::{ProjectPolicy, RiskLevel, Tier};
 use poo::ops::{self, BucketEdit, Ctx};
 use poo::plan::{Admission, Filter};
 use poo::render;
-use poo::scan::{Progress, ScanOptions};
+use poo::scan::{self, Progress, ScanOptions};
 use poo::util::{bytes, is_tty, plural, tilde};
 use serde_json::{json, Value};
 use std::io::Write;
@@ -1599,7 +1599,7 @@ fn real_main(cli: Cli) -> R {
         },
         Cmd::Buckets { cmd } => match cmd.unwrap_or(BucketsCmd::Ls) {
             BucketsCmd::Ls => {
-                let r = poo::scan::load_report();
+                let r = scan::load_current_report(&ctx.cfg);
                 if out.json {
                     emit(&out, &json!({"buckets": ctx.cat.buckets, "sizes": r.map(|r| r.buckets.iter().map(|b| (b.id.clone(), b.bytes)).collect::<std::collections::BTreeMap<_, _>>())}));
                 } else {
@@ -1624,7 +1624,7 @@ fn real_main(cli: Cli) -> R {
         },
         Cmd::Rules { cmd } => match cmd.unwrap_or(RulesCmd::Ls { bucket: None, tag: None, stack: None, hits: false }) {
             RulesCmd::Ls { bucket, tag, stack, hits } => {
-                let report = poo::scan::load_report();
+                let report = scan::load_current_report(&ctx.cfg);
                 let hit = |id: &str| report.as_ref().and_then(|r| r.rule_hits.get(id).copied());
                 let keep = |r: &&poo::catalog::Rule| {
                     bucket.as_ref().map_or(true, |b| &r.bucket == b)
@@ -1721,7 +1721,7 @@ fn real_main(cli: Cli) -> R {
                 change_config(&ctx, &out, cfg, yes, &format!("reset {}", id))?;
             }
             RulesCmd::Explain { path } => {
-                let r = poo::scan::load_report();
+                let r = scan::load_current_report(&ctx.cfg);
                 let v = ops::explain(&ctx, r.as_ref(), &path);
                 if out.json {
                     emit(&out, &v);
@@ -1884,7 +1884,7 @@ fn real_main(cli: Cli) -> R {
             }
         }
         Cmd::History { limit, rebuilt: true, .. } => {
-            let r = poo::scan::load_report().ok_or_else(|| CliError::new("not_found", 3, "no report yet").hint("run `poo scan` first"))?;
+            let r = scan::load_current_report(&ctx.cfg).ok_or_else(|| CliError::new("not_found", 3, "no report yet").hint("run `poo scan` first"))?;
             let mut back = ops::rebuilt_after_clean(&r, 14);
             back.truncate(limit);
             if out.json {
@@ -2150,7 +2150,7 @@ fn real_main(cli: Cli) -> R {
                 "roots": roots, "roots_detected": detected,
                 "mods": ctx.cat.mods.len(), "rules": ctx.cat.rules.len(), "mod_errors": ctx.cat.errors,
                 "safety_errors": poo::safety::invalid(&ctx.cfg.safety, &ctx.cat),
-                "report_age_seconds": poo::scan::load_report().map(|r| poo::util::now() - r.scanned_at),
+                "report_age_seconds": scan::load_current_report(&ctx.cfg).map(|r| poo::util::now() - r.scanned_at),
                 "staging_leftovers": poo::delete::staging_leftovers(),
                 "tools": tools,
                 "integrations": st,
@@ -2164,6 +2164,9 @@ fn real_main(cli: Cli) -> R {
             }
         }
         Cmd::Hint { path, checkout, registry, owner, by, session, kind, rebuild, cost, pid, process, expires, idle_hours, keep_until, keep, task, status, pr, outputs, keep_paths } => {
+            if !ctx.cfg.hints.enabled {
+                return Err(CliError::new("usage", 2, "hints are disabled by hints.enabled"));
+            }
             let dir = path.unwrap_or_else(|| std::path::PathBuf::from("."));
             let mut w = poo::hints::Write { outputs, keep_paths, ..Default::default() };
             let mut set = |k: &str, v: Option<Value>| {
@@ -2332,7 +2335,7 @@ fn print_doctor(ctx: &Ctx, roots: &[std::path::PathBuf], detected: bool, integra
     }
 
     // Last scan.
-    match poo::scan::load_report() {
+    match scan::load_current_report(&ctx.cfg) {
         Some(r) => line(Some(true), format!("last scan {}", poo::util::age(r.scanned_at)), None),
         None => line(Some(false), "no scan yet".into(), Some("run `poo scan` (the first full scan takes a minute or two on a busy disk)".into())),
     }

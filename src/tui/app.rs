@@ -245,6 +245,13 @@ impl App {
     }
 
     pub fn set_report(&mut self, r: Report) {
+        if Some(self.ctx.cfg.hints.enabled) != r.hints_enabled {
+            let _ = self.ctx.reload();
+        }
+        if matches!(self.modal, Modal::Review(_)) && self.report.as_ref().is_some_and(|old| old.hints_enabled != r.hints_enabled) {
+            self.modal = Modal::None;
+            self.toast("Hints settings changed. Review the items again.");
+        }
         self.plans = self
             .ctx
             .cat

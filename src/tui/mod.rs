@@ -88,7 +88,7 @@ fn report_mtime() -> Option<SystemTime> {
 /// and asks the incremental engine for an update every so often or on request.
 fn spawn_refresher(tx: Sender<Msg>, rx: Receiver<Req>, busy: Arc<AtomicBool>, have_report: bool) {
     std::thread::spawn(move || {
-        let Ok(ctx) = Ctx::load() else { return };
+        let Ok(mut ctx) = Ctx::load() else { return };
         let mut seen = report_mtime();
         let mut last_update = Instant::now();
         let mut pending: Option<Req> = if have_report { Some(Req::Refresh) } else { Some(Req::Rescan) };
@@ -98,7 +98,7 @@ fn spawn_refresher(tx: Sender<Msg>, rx: Receiver<Req>, busy: Arc<AtomicBool>, ha
                     let full = matches!(req, Req::Rescan);
                     let ptx = tx.clone();
                     let opts = ScanOptions { full, on_progress: Some(Box::new(move |p: &Progress| { let _ = ptx.send(Msg::Scan(p.clone(), full)); })), ..Default::default() };
-                    match ops::report(&ctx, full, opts) {
+                    match ctx.reload().and_then(|_| ops::report(&ctx, full, opts)) {
                         Ok(r) => {
                             seen = report_mtime();
                             if tx.send(Msg::Report(Box::new(r))).is_err() {
@@ -122,7 +122,8 @@ fn spawn_refresher(tx: Sender<Msg>, rx: Receiver<Req>, busy: Arc<AtomicBool>, ha
             let m = report_mtime();
             if m.is_some() && m != seen && !busy.load(Ordering::SeqCst) {
                 seen = m;
-                if let Some(r) = scan::load_report() {
+                let report = ctx.reload_if_config_changed().ok().and_then(|_| scan::load_current_report(&ctx.cfg));
+                if let Some(r) = report {
                     if tx.send(Msg::Report(Box::new(r))).is_err() {
                         return;
                     }
@@ -154,6 +155,7 @@ fn start_clean(app: &mut App, tx: &Sender<Msg>, busy: &Arc<AtomicBool>, items: V
         }
     };
     let opts = app.clean_options(mode, trash, dry);
+    let hints_enabled = app.report.as_ref().and_then(|r| r.hints_enabled);
     let total_bytes: u64 = items.iter().map(|i| i.total_bytes).sum();
     app.modal = Modal::Cleaning(Cleaning { total: items.len(), total_bytes, progress: None, started: Instant::now(), cancel_requested: false, dry });
     clean::CANCEL.store(false, Ordering::SeqCst);
@@ -166,6 +168,12 @@ fn start_clean(app: &mut App, tx: &Sender<Msg>, busy: &Arc<AtomicBool>, items: V
             busy.store(false, Ordering::SeqCst);
             return;
         };
+        if hints_enabled != Some(ctx.cfg.hints.enabled) {
+            busy.store(false, Ordering::SeqCst);
+            let _ = tx.send(Msg::CleanDone(Box::new(clean::not_started(&opts)), None));
+            let _ = tx.send(Msg::Error("Hints settings changed. Refresh the scan before cleaning.".into()));
+            return;
+        }
         let ptx = tx.clone();
         let cb = move |p: &CleanProgress| {
             let _ = ptx.send(Msg::Clean(p.clone()));
@@ -181,7 +189,7 @@ fn start_clean(app: &mut App, tx: &Sender<Msg>, busy: &Arc<AtomicBool>, items: V
         };
         let mut report = None;
         if !dry {
-            if let Some(mut r) = scan::load_report() {
+            if let Some(mut r) = scan::load_current_report(&ctx.cfg) {
                 ops::forget_cleaned(&ctx, &mut r, &res);
                 report = Some(Box::new(r));
             }
@@ -202,7 +210,7 @@ fn reveal(path: &str) {
 
 pub fn run(o: UiOptions) -> anyhow::Result<()> {
     let ctx = Ctx::load()?;
-    let cached = scan::load_report().filter(|r| r.version == crate::VERSION);
+    let cached = scan::load_current_report(&ctx.cfg);
     let have = cached.is_some();
     let mut app = App::new(ctx, cached, o.animate);
     let mut th = theme::Theme::detect();

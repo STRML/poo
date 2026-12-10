@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const SCHEMA: u32 = 2;
+pub const SCHEMA: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -538,6 +538,7 @@ pub struct Report {
     pub schema: u32,
     pub version: String,
     pub scanned_at: i64,
+    pub hints_enabled: Option<bool>,
     pub duration_ms: u64,
     pub disk: DiskInfo,
     pub roots: Vec<String>,

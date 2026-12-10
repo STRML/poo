@@ -36,7 +36,7 @@ fn fixture() -> Report {
         item("a6", ".next", "build", "Next.js", 900_000_000, "hot", 0, "site"),
     ];
     let mut r: serde_json::Value = json!({
-        "schema": SCHEMA, "version": crate::VERSION, "scanned_at": now - 40, "duration_ms": 900,
+        "schema": SCHEMA, "version": crate::VERSION, "scanned_at": now - 40, "duration_ms": 900, "hints_enabled": true,
         "disk": {"total": 994_000_000_000u64, "free": 61_000_000_000u64, "used": 933_000_000_000u64},
         "roots": ["/Users/me/dev"], "total_bytes": 62_500_000_000u64, "buckets": [], "plans": [], "projects": [
             {"path": "/Users/me/dev/engine", "name": "engine", "kind": "repo", "stacks": ["rust"], "last_activity": now - 21 * 86400, "artifact_bytes": 14_200_000_000u64, "item_count": 1, "policy": "auto", "status": "stale"},

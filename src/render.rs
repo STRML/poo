@@ -340,7 +340,7 @@ pub fn items(list: &[&Item], show_bucket: bool) {
             st.dim(&pad(&i.id, id_w)),
             st.bold(&rpad(&size, 9)),
             bar,
-            if i.report_only { st.dim(&pad("in its app", 11)) } else { st.tier(i.tier) },
+            if i.report_only { st.dim(&pad("report only", 11)) } else { st.tier(i.tier) },
             if show_used { format!("{}  ", st.dim(&rpad(&used, 9))) } else { String::new() },
             name,
             if grp_w > 4 { format!("  {}", st.dim(&fit(&grp, grp_w))) } else { String::new() }
@@ -370,7 +370,7 @@ pub fn item_detail(i: &Item, rule: Option<&crate::catalog::Rule>) {
     let nested = if i.total_bytes > i.bytes { format!("  ({} with nested items)", bytes(i.total_bytes)) } else { String::new() };
     kv(&st, "size", &format!("{}  {}{}", st.bold(&bytes(i.bytes)), st.dim(&format!("{} files", crate::tui::view::thousands(i.files))), st.dim(&nested)));
     if i.report_only {
-        kv(&st, "status", &st.dim("report only: poo shows it for context and never cleans it; manage it in its app"));
+        kv(&st, "status", &st.dim("report only"));
     } else {
         kv(&st, "status", &format!("{}{}", st.tier_w(i.tier, cells(i.tier.label()) + 2), st.dim(i.tier.describe())));
     }

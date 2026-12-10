@@ -1,7 +1,7 @@
 //! Operations shared by the CLI, MCP and the app (through the CLI's JSON).
 
 use crate::catalog::{self, Catalog};
-use crate::config::Config;
+use crate::config::{Config, ConfigFile};
 use crate::fsutil::{names, read_entries};
 use crate::model::*;
 use crate::plan::{self, Filter, PlanResult};
@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 pub struct Ctx {
     pub cfg: Config,
     pub cat: Catalog,
+    config_file: ConfigFile,
     /// `cfg.roots` on external volumes (`clean::safe_configured_roots`), for plans. A clean
     /// computes its own when it starts.
     pub allowed_roots: Vec<PathBuf>,
@@ -21,14 +22,28 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn load() -> Result<Ctx> {
-        let cfg = Config::load()?;
+        Self::from_config_file(ConfigFile::read()?)
+    }
+
+    fn from_config_file(config_file: ConfigFile) -> Result<Ctx> {
+        let cfg = config_file.parse()?;
         let cat = catalog::load(&cfg);
         let allowed_roots = crate::clean::safe_configured_roots(&cfg.roots);
-        Ok(Ctx { cfg, cat, allowed_roots })
+        Ok(Ctx { cfg, cat, config_file, allowed_roots })
     }
+
     pub fn reload(&mut self) -> Result<()> {
         *self = Ctx::load()?;
         Ok(())
+    }
+
+    pub(crate) fn reload_if_config_changed(&mut self) -> Result<bool> {
+        let config_file = ConfigFile::read()?;
+        if config_file == self.config_file {
+            return Ok(false);
+        }
+        *self = Self::from_config_file(config_file)?;
+        Ok(true)
     }
 }
 
@@ -36,14 +51,14 @@ impl Ctx {
 /// it from the file-change journal (only what changed is measured again). A full walk
 /// happens on `rescan`, when the journal cannot help, or when the report is too old.
 pub fn report(ctx: &Ctx, rescan: bool, opts: ScanOptions) -> Result<Report> {
-    let cached = if rescan { None } else { scan::load_report().filter(|r| r.version == crate::VERSION) };
+    let cached = if rescan { None } else { scan::load_current_report(&ctx.cfg) };
     if let Some(r) = &cached {
         if now() - r.scanned_at < ctx.cfg.scan.fresh_seconds as i64 {
             return Ok(cached.unwrap());
         }
     }
     // One scan at a time; one that finished while this waited serves.
-    let _lock = match scan::scan_turn(scan::reusable(&opts)) {
+    let _lock = match scan::scan_turn(scan::reusable(&opts).then_some(&ctx.cfg)) {
         scan::ScanTurn::Done(r) => return Ok(r),
         scan::ScanTurn::Go(lock) => lock,
     };
@@ -69,9 +84,8 @@ pub fn report(ctx: &Ctx, rescan: bool, opts: ScanOptions) -> Result<Report> {
 /// file-change journal, which only measures what changed; when the journal cannot help, the
 /// cached one still serves. Missing ids or an old cache fall back to `report`.
 pub fn report_for_ids(ctx: &Ctx, keys: &[String], opts: ScanOptions) -> Result<Report> {
-    let cached = scan::load_report().filter(|r| {
-        r.version == crate::VERSION
-            && now() - r.scanned_at < ctx.cfg.scan.cache_minutes as i64 * 60
+    let cached = scan::load_current_report(&ctx.cfg).filter(|r| {
+        now() - r.scanned_at < ctx.cfg.scan.cache_minutes as i64 * 60
             && keys.iter().all(|k| find_item(r, k).is_some())
     });
     match cached {
@@ -324,9 +338,11 @@ pub fn explain(ctx: &Ctx, r: Option<&Report>, raw: &str) -> Value {
     });
     // What hints say about it: its own or a registry entry, and its checkout's.
     let checkout = p.ancestors().find(|a| a.join(".git").exists());
+    let artifact_hint = crate::hints::artifact_hint(&p, &crate::hints::registry(), ctx.cfg.hints.enabled);
+    let checkout_hint = checkout.and_then(|p| crate::hints::checkout_hint(p, ctx.cfg.hints.enabled));
     let hints = json!({
-        "artifact": crate::hints::artifact_hint(&p, &crate::hints::registry()),
-        "checkout": checkout.and_then(crate::hints::checkout_hint),
+        "artifact": artifact_hint,
+        "checkout": checkout_hint,
         "checkout_path": checkout,
     });
     json!({

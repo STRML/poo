@@ -394,7 +394,7 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
         "catalog" => Ok(catalog(ctx, a)),
         "explain_path" => {
             let p = s(a, "path").ok_or_else(|| anyhow!("path is required"))?;
-            let r = crate::scan::load_report();
+            let r = crate::scan::load_current_report(&ctx.cfg);
             Ok(ops::explain(ctx, r.as_ref(), &p))
         }
         "configure" => {
@@ -685,8 +685,7 @@ fn error_json(msg: &str) -> Value {
 }
 
 pub fn serve() -> Result<()> {
-    // A broken config must not kill the server: report it on each call and retry the load.
-    let mut ctx: Option<Ctx> = Ctx::load().ok();
+    let mut ctx: Option<Ctx> = None;
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -721,13 +720,16 @@ pub fn serve() -> Result<()> {
             "tools/call" => {
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                if ctx.is_none() {
-                    ctx = Ctx::load().ok();
-                }
-                let res = match ctx.as_mut() {
-                    Some(c) => call(c, &name, &args),
-                    None => Ctx::load().map(|_| Value::Null).map_err(|e| anyhow!("{:#}", e)),
-                };
+                let res = (|| {
+                    let ctx = match &mut ctx {
+                        Some(ctx) => {
+                            ctx.reload_if_config_changed()?;
+                            ctx
+                        }
+                        slot @ None => slot.insert(Ctx::load()?),
+                    };
+                    call(ctx, &name, &args)
+                })();
                 let r = match res {
                     Ok(v) => {
                         // Compact JSON: the same data in fewer tokens. The setup brief is markdown.

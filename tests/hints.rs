@@ -88,7 +88,7 @@ fn hints_inform_but_never_decide_alone() {
     age(&admin("wt-stale"), 4);
     json(&admin("wt-redo"), serde_json::json!({"by": "claude", "status": "done"}));
     age(&admin("wt-redo"), 2);
-    json(&admin("wt-keep"), serde_json::json!({"by": "claude", "keep_paths": ["notes"]}));
+    json(&admin("wt-keep"), serde_json::json!({"by": "claude", "status": "keep", "keep_paths": ["notes"]}));
 
     // The registry: output where poo does not look, and output a live process uses.
     let scratch = home.join("scratch");
@@ -180,6 +180,40 @@ fn hints_inform_but_never_decide_alone() {
     let warned = poo::clean::admit(&b, &cat, &danger, &procs).unwrap();
     assert!(warned.iter().any(|w| w.contains("is using it, says its hint")), "the clean-time check sees the live pid: {:?}", warned);
     assert!(poo::clean::admit(&b, &cat, &o, &procs).is_err());
+
+    let live_hint = Path::new(&d.path).join(".poo.json");
+    json(&live_hint, serde_json::json!({"pid": std::process::id()}));
+    let warnings = poo::clean::admit(&d, &cat, &danger, &procs).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("is using it, says its hint")), "{warnings:?}");
+
+    let config_path = poo_home.join("config/config.toml");
+    let enabled_config = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(&config_path, format!("{enabled_config}\n[hints]\nenabled = false\n")).unwrap();
+    let disabled = Config::load().unwrap();
+    let disabled_cat = catalog::load(&disabled);
+    let quiet = scan::scan(&disabled, &disabled_cat, &opts);
+    let quiet_at = |p: &Path| quiet.items.iter().find(|i| Path::new(&i.path) == p).unwrap();
+    for p in [&dd, &scratch.join("expired"), &done.join("out"), &done] {
+        let item = quiet_at(p);
+        assert!(item.report_only, "{item:?}");
+        let reason = poo::clean::admit(item, &disabled_cat, &danger, &procs).unwrap_err();
+        assert!(reason.contains("hints.enabled"), "{reason}");
+    }
+    let a = quiet_at(&active);
+    assert!(a.risks.iter().any(|r| r.tag == "agent-active"), "{a:?}");
+    let k = quiet_at(&keep);
+    assert_eq!(k.tier, Tier::Review, "{k:?}");
+    assert!(k.risks.iter().any(|r| r.tag == "kept-by-hint"), "{k:?}");
+    assert!(k.reasons.iter().any(|r| r.contains("asks to keep this checkout")), "{k:?}");
+    let quiet_done = quiet_at(&done);
+    assert_ne!(quiet_done.tier, Tier::Cold, "{quiet_done:?}");
+    assert!(!quiet_done.reasons.iter().any(|r| r.contains("marked the task done")), "{quiet_done:?}");
+    assert!(quiet_done.meta["hint"]["status"].is_null(), "{quiet_done:?}");
+    assert_eq!(quiet_done.meta["hint"]["outputs"][0]["path"], serde_json::json!(done.join("out")));
+    assert_eq!(quiet_at(&dd).tier, Tier::Hot, "the live hint still applies");
+    std::fs::remove_file(live_hint).unwrap();
+    std::fs::write(&config_path, enabled_config).unwrap();
+
     json(&poo_home.join("config/hints/agent.json"), serde_json::json!([]));
     let err = poo::clean::admit(&e, &cat, &o, &[]).unwrap_err();
     assert!(err.contains("hint no longer holds"), "{}", err);

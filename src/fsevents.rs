@@ -48,6 +48,7 @@ mod imp {
 
     const UTF8: u32 = 0x0800_0100;
     const NO_DEFER: u32 = 0x02;
+    const FILE_EVENTS: u32 = 0x10;
     const SINCE_NOW: u64 = u64::MAX;
     const MUST_SCAN_SUBDIRS: u32 = 0x01;
     const USER_DROPPED: u32 = 0x02;
@@ -55,6 +56,12 @@ mod imp {
     const IDS_WRAPPED: u32 = 0x08;
     const HISTORY_DONE: u32 = 0x10;
     const ROOT_CHANGED: u32 = 0x20;
+    const ITEM_CREATED: u32 = 0x100;
+    const ITEM_REMOVED: u32 = 0x200;
+    const ITEM_RENAMED: u32 = 0x800;
+    const ITEM_IS_FILE: u32 = 0x10000;
+    const ITEM_IS_DIR: u32 = 0x20000;
+    const ITEM_IS_SYMLINK: u32 = 0x40000;
 
     pub fn current_id() -> u64 {
         unsafe { FSEventsGetCurrentEventId() }
@@ -62,6 +69,8 @@ mod imp {
 
     struct State {
         paths: Vec<PathBuf>,
+        folder_hints: Vec<PathBuf>,
+        checkout_markers: Vec<PathBuf>,
         rescan_dirs: Vec<PathBuf>,
         lost: bool,
         done: bool,
@@ -92,6 +101,25 @@ mod imp {
             if f & MUST_SCAN_SUBDIRS != 0 {
                 st.rescan_dirs.push(p.clone());
             }
+            if st.sender.is_none() {
+                if p.file_name().is_some_and(|n| n == crate::hints::FOLDER_HINT) {
+                    st.folder_hints.push(p.clone());
+                }
+                if p.file_name().is_some_and(|n| n == ".git") && f & (ITEM_CREATED | ITEM_REMOVED | ITEM_RENAMED) != 0 {
+                    st.checkout_markers.push(p.clone());
+                }
+                if f & (ITEM_IS_FILE | ITEM_IS_SYMLINK) != 0 {
+                    batch.extend(p.parent().map(PathBuf::from));
+                    continue;
+                }
+                if f & ITEM_IS_DIR != 0 && f & (ITEM_CREATED | ITEM_REMOVED | ITEM_RENAMED) != 0 {
+                    batch.extend(p.parent().map(PathBuf::from));
+                }
+                // A move changes every path below it but may only report the directory.
+                if f & (ITEM_IS_DIR | ITEM_RENAMED) == (ITEM_IS_DIR | ITEM_RENAMED) {
+                    st.rescan_dirs.push(p.clone());
+                }
+            }
             batch.push(p);
         }
         if let Some(tx) = &st.sender {
@@ -118,7 +146,10 @@ mod imp {
                 release: std::ptr::null(),
                 copy_description: std::ptr::null(),
             };
-            let s = FSEventStreamCreate(std::ptr::null(), callback, &ctx, arr, since, latency, NO_DEFER);
+            // Replay needs file names to detect hint edits and deletions. The live
+            // watcher only needs a dirty-directory signal to schedule its next scan.
+            let flags = if (*st).sender.is_none() { NO_DEFER | FILE_EVENTS } else { NO_DEFER };
+            let s = FSEventStreamCreate(std::ptr::null(), callback, &ctx, arr, since, latency, flags);
             CFRelease(arr);
             (!s.is_null()).then_some(s)
         }
@@ -127,7 +158,10 @@ mod imp {
     pub struct Changes {
         /// Folders whose contents changed.
         pub paths: Vec<PathBuf>,
-        /// Folders the journal says to rescan entirely.
+        pub folder_hints: Vec<PathBuf>,
+        /// Added, removed or replaced .git entries, before file paths fold into parents.
+        pub checkout_markers: Vec<PathBuf>,
+        /// Folders whose subtrees may have changed without individual file events.
         pub rescan_dirs: Vec<PathBuf>,
         /// The journal lost events (dropped, wrapped, root moved): do a full scan.
         pub lost: bool,
@@ -139,7 +173,7 @@ mod imp {
     /// graveyard right after a clean) overflows the stream with drop markers that would
     /// otherwise force a full scan.
     pub fn changes_since(roots: &[PathBuf], since: u64, until: u64, timeout: Duration) -> Option<Changes> {
-        let mut st = State { paths: vec![], rescan_dirs: vec![], lost: false, done: false, until, sender: None };
+        let mut st = State { paths: vec![], folder_hints: vec![], checkout_markers: vec![], rescan_dirs: vec![], lost: false, done: false, until, sender: None };
         let s = make_stream(roots, since, 0.0, &mut st as *mut State)?;
         unsafe {
             FSEventStreamScheduleWithRunLoop(s, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
@@ -157,12 +191,12 @@ mod imp {
         }
         st.paths.sort();
         st.paths.dedup();
-        Some(Changes { paths: st.paths, rescan_dirs: st.rescan_dirs, lost: st.lost })
+        Some(Changes { paths: st.paths, folder_hints: st.folder_hints, checkout_markers: st.checkout_markers, rescan_dirs: st.rescan_dirs, lost: st.lost })
     }
 
     /// Streams batches of changed folders forever (until the process exits).
     pub fn watch(roots: &[PathBuf], latency: f64, tx: Sender<Vec<PathBuf>>) -> bool {
-        let st = Box::into_raw(Box::new(State { paths: vec![], rescan_dirs: vec![], lost: false, done: false, until: u64::MAX, sender: Some(tx) }));
+        let st = Box::into_raw(Box::new(State { paths: vec![], folder_hints: vec![], checkout_markers: vec![], rescan_dirs: vec![], lost: false, done: false, until: u64::MAX, sender: Some(tx) }));
         let Some(s) = make_stream(roots, SINCE_NOW, latency, st) else { return false };
         unsafe {
             FSEventStreamScheduleWithRunLoop(s, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
@@ -180,6 +214,8 @@ pub use imp::{changes_since, current_id, watch, Changes};
 #[cfg(not(target_os = "macos"))]
 pub struct Changes {
     pub paths: Vec<std::path::PathBuf>,
+    pub folder_hints: Vec<std::path::PathBuf>,
+    pub checkout_markers: Vec<std::path::PathBuf>,
     pub rescan_dirs: Vec<std::path::PathBuf>,
     pub lost: bool,
 }

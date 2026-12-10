@@ -3,7 +3,9 @@ use crate::util::{expand, home};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::{ErrorKind, Read};
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 /// `~/.config/poo` unless `POO_CONFIG_DIR` or `POO_HOME` says otherwise.
 pub fn config_dir() -> PathBuf {
@@ -267,6 +269,18 @@ impl Default for HooksConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct HintsConfig {
+    pub enabled: bool,
+}
+
+impl Default for HintsConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 /// A routine cleanup the scheduler runs on its own (standard mode only).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -302,7 +316,7 @@ pub struct Schedule {
     pub notify: bool,
 }
 
-fn yes() -> bool {
+pub(crate) fn yes() -> bool {
     true
 }
 
@@ -312,9 +326,9 @@ fn yes() -> bool {
 pub struct SafetyConfig {
     /// Highest tier schedules and the low-disk guard clean on their own: junk, cold, idle
     /// or warm. Check-first and kept items are never cleaned on their own, whatever this says.
-    /// A guard still below its trigger after that pass goes on to items in use, least
-    /// regret first, so a full disk never waits on politeness.
     pub auto_max_tier: Tier,
+    /// Allow the low-disk guard to clean items in use if its capped pass falls short.
+    pub guard_escalate: bool,
     /// Never cleaned (kept), not even with `--include-in-use`. Folders (and what is inside
     /// them), globs (`~/dev/**/fixtures`), `bucket:<id>`, `rule:<id>` or `tag:<tag>`.
     pub keep: Vec<String>,
@@ -328,7 +342,7 @@ pub struct SafetyConfig {
 
 impl Default for SafetyConfig {
     fn default() -> Self {
-        Self { auto_max_tier: Tier::Idle, keep: vec![], check_first: vec![], disposable: vec![] }
+        Self { auto_max_tier: Tier::Idle, guard_escalate: true, keep: vec![], check_first: vec![], disposable: vec![] }
     }
 }
 
@@ -386,6 +400,7 @@ pub struct Config {
     pub setup: SetupState,
     pub backup: BackupConfig,
     pub hooks: HooksConfig,
+    pub hints: HintsConfig,
     pub menubar: MenubarConfig,
     pub schedule: Vec<Schedule>,
     pub telemetry: TelemetryConfig,
@@ -415,7 +430,8 @@ pub const KEYS: &[(&str, &str)] = &[
     ("bucket / bucket_overrides.<id>", "Add buckets or rename, recolor, reorder or hide built-in ones."),
     ("plan_overrides.<id>", "Change a plan's tiers, max_cost, exclude_buckets or target."),
     ("projects.<path>.policy", "auto | active (keep warm) | stale (treat as unused) | protected (never touch)."),
-    ("safety.auto_max_tier", "Highest tier schedules and the low-disk guard clean on their own: junk | cold | idle | warm (default idle: what nothing is using). A guard still below its trigger after that also cleans items in use, least regret first. Check-first and kept items never clean on their own."),
+    ("safety.auto_max_tier", "Highest tier for scheduled cleans and the guard's first pass. Choose junk, cold, idle (default) or warm. Check-first and kept items always require a person to pick them."),
+    ("safety.guard_escalate", "Allow the low-disk guard to clean items in use if the capped pass leaves free space below the trigger (default on)."),
     ("safety.keep", "Never cleaned, not even with --include-in-use: folders (and everything inside), globs (~/dev/**/fixtures), bucket:<id>, rule:<id> or tag:<tag>. `poo config add safety.keep <entry>`."),
     ("safety.check_first", "Cleaned only when someone picks them: never by schedules, the guard, agent hooks, or agents without your approval. Same forms as safety.keep."),
     ("safety.disposable", "Not in use as soon as nothing is using it right now, no waiting for days. Never overrides data, kept items, protected projects or check-first rules. Same forms as safety.keep."),
@@ -442,6 +458,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("hooks.on_agent_done", "After `poo hooks install`: landed (default) | always | off."),
     ("hooks.remove_landed_worktrees", "Also remove a landed, clean worktree from the hook (default off)."),
     ("hooks.notify", "Show a notification after a hook cleans something (default on)."),
+    ("hints.enabled", "Default on. Turning hints off keeps discovery and hint protections, ignores fields that speed up cleanup, and lists hint-only items and their containers without cleaning them. Off also blocks poo hint writes. Changing hints.enabled discards the cached report until the next scan."),
     ("schedule", "Routine cleanups; manage with `poo schedule` (presets nightly, quick, guard, weekly)."),
     ("menubar.show", "Show Poo in the menu bar (default on). Off: Poo is a regular Dock app."),
     ("menubar.title", "What the menu bar shows: icon | free | not_in_use | percent_free, or a mix joined with + (default icon)."),
@@ -481,15 +498,40 @@ pub const CANDIDATE_ROOTS: &[&str] = &[
     "~/Documents/Code",
 ];
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct ConfigFile {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    text: Option<String>,
+}
+
+impl ConfigFile {
+    pub(crate) fn read() -> Result<Self> {
+        let path = config_path();
+        let mut file = match std::fs::File::open(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok(Self { path, modified: None, text: None });
+            }
+            opened => opened.with_context(|| format!("reading {}", path.display()))?,
+        };
+        let modified = file.metadata().and_then(|m| m.modified()).ok();
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .with_context(|| format!("reading {}", path.display()))?;
+        Ok(Self { path, modified, text: Some(text) })
+    }
+
+    pub(crate) fn parse(&self) -> Result<Config> {
+        match &self.text {
+            Some(text) => toml::from_str(text).with_context(|| format!("parsing {}", self.path.display())),
+            None => Ok(Config::default()),
+        }
+    }
+}
+
 impl Config {
     pub fn load() -> Result<Config> {
-        let path = config_path();
-        if !path.exists() {
-            return Ok(Config::default());
-        }
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        ConfigFile::read()?.parse()
     }
 
     pub fn save(&self) -> Result<()> {

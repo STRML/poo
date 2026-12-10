@@ -68,13 +68,15 @@ When things count as active, in use, idle or unused is the user's call, set in
   hooks and agents without approval skip it (check first).
 - `safety.disposable`: unused as soon as nothing is using it right now. Never overrides
   data, kept items, protected projects or check-first rules.
-- `safety.auto_max_tier`: how far schedules and the guard go (junk, cold, idle, warm;
-  default idle). A guard still below its trigger after that also cleans items in use,
-  least regret first, so the disk never fills.
+- `safety.auto_max_tier` caps schedules and the low-disk guard's first pass. It accepts
+  junk, cold, idle or warm and defaults to idle.
+- `safety.guard_escalate` defaults to true. If free space stays below the trigger after
+  the capped pass, the guard can also clean warm items, least regret first. Set it to
+  false to keep the guard at `safety.auto_max_tier`. Ask before turning it back on.
 
-Entries are folders (everything inside, and any parent that would remove them, is
-covered), globs (`~/dev/**/fixtures`), `bucket:<id>`, `rule:<id>` (globs allowed) or
-`tag:<tag>`. An item matched by one carries a reason saying so.
+The keep, check-first and disposable lists accept folders (including everything inside
+and any parent that would remove them), globs (`~/dev/**/fixtures`), `bucket:<id>`,
+`rule:<id>` (globs allowed) or `tag:<tag>`. An item matched by one carries a reason saying so.
 
 An item's reasons say why it got its tier ("checkout used just now" means files in that
 checkout or its git metadata changed recently, not necessarily the item itself).
@@ -221,6 +223,17 @@ poo mods docs               the full mod format
 poo cleans up after agents best when you say what you made. Hints are optional and may go
 stale: poo checks what it can on every scan and never deletes on a hint alone (running
 builds, recent use, uncommitted work and its safety floor still decide).
+
+`hints.enabled` defaults to true. With hints off, poo discovers the same items and
+ignores `expires`, `idle_hours`, `delete_with_owner`, and checkout status `done` or
+`abandoned`. Poo still honors `keep`, `keep_until`, cost increases, live `pid` and
+`process` hints, checkout status `active` or `keep`, and `keep_paths`. Owner links
+still apply for presence and protection.
+
+Poo lists hint-only items, including declared checkout outputs, and their containers as
+report-only. Poo never cleans them with hints off. Turning hints off blocks `poo hint`
+writes. Get approval before turning hints back on. Changing `hints.enabled` discards the
+cached report until the next scan.
 
 `poo hint` writes these files for you (`poo hint --help`); the JSON below is what it writes.
 
