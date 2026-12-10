@@ -458,7 +458,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ("hooks.on_agent_done", "After `poo hooks install`: landed (default) | always | off."),
     ("hooks.remove_landed_worktrees", "Also remove a landed, clean worktree from the hook (default off)."),
     ("hooks.notify", "Show a notification after a hook cleans something (default on)."),
-    ("hints.enabled", "Use hints to discover items or make them eligible for cleanup sooner, and allow poo hint writes (default on). Hint protections apply in either mode. Changing hints.enabled discards the cached report until the next scan."),
+    ("hints.enabled", "Default on. Turning hints off keeps discovery and hint protections, ignores fields that speed up cleanup, and lists hint-only items and their containers without cleaning them. Off also blocks poo hint writes. Changing hints.enabled discards the cached report until the next scan."),
     ("schedule", "Routine cleanups; manage with `poo schedule` (presets nightly, quick, guard, weekly)."),
     ("menubar.show", "Show Poo in the menu bar (default on). Off: Poo is a regular Dock app."),
     ("menubar.title", "What the menu bar shows: icon | free | not_in_use | percent_free, or a mix joined with + (default icon)."),

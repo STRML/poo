@@ -4,6 +4,7 @@
 use crate::catalog::{Catalog, Rule};
 use crate::config::{state_dir, Config};
 use crate::fsutil::{expand_glob, has_glob, names, read_entries, read_entries_lite, Entry, SizeCtx, Sized};
+use crate::hints::{self, CheckoutHint};
 use crate::model::*;
 use crate::procs::{self, Proc};
 use crate::providers::{self, git, Raw};
@@ -368,6 +369,17 @@ impl<'a> ArtifactWalk<'a> {
         })
     }
 
+    fn matches_folder_hint(&self, path: &Path) -> bool {
+        if std::fs::symlink_metadata(path.join(hints::FOLDER_HINT)).is_err() {
+            return false;
+        }
+        let children = names(&read_entries_lite(path));
+        let parent = path.parent().map(|d| names(&read_entries_lite(d))).unwrap_or_default();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        self.matching_rule(&name, path, &parent, &children, false)
+            .is_some_and(|r| r.id == "hint.folder")
+    }
+
     // Roots and journal paths can start inside a barrier without walking through its parent.
     fn hidden_ancestor<'p>(&self, path: &'p Path) -> Option<&'p Path> {
         if !self.hints_disabled {
@@ -703,6 +715,7 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
 
     let mut raws: Vec<Raw> = vec![];
     let mut found_projects: Vec<FoundProject> = vec![];
+    let mut scan_hints = ScanHints::default();
 
     std::thread::scope(|scope| {
         // Progress ticker.
@@ -742,25 +755,15 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
         claimed.extend(provider_paths.iter().cloned());
 
         // Exclusions for root walks.
-        let mut exclude: HashSet<PathBuf> = claimed.clone();
-        exclude.insert(home().join("Library"));
-        exclude.insert(home().join(".Trash"));
-        // OrbStack mounts container and VM filesystems here: slow to walk, and their space is
-        // already counted in its disk image.
-        exclude.insert(home().join("OrbStack"));
-        let mut gb = globset::GlobSetBuilder::new();
-        for x in &cfg.scan.exclude {
-            if let Ok(g) = globset::Glob::new(&expand(x).to_string_lossy()) {
-                gb.add(g);
-            }
-        }
+        let mut exclude = claimed.clone();
+        exclude.extend(walk_exclude_paths());
         let walker = Walker {
             cat,
             artifacts: &artifacts,
             ignored_rule: rule_with_provider(cat, "git-ignored").into_iter().next(),
             ctx: &ctx,
             exclude,
-            exclude_globs: gb.build().unwrap_or_else(|_| globset::GlobSet::empty()),
+            exclude_globs: walk_exclude_globs(cfg),
             max_depth: cfg.scan.max_depth,
             items: Mutex::new(vec![]),
             projects: Mutex::new(vec![]),
@@ -839,7 +842,7 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
         }).collect::<Vec<_>>());
         found_projects = walker.projects.into_inner().unwrap();
 
-        add_declared_outputs(cat, &artifacts, &found_projects, &mut raws, &ctx, &HashMap::new());
+        scan_hints = add_declared_outputs(cat, &artifacts, &found_projects, &mut raws, &ctx, &HashMap::new(), cfg.hints.enabled);
         // Whole worktrees.
         *phase.lock().unwrap() = "checking worktrees".into();
         if let Some(rule) = rule_with_provider(cat, "git-worktrees").into_iter().next() {
@@ -861,7 +864,7 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
                 full_at: now(),
                 updated_at: now(),
                 roots: roots.clone(),
-                registered: artifacts.registered,
+                registered: artifacts.registered.clone(),
                 raws: raws.clone(),
                 projects: found_projects.clone(),
                 slow_at: now(),
@@ -874,7 +877,7 @@ pub fn scan(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Report {
 
     *phase.lock().unwrap() = "classifying".into();
     warnings.extend(blocked_warnings());
-    let report = build_report(cfg, cat, raws, found_projects, &procs_list, roots, warnings, started);
+    let report = build_report(cfg, cat, raws, found_projects, &procs_list, roots, warnings, started, scan_hints, &artifacts.registered);
     trace(&started, "report built");
     report_progress(true);
     report
@@ -893,18 +896,36 @@ fn path_label(path: &Path, rule: &Rule) -> String {
 /// checked before poo believes it. An item poo already has at that path keeps its rule, except
 /// an unexplained git-ignored folder, which the declaration explains. Sizes of declared items
 /// from the last scan are reused (`old`); changed ones were re-measured before this.
-fn add_declared_outputs(cat: &Catalog, artifacts: &ArtifactWalk<'_>, projects: &[FoundProject], raws: &mut Vec<Raw>, ctx: &SizeCtx, old: &HashMap<PathBuf, Raw>) {
-    let Some(declared) = rule_with_provider(cat, "hints").into_iter().next() else { return };
+#[derive(Default)]
+struct ScanHints {
+    checkouts: HashMap<PathBuf, CheckoutHint>,
+    outputs: HashSet<PathBuf>,
+}
+
+fn add_declared_outputs(cat: &Catalog, artifacts: &ArtifactWalk<'_>, projects: &[FoundProject], raws: &mut Vec<Raw>, ctx: &SizeCtx, old: &HashMap<PathBuf, Raw>, hints_enabled: bool) -> ScanHints {
+    let mut scan_hints = ScanHints {
+        checkouts: projects.par_iter()
+            .filter(|p| p.kind == "repo" || p.kind == "worktree")
+            .filter_map(|p| hints::checkout_hint(&p.path, hints_enabled).map(|h| (p.path.clone(), h)))
+            .collect(),
+        ..Default::default()
+    };
+    let declared = rule_with_provider(cat, "hints").into_iter().next();
+    if declared.is_none() && hints_enabled {
+        return scan_hints;
+    }
     let found: Vec<(crate::hints::Output, &FoundProject)> = projects
         .par_iter()
-        .filter(|p| p.kind == "repo" || p.kind == "worktree")
         .flat_map_iter(|p| {
-            let outs = crate::hints::checkout_hint(&p.path).map(|h| h.outputs).unwrap_or_default();
-            outs.into_iter().filter(|o| crate::hints::verify_output(&p.path, o).is_ok()).map(move |o| (o, p)).collect::<Vec<_>>()
+            scan_hints.checkouts.get(&p.path).into_iter().flat_map(|h| &h.outputs)
+                .filter(|o| hints::verify_output(&p.path, o).is_ok())
+                .map(move |o| (o.clone(), p))
         })
         .collect();
+    scan_hints.outputs.extend(found.iter().map(|(o, _)| o.path.clone()));
+    let Some(declared) = declared else { return scan_hints };
     if found.is_empty() {
-        return;
+        return scan_hints;
     }
     let at: HashMap<PathBuf, (String, bool)> = raws
         .iter()
@@ -960,6 +981,7 @@ fn add_declared_outputs(cat: &Catalog, artifacts: &ArtifactWalk<'_>, projects: &
         })
         .collect();
     raws.extend(items);
+    scan_hints
 }
 
 fn worktree_items(rule: &Rule, cat: &Catalog, projects: &[FoundProject], raws: &[Raw], ctx: &SizeCtx, cfg: &Config) -> Vec<Raw> {
@@ -1216,7 +1238,7 @@ fn hint_source(h: &crate::hints::ArtifactHint) -> &'static str {
 
 /// What a folder's hint changes before classifying: cost only upwards, review when it asks to
 /// be kept, and the owner (orphaned once gone, otherwise its checkout).
-fn apply_hint(raw: &mut Raw, h: crate::hints::ArtifactHint, rule_cost: Cost) {
+fn apply_hint(raw: &mut Raw, h: crate::hints::ArtifactHint, rule_cost: Cost, link_owner: bool) {
     raw.meta.insert("hint".into(), serde_json::to_value(&h).unwrap_or_default());
     let rank = |c: Cost| match c {
         Cost::None => 0,
@@ -1231,7 +1253,7 @@ fn apply_hint(raw: &mut Raw, h: crate::hints::ArtifactHint, rule_cost: Cost) {
         raw.tier = Some(Tier::Review);
         raw.reasons.push(format!("{} asks to keep it", hint_source(&h)));
     }
-    if let Some(owner) = &h.owner {
+    if let Some(owner) = h.owner.as_ref().filter(|_| link_owner) {
         if providers::gone(owner) {
             if h.delete_with_owner {
                 raw.orphan = true;
@@ -1268,7 +1290,7 @@ fn apply_checkout_hint(raw: &mut Raw, h: &crate::hints::CheckoutHint) {
 
 /// What a checkout hint adds to what poo sees: agents present (a live pid, or "active"
 /// written recently), who says the task is done, and a note when the hint is stale.
-fn read_checkout_hint(h: &crate::hints::CheckoutHint, last_activity: Option<i64>, procs: &[Proc], allow_cleanup: bool) -> (Vec<String>, Option<String>, Option<String>) {
+fn read_checkout_hint(h: &crate::hints::CheckoutHint, last_activity: Option<i64>, procs: &[Proc]) -> (Vec<String>, Option<String>, Option<String>) {
     use crate::hints::Status;
     let who = h.by.clone().unwrap_or_else(|| "an agent".into());
     let mut present = vec![];
@@ -1287,7 +1309,7 @@ fn read_checkout_hint(h: &crate::hints::CheckoutHint, last_activity: Option<i64>
                 note = Some(format!("its poo.json says {} is active, but {}", who, if h.pid.is_some() { "that process is gone".to_string() } else { format!("it was written {}", crate::util::age(h.written)) }));
             }
         }
-        Some(Status::Done | Status::Abandoned) if allow_cleanup => {
+        Some(Status::Done | Status::Abandoned) => {
             // Work after the hint means the task went on: the hint is stale.
             if last_activity.map_or(true, |a| a <= h.written + 120) {
                 done = Some(who);
@@ -1529,6 +1551,75 @@ fn classify(raw: &Raw, rule: &Rule, cat: &Catalog, cfg: &Config, safety: &crate:
     finish(v, Tier::Warm)
 }
 
+fn mark_report_only_hints(
+    cfg: &Config,
+    cat: &Catalog,
+    raws: &mut [Raw],
+    roots: &[PathBuf],
+    registered: &HashSet<PathBuf>,
+    outputs: &HashSet<PathBuf>,
+) {
+    let exclusions = walk_exclude_globs(cfg);
+    let system_dirs = walk_exclude_paths();
+    let [library, ..] = &system_dirs;
+    let claimed: HashSet<_> = raws.iter()
+        .filter(|r| !r.is_virtual && r.action != Some(ActionKind::WorktreeRemove))
+        .map(|r| r.path.as_path()).collect();
+    let walk_reaches = |path: &Path| {
+        if path.starts_with(library) {
+            return false;
+        }
+        roots.iter().any(|root| {
+            let Ok(rel) = path.strip_prefix(root) else { return false };
+            let depth = rel.components().count();
+            if depth == 0 || depth > cfg.scan.max_depth.saturating_add(1) {
+                return false;
+            }
+            let dev = crate::fsutil::dev_of(root);
+            path.ancestors().take(depth).all(|p| {
+                (p == path || (!claimed.contains(p) && !registered.contains(p)))
+                    && !system_dirs.iter().any(|dir| p == dir)
+                    && !exclusions.is_match(p)
+                    && p.file_name().is_some_and(|name| name != ".git")
+                    && std::fs::symlink_metadata(p).is_ok_and(|md| {
+                        use std::os::unix::fs::MetadataExt;
+                        md.is_dir() && Some(md.dev()) == dev
+                    })
+            })
+        })
+    };
+    let mut report_only: HashSet<PathBuf> = outputs.iter()
+        .flat_map(|p| p.ancestors().map(Path::to_path_buf)).collect();
+    for raw in raws.iter().filter(|r| !r.is_virtual) {
+        let provider = cat.rule(&raw.rule).and_then(|r| r.provider.as_deref());
+        if hints::is_hint_rule(&raw.rule, provider) || raw.origin == "hint"
+            || (raw.origin == "global" && registered.contains(&raw.path) && !walk_reaches(&raw.path))
+        {
+            report_only.extend(raw.path.ancestors().map(Path::to_path_buf));
+        }
+    }
+    for raw in raws.iter_mut().filter(|r| !r.is_virtual && report_only.contains(&r.path)) {
+        raw.report_only = true;
+        raw.meta.insert("recommend".into(), Value::from("This item is report-only while hints.enabled is false."));
+    }
+}
+
+fn walk_exclude_paths() -> [PathBuf; 3] {
+    let home = home();
+    // OrbStack mounts container filesystems here. Its disk image already accounts for them.
+    [home.join("Library"), home.join(".Trash"), home.join("OrbStack")]
+}
+
+fn walk_exclude_globs(cfg: &Config) -> globset::GlobSet {
+    let mut globs = globset::GlobSetBuilder::new();
+    for pattern in &cfg.scan.exclude {
+        if let Ok(glob) = globset::Glob::new(&expand(pattern).to_string_lossy()) {
+            globs.add(glob);
+        }
+    }
+    globs.build().unwrap_or_else(|_| globset::GlobSet::empty())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_report(
     cfg: &Config,
@@ -1539,6 +1630,8 @@ fn build_report(
     roots: Vec<PathBuf>,
     warnings: Vec<String>,
     started: Instant,
+    scan_hints: ScanHints,
+    registered: &HashSet<PathBuf>,
 ) -> Report {
     // Projects by path, for activity lookups (longest prefix wins).
     // The deepest project folder above a path is its longest prefix; on duplicates the first wins.
@@ -1553,6 +1646,9 @@ fn build_report(
 
     // Drop raws nested inside another non-worktree item (already counted there).
     let mut raws = raws;
+    if !cfg.hints.enabled {
+        mark_report_only_hints(cfg, cat, &mut raws, &roots, registered, &scan_hints.outputs);
+    }
     raws.sort_by(|a, b| a.path.cmp(&b.path));
     let mut kept: Vec<Raw> = Vec::with_capacity(raws.len());
     for r in raws {
@@ -1568,47 +1664,28 @@ fn build_report(
 
     // What the makers of build output and the agents in each checkout said (`hints`). Read
     // fresh for every report: hints change without anything in the folder changing.
-    let allow_hint_cleanup = cfg.hints.enabled;
-    let registry = crate::hints::registry();
-    let checkout_hints: HashMap<_, _> = found.par_iter()
-        .filter(|f| f.kind == "repo" || f.kind == "worktree")
-        .filter_map(|f| crate::hints::checkout_hint(&f.path).map(|h| (f.path.clone(), h)))
-        .collect();
+    let registry = hints::registry();
+    let checkout_hints = &scan_hints.checkouts;
     let outputs: HashMap<&Path, (&Path, &crate::hints::CheckoutHint, &crate::hints::Output)> = checkout_hints
         .iter()
         .flat_map(|(k, h)| h.outputs.iter().map(move |o| (o.path.as_path(), (k.as_path(), h, o))))
+        .filter(|(p, _)| cfg.hints.enabled || scan_hints.outputs.contains(*p))
         .collect();
     let artifact_hint = |path: &Path| {
-        let hint = crate::hints::artifact_hint(path, &registry).or_else(|| {
-            outputs.get(path).map(|(k, h, o)| crate::hints::ArtifactHint {
-                owner: Some(k.to_path_buf()),
-                kind: o.kind.clone(),
-                by: h.by.clone(),
-                session: h.session.clone(),
-                rebuild: o.rebuild.clone(),
-                cost: o.cost,
-                delete_with_owner: true,
-                source: "checkout".into(),
-                written: h.written,
-                ..Default::default()
-            })
-        })?;
-        Some(if allow_hint_cleanup { hint } else { hint.without_cleanup() })
+        hints::artifact_hint(path, &registry, cfg.hints.enabled).or_else(|| {
+            outputs.get(path).map(|(k, h, o)| h.output_hint(k, o, cfg.hints.enabled))
+        })
     };
     // Build output that records the project it was built from (`params.workspace`): link it to
     // that checkout, or call it orphaned when the project is gone. Checked on every report, as
-    // removing a worktree changes nothing inside the folder. A hint says the same, and wins.
+    // removing a worktree changes nothing inside the folder.
     kept.par_iter_mut().for_each(|raw| {
         if raw.is_virtual {
             return;
         }
         if raw.action == Some(ActionKind::WorktreeRemove) {
             if let Some(h) = checkout_hints.get(&raw.path) {
-                if allow_hint_cleanup {
-                    apply_checkout_hint(raw, h);
-                } else {
-                    apply_checkout_hint(raw, &h.clone().without_cleanup());
-                }
+                apply_checkout_hint(raw, h);
             }
             return;
         }
@@ -1618,8 +1695,8 @@ fn build_report(
         }
         if let Some(h) = artifact_hint(&raw.path) {
             let owned = h.owner.is_some();
-            apply_hint(raw, h, rule.cost);
-            if owned {
+            apply_hint(raw, h, rule.cost, cfg.hints.enabled);
+            if owned && cfg.hints.enabled {
                 return;
             }
         }
@@ -1721,6 +1798,14 @@ fn build_report(
         if sized.bytes < cfg.scan.min_item_bytes.max(rule.min_bytes) && raw.action != Some(ActionKind::WorktreeRemove) && !size_unknown {
             continue;
         }
+        let hint_owner = (!cfg.hints.enabled && raw.project.is_none() && !raw.meta.contains_key("workspace"))
+            .then(|| raw.hint.as_ref().and_then(|h| h.owner.as_deref()))
+            .flatten()
+            .filter(|owner| !providers::gone(owner));
+        let protection_only = hint_owner.is_some();
+        if let Some(owner) = hint_owner {
+            raw.project = Some(find_project(owner).map_or_else(|| owner.to_path_buf(), |p| p.path.clone()));
+        }
         let fp = raw.project.as_deref().and_then(find_project);
         if raw.project.is_none() {
             if let Some(fp) = (!raw.is_virtual).then(|| find_project(&raw.path)).flatten() {
@@ -1738,15 +1823,19 @@ fn build_report(
         let proj_key = raw.project.as_ref().map(|p| p.to_string_lossy().to_string());
         let info = raw.project.as_ref().map(|p| {
             let key = p.to_string_lossy().to_string();
-            let r = rank.get(p);
+            let r = rank.get(p).filter(|_| !protection_only);
+            let policy = match cfg.policy_for(&key) {
+                ProjectPolicy::Stale if protection_only => ProjectPolicy::Auto,
+                policy => policy,
+            };
             CheckoutInfo {
                 last_activity: fp.and_then(|f| f.last_activity),
-                policy: cfg.policy_for(&key),
+                policy,
                 rank: r.map(|x| x.0),
                 siblings: r.map_or(1, |x| x.1),
                 repo_name: r.map(|x| x.2.clone()).unwrap_or_default(),
-                landed: landed.get(p).cloned(),
-                agent_worktree: fp.filter(|f| f.kind == "worktree").and_then(|f| f.agent.clone()),
+                landed: landed.get(p).filter(|_| !protection_only).cloned(),
+                agent_worktree: fp.filter(|f| !protection_only && f.kind == "worktree").and_then(|f| f.agent.clone()),
                 presence: presence.get(p).cloned().unwrap_or_default(),
                 builds: builds.get(p).cloned().unwrap_or_default(),
                 path: p.clone(),
@@ -1755,7 +1844,7 @@ fn build_report(
         });
         let info = info.map(|mut i| {
             if let Some(h) = checkout_hints.get(&i.path) {
-                let (present, done, note) = read_checkout_hint(h, fp.and_then(|f| f.last_activity), procs_list, allow_hint_cleanup);
+                let (present, done, note) = read_checkout_hint(h, fp.and_then(|f| f.last_activity), procs_list);
                 i.presence.extend(present);
                 i.done = done;
                 if let (Some(n), true) = (note, raw.action == Some(ActionKind::WorktreeRemove)) {
@@ -2644,15 +2733,23 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     let known: HashSet<PathBuf> = raws.iter().filter(|r| !r.is_virtual).map(|r| r.path.clone()).collect();
     let known_index = PathIndex::new(known.iter().map(|k| k.as_path()));
     let covers_indexed = |path: &Path| known.contains(path) || known_index.below(path).next().is_some();
-    // Registry edits can land outside the watched roots. Only newly covering paths need a walk.
+    // Registry edits can land outside the watched roots. A removed barrier exposes
+    // unindexed descendants unless the entire registered directory is gone.
     let new_registration = artifacts.registered.difference(&idx.registered)
         .map(PathBuf::as_path)
         .find(|p| covers_indexed(p));
-    let folder_barrier = || changed_set.iter()
-        .filter_map(|p| artifacts.hidden_ancestor(p))
-        .find(|p| !artifacts.registered.contains(*p) && covers_indexed(p));
-    if let Some(barrier) = new_registration.or_else(folder_barrier) {
-        return full_walk_because(&started, format!("hint now covers an indexed item under {}", barrier.display()));
+    let removed_registration = idx.registered.difference(&artifacts.registered)
+        .find(|p| p.is_dir());
+    let indexed_folder_hints: HashSet<_> = raws.iter().filter(|r| r.rule == "hint.folder")
+        .map(|r| r.path.as_path()).collect();
+    let added_folder_hint = || changed_set.iter().map(PathBuf::as_path)
+        .find(|p| !indexed_folder_hints.contains(p) && covers_indexed(p) && artifacts.matches_folder_hint(p));
+    let removed_folder_hint = || indexed_folder_hints.iter().copied()
+        .find(|p| changed_set.contains(*p) && !artifacts.matches_folder_hint(p));
+    if let Some(barrier) = new_registration.or(removed_registration.map(PathBuf::as_path))
+        .or_else(added_folder_hint).or_else(removed_folder_hint)
+    {
+        return full_walk_because(&started, format!("hint barrier changed at {}", barrier.display()));
     }
     let project_paths: HashSet<PathBuf> = projects.iter().map(|p| p.path.clone()).collect();
 
@@ -2710,23 +2807,15 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     trace(&started, "resize");
     // Structural changes in dev roots: new build folders, new checkouts.
     let current = Mutex::new(String::new());
-    let mut gb = globset::GlobSetBuilder::new();
-    for x in &cfg.scan.exclude {
-        if let Ok(g) = globset::Glob::new(&expand(x).to_string_lossy()) {
-            gb.add(g);
-        }
-    }
-    let mut exclude: HashSet<PathBuf> = known.clone();
-    exclude.insert(home().join("Library"));
-    exclude.insert(home().join("OrbStack"));
-    exclude.insert(home().join(".Trash"));
+    let mut exclude = known.clone();
+    exclude.extend(walk_exclude_paths());
     let walker = Walker {
         cat,
         artifacts: &artifacts,
         ignored_rule: rule_with_provider(cat, "git-ignored").into_iter().next(),
         ctx: &ctx,
         exclude,
-        exclude_globs: gb.build().unwrap_or_else(|_| globset::GlobSet::empty()),
+        exclude_globs: walk_exclude_globs(cfg),
         max_depth: cfg.scan.max_depth,
         items: Mutex::new(vec![]),
         projects: Mutex::new(vec![]),
@@ -2878,7 +2967,7 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     // Declared outputs: hints change without the folders changing, so ask again every time.
     let old_declared: HashMap<PathBuf, Raw> = raws.iter().filter(|r| r.origin == "hint").map(|r| (r.path.clone(), r.clone())).collect();
     raws.retain(|r| r.origin != "hint");
-    add_declared_outputs(cat, &artifacts, &projects, &mut raws, &ctx, &old_declared);
+    let scan_hints = add_declared_outputs(cat, &artifacts, &projects, &mut raws, &ctx, &old_declared, cfg.hints.enabled);
     // Worktrees: recompute the ones with changes inside, refresh nested sizes of the rest.
     let wt_rule = rule_with_provider(cat, "git-worktrees").into_iter().next();
     let existing_wt: HashSet<PathBuf> = raws.iter().filter(|r| r.origin == "worktree").map(|r| r.path.clone()).collect();
@@ -2946,7 +3035,7 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
         full_at: idx.full_at,
         updated_at: now(),
         roots: roots.clone(),
-        registered: artifacts.registered,
+        registered: artifacts.registered.clone(),
         raws: raws.clone(),
         projects: projects.clone(),
         slow_at,
@@ -2954,7 +3043,7 @@ pub fn scan_incremental(cfg: &Config, cat: &Catalog, opts: &ScanOptions) -> Opti
     });
     trace(&started, "index");
     warnings.extend(blocked_warnings());
-    let mut report = build_report(cfg, cat, raws, projects, &procs_list, roots, warnings, started);
+    let mut report = build_report(cfg, cat, raws, projects, &procs_list, roots, warnings, started, scan_hints, &artifacts.registered);
     trace(&started, "report");
     report.warnings.retain(|w| !w.is_empty());
     Some(report)

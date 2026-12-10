@@ -71,7 +71,7 @@ pub struct ArtifactHint {
 }
 
 impl ArtifactHint {
-    pub(crate) fn without_cleanup(mut self) -> Self {
+    fn without_cleanup(mut self) -> Self {
         self.expires = None;
         self.idle_hours = None;
         self.delete_with_owner = false;
@@ -126,12 +126,26 @@ pub struct CheckoutHint {
 }
 
 impl CheckoutHint {
-    pub(crate) fn without_cleanup(mut self) -> Self {
+    fn without_cleanup(mut self) -> Self {
         if matches!(self.status, Some(Status::Done | Status::Abandoned)) {
             self.status = None;
         }
-        self.outputs.clear();
         self
+    }
+
+    pub(crate) fn output_hint(&self, owner: &Path, output: &Output, hints_enabled: bool) -> ArtifactHint {
+        ArtifactHint {
+            owner: Some(owner.to_path_buf()),
+            kind: output.kind.clone(),
+            by: self.by.clone(),
+            session: self.session.clone(),
+            rebuild: output.rebuild.clone(),
+            cost: output.cost,
+            delete_with_owner: hints_enabled,
+            source: "checkout".into(),
+            written: self.written,
+            ..Default::default()
+        }
     }
 }
 
@@ -269,8 +283,9 @@ pub fn registry() -> Vec<(PathBuf, ArtifactHint)> {
 }
 
 /// The hint for a folder: its own `.poo.json`, else its registry entry.
-pub fn artifact_hint(dir: &Path, registry: &[(PathBuf, ArtifactHint)]) -> Option<ArtifactHint> {
-    folder_hint(dir).or_else(|| registry.iter().find(|(p, _)| p == dir).map(|(_, h)| h.clone()))
+pub fn artifact_hint(dir: &Path, registry: &[(PathBuf, ArtifactHint)], hints_enabled: bool) -> Option<ArtifactHint> {
+    let hint = folder_hint(dir).or_else(|| registry.iter().find(|(p, _)| p == dir).map(|(_, h)| h.clone()))?;
+    Some(if hints_enabled { hint } else { hint.without_cleanup() })
 }
 
 fn parse_output(v: &Value, checkout: &Path) -> Option<Output> {
@@ -312,10 +327,14 @@ pub fn parse_checkout(v: &Value, checkout: &Path, written: i64) -> CheckoutHint 
 
 /// `poo.json` in the checkout's git dir: outside the working tree, so git status never sees
 /// it, and gone with the worktree.
-pub fn checkout_hint(checkout: &Path) -> Option<CheckoutHint> {
+pub fn checkout_hint(checkout: &Path, hints_enabled: bool) -> Option<CheckoutHint> {
     let gd = crate::providers::git::git_dir(checkout)?;
     let (v, written) = read_json(&gd.join(CHECKOUT_HINT))?;
-    v.is_object().then(|| parse_checkout(&v, checkout, written))
+    if !v.is_object() {
+        return None;
+    }
+    let hint = parse_checkout(&v, checkout, written);
+    Some(if hints_enabled { hint } else { hint.without_cleanup() })
 }
 
 /// The running process a hint names, if it still runs under that name.
@@ -376,7 +395,7 @@ pub fn still_declared(path: &Path, project: Option<&Path>) -> Result<(), String>
         return Ok(());
     }
     let checkout = project.ok_or("no hint declares it any more")?;
-    let h = checkout_hint(checkout).ok_or("its checkout's hint is gone")?;
+    let h = checkout_hint(checkout, false).ok_or("its checkout's hint is gone")?;
     let o = h.outputs.iter().find(|o| o.path == path).ok_or("its checkout's hint no longer lists it")?;
     verify_output(checkout, o)
 }

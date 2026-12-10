@@ -214,13 +214,17 @@ checkout goes to review while one exists).
 for the registry), and `poo hint --checkout --status done` the checkout hint; both merge into
 what is there. `poo rules explain <path>` shows the hints poo read for a path.
 
-Set `hints.enabled = false` to skip discovery through `hint.folder`, `hint.declared`,
-and checkout `outputs`, and to block `poo hint` writes. Poo ignores `expires`,
-`idle_hours`, orphaning via `delete_with_owner`, and checkout status `done` or
-`abandoned`. Poo still honors `keep`, `keep_until`, owner links and cost
-increases on recognized items, live `pid` and `process` hints, checkout status `active`
-or `keep`, and `keep_paths`. Scans skip registered folders and stop at folders that
-only match a hint rule. Changing `hints.enabled` discards the cached report until the next scan.
+With `hints.enabled = false`, poo discovers the same items. It ignores `expires`,
+`idle_hours`, `delete_with_owner`, and checkout status `done` or `abandoned`.
+Poo still honors `keep`, `keep_until`, cost increases, live `pid` and `process`
+hints, checkout status `active` or `keep`, and `keep_paths`. Owner links still
+apply for presence and protection.
+
+Poo lists `hint.folder` and `hint.declared` items, declared checkout outputs,
+registry entries outside the walk's reach, and their containers as report-only.
+Poo never cleans these items with hints off. Turning hints off blocks `poo hint`
+writes. Turning hints back on requires approval. Changing `hints.enabled` discards
+the cached report until the next scan.
 
 ## Backups
 

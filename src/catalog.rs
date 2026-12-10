@@ -777,9 +777,6 @@ pub fn load(cfg: &Config) -> Catalog {
                     r.needs_permission = true;
                     r.enabled = !disabled && explicit.unwrap_or(fda);
                 }
-                if !cfg.hints.enabled && crate::hints::is_hint_rule(id, r.provider.as_deref()) {
-                    r.enabled = false;
-                }
                 compiled.push(r)
             }
             Err(e) => errors.push(format!("rule `{}` ({}): {}", id, src, e)),
@@ -790,7 +787,7 @@ pub fn load(cfg: &Config) -> Catalog {
     compiled.sort_by_key(|r| r.tags.iter().any(|t| t == "fallback"));
 
     Catalog {
-        hints_disabled: !cfg.hints.enabled,
+        hints_disabled: false,
         mods,
         rules: compiled,
         buckets: bucket_list,

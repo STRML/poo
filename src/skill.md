@@ -224,15 +224,16 @@ poo cleans up after agents best when you say what you made. Hints are optional a
 stale: poo checks what it can on every scan and never deletes on a hint alone (running
 builds, recent use, uncommitted work and its safety floor still decide).
 
-`hints.enabled` defaults to true. When false, poo skips discovery through `hint.folder`
-and `hint.declared`, including checkout `outputs`. It ignores `expires`, `idle_hours`,
-orphaning via `delete_with_owner`, and checkout status `done` or `abandoned`.
-Poo still honors `keep`, `keep_until`, owner links, cost increases (`rebuild` → `redownload` → `data`),
-live `pid` and `process` hints, checkout status `active` or `keep`, and `keep_paths`.
-Owner links and cost increases in checkout output entries still apply to items a regular
-rule finds. Scans skip registered folders and stop at folders that only match a hint rule.
-Turning hints off also blocks `poo hint` writes. Get approval before turning hints back on.
-Changing `hints.enabled` discards the cached report until the next scan.
+`hints.enabled` defaults to true. With hints off, poo discovers the same items and
+ignores `expires`, `idle_hours`, `delete_with_owner`, and checkout status `done` or
+`abandoned`. Poo still honors `keep`, `keep_until`, cost increases, live `pid` and
+`process` hints, checkout status `active` or `keep`, and `keep_paths`. Owner links
+still apply for presence and protection.
+
+Poo lists hint-only items, including declared checkout outputs, and their containers as
+report-only. Poo never cleans them with hints off. Turning hints off blocks `poo hint`
+writes. Get approval before turning hints back on. Changing `hints.enabled` discards the
+cached report until the next scan.
 
 `poo hint` writes these files for you (`poo hint --help`); the JSON below is what it writes.
 

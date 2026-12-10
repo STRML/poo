@@ -338,12 +338,8 @@ pub fn explain(ctx: &Ctx, r: Option<&Report>, raw: &str) -> Value {
     });
     // What hints say about it: its own or a registry entry, and its checkout's.
     let checkout = p.ancestors().find(|a| a.join(".git").exists());
-    let mut artifact_hint = crate::hints::artifact_hint(&p, &crate::hints::registry());
-    let mut checkout_hint = checkout.and_then(crate::hints::checkout_hint);
-    if !ctx.cfg.hints.enabled {
-        artifact_hint = artifact_hint.map(crate::hints::ArtifactHint::without_cleanup);
-        checkout_hint = checkout_hint.map(crate::hints::CheckoutHint::without_cleanup);
-    }
+    let artifact_hint = crate::hints::artifact_hint(&p, &crate::hints::registry(), ctx.cfg.hints.enabled);
+    let checkout_hint = checkout.and_then(|p| crate::hints::checkout_hint(p, ctx.cfg.hints.enabled));
     let hints = json!({
         "artifact": artifact_hint,
         "checkout": checkout_hint,

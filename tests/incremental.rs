@@ -340,6 +340,7 @@ fn incremental_path_candidates_keep_registered_cache_containers_report_only() {
     for dir in [&output, &visible] {
         write_mb(&dir.join("blob"), 1);
     }
+    write_mb(&cache.join("own-blob"), 1);
     env.scan(true);
     assert!(item(&env.report(), &cache).is_some());
 
@@ -469,11 +470,15 @@ fn hints_off_worktree_status_done_does_not_shorten_waits() {
     assert!(explained["hints"]["checkout"]["status"].is_null());
     assert_eq!(explained["hints"]["checkout"]["outputs"][0]["path"], json!(worktree.join("declared")));
 
-    // With the same hint, the checkout's ordinary landed wait only changes when hints are on.
+    // Turning hints on gives the same checkout a shorter wait.
     let config = fs::read_to_string(env.config()).unwrap().replace("enabled = false", "enabled = true");
     fs::write(env.config(), config).unwrap();
     env.scan(true);
-    assert_eq!(item(&env.report(), &modules).unwrap()["tier"], "cold");
+    let report = env.report();
+    let with_done = item(&report, &modules).unwrap();
+    assert_ne!(with_done["tier"], item(&before, &modules).unwrap()["tier"]);
+    assert!(with_done["reasons"].as_array().unwrap().iter()
+        .any(|r| r.as_str().unwrap().contains("marked the task done")));
 }
 
 struct Watch {
