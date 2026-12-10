@@ -820,6 +820,16 @@ impl CheckoutChecks {
             if worktree && path == guard {
                 return Ok(Some(identity));
             }
+            // An item can sit in a checkout nested inside the hook's worktree; that checkout's
+            // commits need the same check.
+            if let Some(nested) = innermost_checkout(path, guard) {
+                let checked = self.check_checkout(&nested, || git::linked_worktree_repo(&nested)
+                    .or_else(|| nested.join(".git").is_dir().then(|| nested.clone()))
+                    .ok_or_else(|| format!("could not verify the Git checkout at {}", tilde(&nested))))?;
+                if worktree && path == nested {
+                    return Ok(Some(checked));
+                }
+            }
         }
         if worktree && (opts.mode < RiskLevel::Force || opts.unpushed_guard.is_some()) {
             let repo = item.repo.as_deref().ok_or("worktree has no repo")?;
@@ -848,6 +858,14 @@ impl CheckoutChecks {
         };
         reason.map_or(Ok(identity), Err)
     }
+}
+
+/// The innermost Git checkout strictly inside `guard` that contains `path` (or is `path`).
+fn innermost_checkout(path: &Path, guard: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .take_while(|dir| *dir != guard && dir.starts_with(guard))
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
 }
 
 fn unpushed_reason(repo: &Path, identity: &CheckoutIdentity) -> Option<String> {
