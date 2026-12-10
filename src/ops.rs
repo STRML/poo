@@ -775,7 +775,7 @@ pub fn rebuilt_after_clean(report: &Report, days: i64) -> Vec<Rebuilt> {
     let by_path: std::collections::HashMap<&str, &Item> = report.items.iter().map(|i| (i.path.as_str(), i)).collect();
     let mut seen = std::collections::HashSet::new();
     let mut out = vec![];
-    for e in crate::clean::history(5000) {
+    for e in crate::clean::history(5000, crate::clean::HistoryRows::WithoutRefusals) {
         let at = e["at"].as_i64().unwrap_or(0);
         if at < since {
             break;

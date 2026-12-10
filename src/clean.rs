@@ -4,11 +4,13 @@
 use crate::catalog::Catalog;
 use crate::config::state_dir;
 use crate::fsutil::{names, read_entries};
-use crate::model::{ActionKind, Item, RiskLevel, RuleKind, Tier};
+use crate::model::{ActionKind, Cost, Item, RiskLevel, RuleKind, Tier};
 use crate::procs::{self, Proc};
 use crate::providers::git;
+use crate::runs::{ItemRecorder, Outcome, Recorder, WorktreeRecovery};
 use crate::util::{expand, home, iso8601, now, run_capture, tilde};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -39,6 +41,8 @@ pub struct CleanOptions {
     pub hot_minutes: u64,
     /// The user's configured roots on external volumes (`safe_configured_roots`).
     pub allowed_roots: Vec<PathBuf>,
+    /// The agent-done hook's checkout. Its live commit risk applies to every item in the run.
+    pub unpushed_guard: Option<PathBuf>,
 }
 
 impl Default for CleanOptions {
@@ -55,6 +59,7 @@ impl Default for CleanOptions {
             unattended: false,
             hot_minutes: 60,
             allowed_roots: vec![],
+            unpushed_guard: None,
         }
     }
 }
@@ -74,6 +79,7 @@ impl CleanOptions {
             unattended: false,
             hot_minutes: cfg.scan.hot_minutes as u64,
             allowed_roots: safe_configured_roots(&cfg.roots),
+            unpushed_guard: None,
         }
     }
 }
@@ -139,8 +145,12 @@ pub struct CleanResult {
     pub disk_free_before: u64,
     pub disk_free_after: u64,
     pub results: Vec<ItemResult>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_warning: Option<String>,
     /// Set when POO_READ_ONLY forced this run to a dry run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_only: Option<String>,
@@ -746,7 +756,133 @@ fn unreachable_head(item: &Item) -> Result<Option<String>, String> {
         return Ok(None);
     }
     let head = git_out(&item.path, &["rev-parse", "--verify", "HEAD"]).map_err(|e| format!("could not read HEAD: {}", e))?;
-    Ok((!git::reachable(Path::new(repo), &head)).then_some(head))
+    let reached = git::reachable(Path::new(repo), &head).ok_or("could not check which branches contain the detached head")?;
+    Ok((!reached).then_some(head))
+}
+
+struct LiveCheckout {
+    head: String,
+    branch: Option<String>,
+    landing: git::WorktreeLanding,
+    default_target: Option<String>,
+}
+
+impl LiveCheckout {
+    fn read(item: &Item) -> Option<Self> {
+        let repo = Path::new(item.repo.as_deref()?);
+        let checkout = Path::new(&item.path);
+        Some(Self::from_identity(repo, checkout_identity(checkout)?))
+    }
+
+    fn from_identity(repo: &Path, (head, branch): CheckoutIdentity) -> Self {
+        let targets = git::default_branch(repo).map_or_else(Vec::new, |default| git::default_targets(repo, &default));
+        let prs = crate::providers::prs::PrCache::load(false);
+        let landing = git::worktree_landing(repo, &head, &targets, branch.as_deref(), &prs);
+        Self { head, branch, landing, default_target: targets.into_iter().next() }
+    }
+
+    fn still_current(&self, path: &Path) -> bool {
+        checkout_identity(path).is_some_and(|(head, branch)| head == self.head && branch == self.branch)
+    }
+}
+
+type CheckoutIdentity = (String, Option<String>);
+
+fn checkout_identity(path: &Path) -> Option<CheckoutIdentity> {
+    let (status, branch) = git::git_quiet_status(path, &["symbolic-ref", "--quiet", "--short", "HEAD"], 5)?;
+    let branch = match status.code() {
+        Some(0) if !branch.trim().is_empty() => Some(branch.trim().to_owned()),
+        Some(1) if branch.is_empty() => None,
+        _ => return None,
+    };
+    let (status, head) = git::git_quiet_status(path, &["rev-parse", "--verify", "HEAD"], 5)?;
+    let head = head.trim();
+    if !status.success() || !git::is_oid(head) {
+        return None;
+    }
+    let head = head.to_owned();
+    Some((head, branch))
+}
+
+#[derive(Default)]
+struct CheckoutChecks {
+    reports: HashMap<PathBuf, (CheckoutIdentity, Option<String>)>,
+}
+
+impl CheckoutChecks {
+    fn check(&mut self, item: &Item, opts: &CleanOptions) -> Result<Option<CheckoutIdentity>, String> {
+        let path = Path::new(&item.path);
+        let worktree = item.action.kind == ActionKind::WorktreeRemove;
+        if let Some(guard) = &opts.unpushed_guard {
+            let identity = self.check_checkout(guard, || git::linked_worktree_repo(guard)
+                .ok_or_else(|| format!("could not verify the Git checkout at {}", tilde(guard))))?;
+            if worktree && path == guard {
+                return Ok(Some(identity));
+            }
+            // An item can sit in a checkout nested inside the hook's worktree; that checkout's
+            // commits need the same check.
+            if let Some(nested) = innermost_checkout(path, guard) {
+                let checked = self.check_checkout(&nested, || git::linked_worktree_repo(&nested)
+                    .or_else(|| nested.join(".git").is_dir().then(|| nested.clone()))
+                    .ok_or_else(|| format!("could not verify the Git checkout at {}", tilde(&nested))))?;
+                if worktree && path == nested {
+                    return Ok(Some(checked));
+                }
+            }
+        }
+        if worktree && (opts.mode < RiskLevel::Force || opts.unpushed_guard.is_some()) {
+            let repo = item.repo.as_deref().ok_or("worktree has no repo")?;
+            let checked = self.check_checkout(path, || Ok(PathBuf::from(repo))).map(Some);
+            return if opts.unpushed_guard.is_some() {
+                checked
+            } else {
+                checked.map_err(|reason| format!("{reason} (needs --include-in-use)"))
+            };
+        }
+        Ok(None)
+    }
+
+    fn check_checkout(&mut self, checkout: &Path, repo: impl FnOnce() -> Result<PathBuf, String>) -> Result<CheckoutIdentity, String> {
+        // A prior item (or a user) can commit while the batch is running. Reuse the
+        // remote/landing result only while the checkout still has the same identity.
+        let identity = checkout_identity(checkout)
+            .ok_or("could not verify that the worktree's commits are on a remote (could not read HEAD)")?;
+        let reason = match self.reports.get(checkout) {
+            Some((checked, reason)) if *checked == identity => reason.clone(),
+            _ => {
+                let reason = unpushed_reason(&repo()?, &identity);
+                self.reports.insert(checkout.to_path_buf(), (identity.clone(), reason.clone()));
+                reason
+            }
+        };
+        reason.map_or(Ok(identity), Err)
+    }
+}
+
+/// The innermost Git checkout strictly inside `guard` that contains `path` (or is `path`).
+fn innermost_checkout(path: &Path, guard: &Path) -> Option<PathBuf> {
+    path.ancestors()
+        .take_while(|dir| *dir != guard && dir.starts_with(guard))
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+fn unpushed_reason(repo: &Path, identity: &CheckoutIdentity) -> Option<String> {
+    let checkout = LiveCheckout::from_identity(repo, identity.clone());
+    git::unpushed_reason(repo, &checkout.head, &checkout.landing)
+}
+
+fn dirty_refusal(dirty: &git::DirtyState, opts: &CleanOptions) -> Option<String> {
+    if !dirty.is_dirty() {
+        return None;
+    }
+    if opts.mode < RiskLevel::Force {
+        return Some(format!("has uncommitted work ({}); needs --include-in-use, which stashes it first", dirty.summary()));
+    }
+    if !opts.backup.stash_dirty && opts.mode < RiskLevel::Danger {
+        return Some("has uncommitted work and backup.stash_dirty is off; needs --dangerously-include-protected, which discards it".into());
+    }
+    None
 }
 
 /// What a worktree holds now that removing it would lose for good, whatever the report said:
@@ -773,6 +909,12 @@ fn worktree_admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &
             return Err(format!("{} (needs --include-in-use)", e));
         }
         warnings.push(format!("recent: {}", e));
+    }
+    if mode < RiskLevel::Force || (!opts.backup.stash_dirty && mode < RiskLevel::Danger) {
+        let dirty = git::dirty_state(wt, &worktree_artifacts(item)).ok_or("could not read git status")?;
+        if let Some(reason) = dirty_refusal(&dirty, opts) {
+            return Err(reason);
+        }
     }
     // With rescue branches on, the removal itself asks (right before it removes) and saves them.
     if !opts.backup.rescue_branches && unreachable_head(item)?.is_some() {
@@ -811,9 +953,138 @@ fn worktree_admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &
     Ok(warnings)
 }
 
+enum CleanFailure {
+    Failed(String),
+    Refused(String),
+}
+
+impl From<String> for CleanFailure {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
+impl From<&str> for CleanFailure {
+    fn from(reason: &str) -> Self {
+        Self::Failed(reason.into())
+    }
+}
+
+fn stash_worktree(
+    item: &Item,
+    label: &str,
+    dirty: &git::DirtyState,
+    rescue_branch: Option<&str>,
+    notes: &mut Vec<String>,
+    recovery: &mut WorktreeRecovery,
+    receipt: &mut ItemRecorder<'_>,
+) -> Result<Option<String>, CleanFailure> {
+    let repo = item.repo.as_deref().ok_or("worktree has no repo")?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("could not timestamp worktree stash: {e}"))?;
+    let stash_label = label.replace(char::is_control, " ");
+    let msg = format!("poo: {stash_label} {} {}-{}", iso8601(stamp.as_secs() as i64), std::process::id(), stamp.subsec_nanos());
+    let location = tilde(Path::new(repo));
+    let mut snapshot = WorktreeRecovery {
+        stash_message: Some(msg.clone()),
+        rescue_branch: rescue_branch.map(str::to_owned),
+        ..WorktreeRecovery::default()
+    };
+    let mut note = format!("stash message in {location}: {msg:?}");
+    if let Some(branch) = rescue_branch {
+        note.push_str(&format!("\nplanned rescue branch {branch}"));
+    }
+    receipt.save_recovery(&snapshot, repo, &note).map_err(CleanFailure::Refused)?;
+    let tracked_only = dirty.untracked.is_empty();
+    let (oid, pushed) = if tracked_only {
+        let oid = git_out(&item.path, &["stash", "create", &msg])?;
+        if !git::is_oid(&oid) {
+            return Err("could not create a stash of the tracked changes".into());
+        }
+        let stored = git_out(&item.path, &["stash", "store", "-m", &msg, &oid]).map(|_| ());
+        (stored.as_ref().ok().map(|_| oid), stored)
+    } else {
+        let previous = git::stash_entries(Path::new(repo))
+            .ok_or("could not read the stash list before saving untracked work")?;
+        let mut args: Vec<OsString> = ["--literal-pathspecs", "stash", "push", "--include-untracked", "-m", &msg, "--"]
+            .into_iter().map(OsString::from).collect();
+        args.extend(dirty.modified.iter().cloned());
+        args.extend(dirty.untracked.iter().cloned());
+        let pushed = git_out(&item.path, &args).map(|_| ());
+        let previous = previous.first().map(|entry| entry.oid.as_str());
+        let oid = pushed.as_ref().ok().and_then(|_| new_stash_oid(repo, previous));
+        (oid, pushed)
+    };
+
+    recovery.stash = oid.clone();
+    recovery.stash_verified = oid.is_some();
+    recovery.stash_message = Some(msg.clone());
+    let mut note = match &oid {
+        Some(oid) => format!("stashed uncommitted work in {location}; recover with git stash apply {oid}"),
+        None => format!("stash OID unverified in {location}; inspect git stash list for {msg:?}"),
+    };
+    snapshot.stash.clone_from(&oid);
+    snapshot.stash_verified = recovery.stash_verified;
+    let _ = receipt.save_recovery(&snapshot, repo, &note);
+    let recorded = crate::backup::record(crate::backup::Backup {
+        id: String::new(),
+        at: now(),
+        kind: "stash".into(),
+        label: label.into(),
+        source: item.path.clone(),
+        item: Some(item.id.clone()),
+        path: None,
+        repo: Some(repo.into()),
+        r#ref: Some(msg),
+        oid: oid.clone(),
+        files: (dirty.modified.len() + dirty.untracked.len()) as u64,
+        bytes: 0,
+        exists: false,
+        unverified: oid.is_none(),
+    });
+    if let Ok(backup) = &recorded {
+        note.push_str(&format!(" (backup {})", backup.id));
+    }
+    notes.push(note);
+    let push_error = pushed.err().map(|error| format!("could not stash the worktree changes: {error}"));
+    let index_error = recorded.err().map(|error| format!("could not record worktree stash: {error}"));
+    if push_error.is_some() || index_error.is_some() {
+        return Err([push_error, index_error].into_iter().flatten().collect::<Vec<_>>().join(". ").into());
+    }
+    let oid = oid.ok_or("could not capture the new stash OID; left the worktree in place")?;
+    if !matches!(git::stash_by_oid(Path::new(repo), &oid), Some(Some(_))) {
+        return Err("could not verify the new stash OID in Git; left the worktree in place".into());
+    }
+    Ok(tracked_only.then_some(oid))
+}
+
+fn new_stash_oid(repo: &str, previous: Option<&str>) -> Option<String> {
+    let repo = Path::new(repo);
+    let tip = git::git(repo, &["rev-parse", "--verify", "refs/stash"], 5)?;
+    let oid = tip.trim();
+    if !git::is_oid(oid) || Some(oid) == previous {
+        return None;
+    }
+    // Another Git process can stash outside poo's run lock. Check the reflog transition
+    // independently of stash list so the OID can still be recorded if listing fails.
+    let reflog = git::git(repo, &["reflog", "show", "-2", "--format=%H", "refs/stash"], 5)?;
+    let mut entries = reflog.lines();
+    (entries.next() == Some(oid) && entries.next() == previous).then(|| oid.to_owned())
+}
+
+fn stashed_worktree_unchanged(wt: &Path, artifacts: &[PathBuf], tracked_stash: Option<&str>) -> bool {
+    let Some(dirty) = git::dirty_state(wt, artifacts) else { return false };
+    if !dirty.untracked.is_empty() {
+        return false;
+    }
+    let Some(oid) = tracked_stash else { return dirty.modified.is_empty() };
+    git::git(wt, &["diff", "--quiet", "--no-ext-diff", "--ignore-submodules=dirty", oid, "--"], 10).is_some()
+        && git::git(wt, &["diff", "--quiet", "--cached", "--no-ext-diff", &format!("{oid}^2"), "--"], 10).is_some()
+}
+
 /// Removes a linked worktree while keeping everything recoverable. Returns whether part of it
 /// is still being erased in the background.
-fn remove_worktree(item: &Item, cat: &Catalog, opts: &CleanOptions, notes: &mut Vec<String>) -> Result<bool, String> {
+fn remove_worktree<'a>(item: &'a Item, cat: &Catalog, opts: &CleanOptions, notes: &mut Vec<String>, evidence: &mut HistoryEvidence<'a>, receipt: &mut ItemRecorder<'_>) -> Result<bool, CleanFailure> {
     let mode = opts.mode;
     let cfgb = &opts.backup;
     let repo = item.repo.clone().ok_or("worktree has no repo")?;
@@ -843,7 +1114,7 @@ fn remove_worktree(item: &Item, cat: &Catalog, opts: &CleanOptions, notes: &mut 
         let (small, data) = crate::ignored::worktree(wt, listing, cfgb, cfgb.ignored_data, &|p: &Path| ex.explains(p))?;
         let mut files = small.clone();
         match data.refusal(cfgb) {
-            Some(e) if mode < RiskLevel::Danger => return Err(format!("{} (needs --dangerously-include-protected, which erases them)", e)),
+            Some(e) if mode < RiskLevel::Danger => return Err(CleanFailure::Refused(format!("{} (needs --dangerously-include-protected, which erases them)", e))),
             Some(e) => erased = Some(format!("erased {}", e.trim_start_matches("holds "))),
             None if cfgb.ignored_data => files.extend(data.files.iter().cloned()),
             None if !data.is_empty() => {
@@ -872,9 +1143,11 @@ fn remove_worktree(item: &Item, cat: &Catalog, opts: &CleanOptions, notes: &mut 
                 path: Some(dest.to_string_lossy().to_string()),
                 repo: Some(repo.clone()),
                 r#ref: None,
+                oid: None,
                 files: copied,
                 bytes: total,
                 exists: true,
+                unverified: false,
             })
             .map_err(|e| format!("could not record worktree backup: {}", e))?;
             let mut what = vec![];
@@ -891,52 +1164,52 @@ fn remove_worktree(item: &Item, cat: &Catalog, opts: &CleanOptions, notes: &mut 
     // 2. Re-check uncommitted work now. Build output poo knows about does not count.
     let artifacts = worktree_artifacts(item);
     let dirty = git::dirty_state(wt, &artifacts).ok_or("could not read git status")?;
-    if dirty.is_dirty() {
-        if mode < RiskLevel::Force {
-            return Err(format!("has uncommitted work ({}); needs --include-in-use, which stashes it first", dirty.summary()));
+    if let Some(reason) = dirty_refusal(&dirty, opts) {
+        return Err(CleanFailure::Refused(reason));
+    }
+    let checkout = LiveCheckout::read(item).ok_or_else(|| CleanFailure::Refused("could not verify the worktree before removal (could not read HEAD)".into()))?;
+    evidence.capture_checkout(item, &checkout);
+    if evidence.admitted_checkout.as_ref().is_some_and(|(head, branch)| {
+        checkout.head != *head || checkout.branch != *branch
+    }) {
+        let reason = git::unpushed_reason(Path::new(&repo), &checkout.head, &checkout.landing)
+            .unwrap_or_else(|| "worktree HEAD or branch changed during cleanup".into());
+        return Err(CleanFailure::Refused(reason));
+    }
+    let needs_rescue = || -> Result<bool, CleanFailure> {
+        if checkout.branch.is_some() {
+            return Ok(false);
         }
+        git::reachable(Path::new(&repo), &checkout.head).map(|reachable| !reachable)
+            .ok_or_else(|| CleanFailure::Refused("could not check which branches contain the detached head".into()))
+    };
+    let rescue_branch = if cfgb.rescue_branches && needs_rescue()? {
+        Some(format!("poo/{}-{}", label, now()))
+    } else {
+        None
+    };
+    let mut tracked_stash = None;
+    if dirty.is_dirty() {
         if cfgb.stash_dirty {
-            // Stash only the real work, never untracked build output, into the stash every
-            // checkout of the repo shares.
-            let msg = format!("poo: {} {}", label, iso8601(now()));
-            let mut args: Vec<OsString> = vec![
-                "--literal-pathspecs".into(), "stash".into(), "push".into(), "--include-untracked".into(),
-                "-m".into(), msg.clone().into(), "--".into(),
-            ];
-            args.extend(dirty.modified.iter().cloned());
-            args.extend(dirty.untracked.iter().cloned());
-            git_out(&item.path, &args)?;
-            let again = git::dirty_state(wt, &artifacts).ok_or("could not read git status after stashing")?;
-            if again.is_dirty() {
-                return Err(format!("stashed, but work remains ({}); left the worktree in place", again.summary()));
+            tracked_stash = stash_worktree(item, &label, &dirty, rescue_branch.as_deref(), notes, &mut evidence.recovery, receipt)?;
+            if !checkout.still_current(wt) {
+                evidence.checkout = None;
+                return Err(CleanFailure::Refused("worktree HEAD or branch changed during cleanup".into()));
             }
-            let b = crate::backup::record(crate::backup::Backup {
-                id: String::new(),
-                at: now(),
-                kind: "stash".into(),
-                label: label.clone(),
-                source: item.path.clone(),
-                item: Some(item.id.clone()),
-                path: None,
-                repo: Some(repo.clone()),
-                r#ref: Some(msg.clone()),
-                files: (dirty.modified.len() + dirty.untracked.len()) as u64,
-                bytes: 0,
-                exists: true,
-            }).map_err(|e| format!("could not record worktree stash: {}", e))?;
-            notes.push(format!("stashed uncommitted work as \"{}\" in {} (backup {})", msg, tilde(Path::new(&repo)), b.id));
-        } else if mode < RiskLevel::Danger {
-            return Err("has uncommitted work and backup.stash_dirty is off; needs --dangerously-include-protected, which discards it".into());
         } else {
             notes.push(format!("discarded uncommitted work ({}) because backup.stash_dirty is off", dirty.summary()));
         }
     }
-    // 3. Detached commits on no branch get a rescue branch. Asked now, not from the report:
-    // commits made after the scan count too.
-    if let Some(head) = unreachable_head(item)? {
+    // 3. Detached commits on no branch get a rescue branch at the verified head.
+    if rescue_branch.is_some() || needs_rescue()? {
+        let head = &checkout.head;
         if cfgb.rescue_branches {
-            let branch = format!("poo/{}-{}", label, now());
-            git_out(&repo, &["branch", &branch, &head])?;
+            let branch = rescue_branch.unwrap_or_else(|| format!("poo/{}-{}", label, now()));
+            git_out(&repo, &["branch", &branch, head])?;
+            evidence.recovery.rescue_branch = Some(branch.clone());
+            evidence.recovery.rescue_oid = Some(head.clone());
+            let note = format!("kept detached commits on branch {branch} at {head}");
+            let _ = receipt.save_recovery(&evidence.recovery, &repo, &note);
             let b = crate::backup::record(crate::backup::Backup {
                 id: String::new(),
                 at: now(),
@@ -947,11 +1220,17 @@ fn remove_worktree(item: &Item, cat: &Catalog, opts: &CleanOptions, notes: &mut 
                 path: None,
                 repo: Some(repo.clone()),
                 r#ref: Some(branch.clone()),
+                oid: Some(head.clone()),
                 files: 0,
                 bytes: 0,
                 exists: true,
-            }).map_err(|e| format!("could not record worktree rescue branch: {}", e))?;
-            notes.push(format!("kept detached commits on branch {} (backup {})", branch, b.id));
+                unverified: false,
+            });
+            notes.push(match &b {
+                Ok(backup) => format!("{note} (backup {})", backup.id),
+                Err(_) => note,
+            });
+            b.map_err(|e| format!("could not record worktree rescue branch: {e}"))?;
         } else if mode < RiskLevel::Danger {
             return Err("detached commits on no branch, and backup.rescue_branches is off; needs --dangerously-include-protected, which loses them".into());
         } else {
@@ -969,11 +1248,20 @@ fn remove_worktree(item: &Item, cat: &Catalog, opts: &CleanOptions, notes: &mut 
     let staged = stage_ignored(wt, ignored.as_deref());
     // 5. Remove. What is left is committed, stashed, ignored or known build output, so
     // --force only skips git's refusal over untracked build folders.
+    if cfgb.stash_dirty && !stashed_worktree_unchanged(wt, &artifacts, tracked_stash.as_deref()) {
+        let reason = "worktree changes could not be verified against the stash; left the worktree in place";
+        undo_worktree_staging(staged, reason)?;
+        return Err(CleanFailure::Refused(reason.into()));
+    }
+    if !checkout.still_current(wt) {
+        evidence.checkout = None;
+        let reason = "worktree HEAD or branch changed during cleanup";
+        undo_worktree_staging(staged, reason)?;
+        return Err(CleanFailure::Refused(reason.into()));
+    }
     if let Err(e) = git_out(&repo, &["worktree", "remove", "--force", &item.path]) {
-        return match staged.map(|s| s.undo()) {
-            Some(Err(stuck)) => Err(format!("{}; {}", e, stuck)),
-            _ => Err(e),
-        };
+        undo_worktree_staging(staged, &e)?;
+        return Err(e.into());
     }
     notes.extend(erased);
     let Some(staged) = staged else { return Ok(false) };
@@ -991,6 +1279,13 @@ fn remove_worktree(item: &Item, cat: &Catalog, opts: &CleanOptions, notes: &mut 
             Ok(false)
         }
     }
+}
+
+fn undo_worktree_staging(staged: Option<crate::delete::Staging>, reason: &str) -> Result<(), CleanFailure> {
+    if let Some(staging) = staged {
+        staging.undo().map_err(|e| format!("{reason}; {e}"))?;
+    }
+    Ok(())
 }
 
 /// Moves a worktree's ignored folders into a staging area on the same volume, so removing the
@@ -1030,12 +1325,12 @@ fn stage_ignored(wt: &Path, listing: Option<&[u8]>) -> Option<crate::delete::Sta
 
 /// Cleans one item. Returns the bytes measured as freed when the item says how to measure
 /// (owner commands re-measure their folder, snapshots the free space), otherwise None.
-fn perform(item: &Item, cat: &Catalog, opts: &CleanOptions, notes: &mut Vec<String>, erasing: &mut bool) -> Result<Option<u64>, String> {
+fn perform<'a>(item: &'a Item, cat: &Catalog, opts: &CleanOptions, notes: &mut Vec<String>, erasing: &mut bool, evidence: &mut HistoryEvidence<'a>, receipt: &mut ItemRecorder<'_>) -> Result<Option<u64>, CleanFailure> {
     let p = Path::new(&item.path);
     match item.action.kind {
         ActionKind::None => Err("this item has no clean action".into()),
-        ActionKind::Delete if opts.trash => trash_path(p).map(|_| None),
-        ActionKind::Trash => trash_path(p).map(|_| None),
+        ActionKind::Delete if opts.trash => trash_path(p).map(|_| None).map_err(Into::into),
+        ActionKind::Trash => trash_path(p).map(|_| None).map_err(Into::into),
         ActionKind::Delete => {
             let contents = item.meta.get("contents").and_then(|v| v.as_bool()).unwrap_or(false);
             *erasing = delete_path(p, contents, opts.background_delete, item.total_bytes)?;
@@ -1060,9 +1355,9 @@ fn perform(item: &Item, cat: &Catalog, opts: &CleanOptions, notes: &mut Vec<Stri
             }
             match probe {
                 crate::util::Probe::Yes => {}
-                crate::util::Probe::No(msg) if msg.is_empty() => return Err(format!("`{}` failed", shown(&argv))),
-                crate::util::Probe::No(msg) => return Err(format!("`{}` failed: {}", shown(&argv), msg)),
-                crate::util::Probe::Unknown(why) => return Err(why),
+                crate::util::Probe::No(msg) if msg.is_empty() => return Err(format!("`{}` failed", shown(&argv)).into()),
+                crate::util::Probe::No(msg) => return Err(format!("`{}` failed: {}", shown(&argv), msg).into()),
+                crate::util::Probe::Unknown(why) => return Err(why.into()),
             }
             let after = measure(item);
             let freed = match (item.meta.get("measure").and_then(|m| m.as_str()), before, after) {
@@ -1076,7 +1371,7 @@ fn perform(item: &Item, cat: &Catalog, opts: &CleanOptions, notes: &mut Vec<Stri
             Ok(freed)
         }
         ActionKind::WorktreeRemove => {
-            *erasing = remove_worktree(item, cat, opts, notes)?;
+            *erasing = remove_worktree(item, cat, opts, notes, evidence, receipt)?;
             Ok(None)
         }
     }
@@ -1203,6 +1498,42 @@ pub fn admit_static(item: &Item, cat: &Catalog, mode: RiskLevel, max_tier: Optio
 
 /// Why an item cannot be cleaned in this mode, or the warnings accepted to clean it.
 pub fn admit(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &[Proc]) -> Result<Vec<String>, String> {
+    admit_items(std::slice::from_ref(item), cat, opts, procs_list).next().unwrap()
+}
+
+pub fn admit_items<'a>(items: &'a [Item], cat: &'a Catalog, opts: &'a CleanOptions, procs_list: &'a [Proc])
+    -> impl Iterator<Item = Result<Vec<String>, String>> + 'a
+{
+    let mut checkouts = CheckoutChecks::default();
+    items.iter().map(move |item| {
+        admit_with_checkouts(item, cat, opts, procs_list, &mut checkouts, false)
+            .map(|(warnings, _)| warnings)
+            .map_err(|error| match error {
+                AdmissionFailure::Refused(reason) | AdmissionFailure::Skipped { reason, .. } => reason,
+            })
+    })
+}
+
+enum AdmissionFailure {
+    Refused(String),
+    Skipped { reason: String, warnings: Vec<String> },
+}
+
+fn admit_with_checkouts(
+    item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &[Proc], checkouts: &mut CheckoutChecks,
+    run_probe: bool,
+) -> Result<(Vec<String>, Option<CheckoutIdentity>), AdmissionFailure> {
+    let warnings = admission_warnings(item, cat, opts, procs_list).map_err(AdmissionFailure::Refused)?;
+    if run_probe {
+        if let Err(reason) = probe_ok(item, cat) {
+            return Err(AdmissionFailure::Skipped { reason, warnings });
+        }
+    }
+    let checkout = checkouts.check(item, opts).map_err(AdmissionFailure::Refused)?;
+    Ok((warnings, checkout))
+}
+
+fn admission_warnings(item: &Item, cat: &Catalog, opts: &CleanOptions, procs_list: &[Proc]) -> Result<Vec<String>, String> {
     // Snapshots are backups: never removed by a schedule or a hook, only when someone asks.
     let snapshot_cmd = item.action.command.as_ref().is_some_and(|c| c.iter().any(|a| a == "deletelocalsnapshots"));
     let report_only = item.report_only || cat.rule(&item.rule).is_some_and(|r| r.report_only);
@@ -1285,16 +1616,48 @@ pub fn not_started(opts: &CleanOptions) -> CleanResult {
         disk_free_before: free,
         disk_free_after: free,
         results: vec![],
+        notes: vec![],
         snapshot_note: None,
+        snapshot_warning: None,
         read_only: None,
     }
 }
 
-pub fn clean(items: &[Item], cat: &Catalog, opts: &CleanOptions) -> CleanResult {
-    clean_with(items, cat, opts, None)
+#[derive(Default)]
+pub struct RunContext<'a> {
+    pub plan: Option<&'a str>,
+    pub lock: Option<&'a crate::schedule::RunLock>,
+    pub allow_snapshot_failure: bool,
 }
 
-pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: Option<&dyn Fn(&CleanProgress)>) -> CleanResult {
+/// Start the receipt before touching the clean's items. The caller holds the run lock.
+pub fn clean_recorded(
+    items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: Option<&dyn Fn(&CleanProgress)>, context: RunContext<'_>,
+) -> Result<CleanResult, String> {
+    let before = crate::fsutil::disk_info(&home()).free;
+    let items = ordered_items(items);
+    let mut recorder = if opts.dry_run || read_only() {
+        Recorder::default()
+    } else {
+        Recorder::start(&items, &opts.actor, context.plan, before, opts.backup.auto_prune_days, context.allow_snapshot_failure, context.lock)?
+    };
+    let mut result = clean_ordered(&items, cat, opts, progress, before, &mut recorder);
+    recorder.finish(result.disk_free_after, result.cancelled, &result.notes);
+    result.snapshot_warning = recorder.warning;
+    Ok(result)
+}
+
+fn ordered_items(items: &[Item]) -> Vec<&Item> {
+    // Nested artifacts first, worktrees last, so git worktree remove sees fewer files.
+    let mut ordered: Vec<_> = items.iter().collect();
+    ordered.sort_by_key(|i| (i.action.kind == ActionKind::WorktreeRemove, std::cmp::Reverse(i.path.len())));
+    ordered
+}
+
+fn clean_ordered<'a>(
+    items: &[&'a Item], cat: &Catalog, opts: &CleanOptions, progress: Option<&dyn Fn(&CleanProgress)>,
+    before: u64, recorder: &mut Recorder,
+) -> CleanResult {
     let forced;
     let opts = if read_only() && !opts.dry_run {
         forced = CleanOptions { dry_run: true, ..opts.clone() };
@@ -1305,12 +1668,12 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
     let total_count = items.len();
     let total_bytes: u64 = items.iter().map(|i| i.total_bytes).sum();
     let mut cancelled = false;
+    let mut run_notes = Vec::new();
     if !opts.dry_run {
-        crate::backup::enforce(&opts.backup);
+        enforce_backup_retention(opts, &mut run_notes);
         // Folders an interrupted clean moved aside go back (or to the reaper) first.
         crate::delete::recover_staging();
     }
-    let before = crate::fsutil::disk_info(&home()).free;
     // Unknown means skip: without the process list poo cannot tell whether a build or an
     // app is using an item.
     let procs_known = procs::try_list();
@@ -1321,15 +1684,13 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
     let mut results = vec![];
     let mut freed = 0u64;
     let mut erasing_bytes = 0u64;
+    let mut checkouts = CheckoutChecks::default();
     // Bytes of batch items nested in a worktree are counted on their own, not twice.
     let nested_in = |wt: &Item| -> u64 {
         let prefix = format!("{}/", wt.path);
         items.iter().filter(|o| o.path.starts_with(&prefix)).map(|o| o.bytes).sum()
     };
-    // Nested artifacts first, worktrees last, so git worktree remove sees fewer files.
-    let mut ordered: Vec<&Item> = items.iter().collect();
-    ordered.sort_by_key(|i| (i.action.kind == ActionKind::WorktreeRemove, std::cmp::Reverse(i.path.len())));
-    for item in ordered {
+    for (idx, &item) in items.iter().enumerate() {
         if CANCEL.load(std::sync::atomic::Ordering::SeqCst) {
             cancelled = true;
             break;
@@ -1353,31 +1714,58 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
             procs_list = fresh.unwrap_or_default();
             procs_at = Instant::now();
         }
+        let mut evidence = HistoryEvidence::new(item);
+        let record = |recorder: &mut Recorder, evidence: &mut HistoryEvidence<'a>, outcome: HistoryOutcome<'_>, notes: &[String]| {
+            if evidence.checkout.is_none()
+                && item.action.kind == ActionKind::WorktreeRemove
+                && floor_check_rule(item, cat.rule(&item.rule), opts.mode, &opts.allowed_roots).is_ok()
+            {
+                if let Some(checkout) = LiveCheckout::read(item) {
+                    evidence.capture_checkout(item, &checkout);
+                }
+            }
+            let note = log_outcome(item, opts, evidence, &outcome, notes, recorder.name())
+                .err()
+                .map(|e| {
+                    let note = format!("{}: {e}", crate::runs::HISTORY_APPEND_ERROR);
+                    eprintln!("warning: {}: {note}", item.path);
+                    note
+                });
+            recorder.record(idx, outcome.status(), outcome.reason(), outcome.bytes(), note);
+        };
         let admitted = if procs_unknown {
-            Err("could not read the list of running processes, so poo cannot tell whether something is using this; skipped to be safe".to_string())
+            Err(AdmissionFailure::Refused("could not read the list of running processes, so poo cannot tell whether something is using this; skipped to be safe".into()))
         } else {
-            admit(item, cat, opts, &procs_list)
+            admit_with_checkouts(item, cat, opts, &procs_list, &mut checkouts, true)
         };
         match admitted {
-            Err(e) => {
-                if !opts.dry_run && (e.contains("could not tell") || procs_unknown) {
-                    log_skip(item, &opts.actor, opts.mode, &e);
-                    crate::telemetry::clean_skipped(item, &e, opts);
+            Err(AdmissionFailure::Refused(e)) => {
+                if !opts.dry_run {
+                    record(recorder, &mut evidence, HistoryOutcome::Refused(&e), &[]);
+                    if e.contains("could not tell") || procs_unknown {
+                        crate::telemetry::clean_skipped(item, &e, opts);
+                    }
                 }
                 res.reason = Some(e);
                 results.push(res);
                 continue;
             }
-            Ok(w) => res.warnings = w,
-        }
-        if let Err(e) = probe_ok(item, cat) {
-            if !opts.dry_run && e.contains("could not tell") {
-                log_skip(item, &opts.actor, opts.mode, &e);
-                crate::telemetry::clean_skipped(item, &e, opts);
+            Err(AdmissionFailure::Skipped { reason, warnings }) => {
+                if !opts.dry_run {
+                    record(recorder, &mut evidence, HistoryOutcome::Skipped(&reason), &[]);
+                    if reason.contains("could not tell") {
+                        crate::telemetry::clean_skipped(item, &reason, opts);
+                    }
+                }
+                res.warnings = warnings;
+                res.reason = Some(reason);
+                results.push(res);
+                continue;
             }
-            res.reason = Some(e);
-            results.push(res);
-            continue;
+            Ok((warnings, checkout)) => {
+                res.warnings = warnings;
+                evidence.admitted_checkout = checkout;
+            }
         }
         if opts.dry_run {
             res.status = "would-clean".into();
@@ -1387,14 +1775,14 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
         }
         let mut notes = vec![];
         let mut erasing = false;
-        match perform(item, cat, opts, &mut notes, &mut erasing) {
+        match perform(item, cat, opts, &mut notes, &mut erasing, &mut evidence, &mut recorder.item(idx)) {
             // The owner's command ran but its folder did not shrink: what is left is what the
             // tool keeps on purpose (Homebrew keeps recent downloads). Not a clean, and not a
             // failure; the item stays listed with the reason.
             Ok(Some(0)) if item.total_bytes > 0 && item.meta.get("measure").and_then(|m| m.as_str()) == Some("path") => {
                 let cmd = command_argv(item).map(|a| shown(&a)).unwrap_or_else(|| "its command".into());
                 let why = format!("`{}` ran but removed nothing; what is left is what the tool keeps for now", cmd);
-                log_skip(item, &opts.actor, opts.mode, &why);
+                record(recorder, &mut evidence, HistoryOutcome::Skipped(&why), &notes);
                 // Until the folder grows, scans stop offering what the tool will not let go.
                 remember_kept(&item.path, item.total_bytes, &cmd);
                 res.bytes = 0;
@@ -1410,14 +1798,20 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
                 if erasing {
                     erasing_bytes += res.bytes;
                 }
-                log_history(item, &opts.actor, opts.mode, &notes, res.bytes);
+                record(recorder, &mut evidence, HistoryOutcome::Cleaned(res.bytes), &notes);
             }
-            Err(e) if e == GONE => {
+            Err(CleanFailure::Refused(e)) => {
+                record(recorder, &mut evidence, HistoryOutcome::Refused(&e), &notes);
                 res.bytes = 0;
                 res.reason = Some(e);
             }
-            Err(e) => {
-                log_failure(item, &opts.actor, opts.mode, &e);
+            Err(CleanFailure::Failed(e)) if e == GONE => {
+                record(recorder, &mut evidence, HistoryOutcome::Skipped(&e), &notes);
+                res.bytes = 0;
+                res.reason = Some(e);
+            }
+            Err(CleanFailure::Failed(e)) => {
+                record(recorder, &mut evidence, HistoryOutcome::Failed(&e), &notes);
                 crate::telemetry::clean_failed(item, &e, opts);
                 res.status = "failed".into();
                 res.reason = Some(e);
@@ -1432,7 +1826,7 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
     }
     if !opts.dry_run {
         // New backups may push past the budget.
-        crate::backup::enforce(&opts.backup);
+        enforce_backup_retention(opts, &mut run_notes);
     }
     // A detached reaper erases what this clean (or an interrupted earlier one) buried.
     let graveyard_busy = !opts.dry_run && opts.background_delete && !crate::delete::pending().is_empty();
@@ -1459,8 +1853,24 @@ pub fn clean_with(items: &[Item], cat: &Catalog, opts: &CleanOptions, progress: 
         disk_free_before: before,
         disk_free_after: after,
         results,
+        notes: run_notes,
         snapshot_note,
+        snapshot_warning: None,
         read_only: (read_only() && opts.dry_run).then(|| READ_ONLY_NOTE.to_string()),
+    }
+}
+
+fn enforce_backup_retention(opts: &CleanOptions, notes: &mut Vec<String>) {
+    let failures = match crate::backup::enforce(&opts.backup) {
+        Ok(result) => result.failed.into_iter()
+            .map(|(id, error)| format!("backup retention kept {id}: {error}"))
+            .collect(),
+        Err(error) => vec![format!("could not enforce backup retention: {error:#}")],
+    };
+    for note in failures {
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
     }
 }
 
@@ -1516,23 +1926,6 @@ fn snapshot_hint_counts_only_time_machine_snapshots() {
 
 /// Items skipped because a probe or guard could not answer are kept in the history with
 /// zero bytes, so "why was this left?" has an answer later.
-fn log_skip(item: &Item, actor: &str, mode: RiskLevel, reason: &str) {
-    append_history(serde_json::json!({
-        "at": now(),
-        "actor": actor,
-        "mode": mode,
-        "status": "skipped",
-        "reason": reason,
-        "id": item.id,
-        "path": item.path,
-        "name": item.name,
-        "rule": item.rule,
-        "bucket": item.bucket,
-        "tier": item.tier,
-        "bytes": 0,
-    }));
-}
-
 /// How long a folder whose owner's command removed nothing stays off the offer list.
 pub const KEPT_FOR: i64 = 7 * 86400;
 
@@ -1588,54 +1981,173 @@ fn forget_kept(path: &str) {
 }
 
 /// Appends one line in a single write, so cleans running side by side never interleave.
-fn append_history(line: serde_json::Value) {
-    let p = state_dir().join("history.jsonl");
-    let _ = std::fs::create_dir_all(p.parent().unwrap());
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-        let _ = f.write_all(format!("{}\n", line).as_bytes());
+fn append_history(line: serde_json::Value) -> std::io::Result<()> {
+    let dir = state_dir();
+    std::fs::create_dir_all(&dir)?;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("history.jsonl"))?;
+    file.write_all(format!("{}\n", line).as_bytes())
+}
+
+#[derive(Serialize)]
+struct CheckoutEvidence {
+    branch: Option<String>,
+    head: String,
+    landed: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pr: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    merged_head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ahead: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pushed: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct HistoryEvidence<'a> {
+    tier_reasons: &'a [String],
+    last_used: Option<i64>,
+    cost: Cost,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo: Option<&'a str>,
+    #[serde(flatten)]
+    checkout: Option<CheckoutEvidence>,
+    #[serde(flatten)]
+    recovery: WorktreeRecovery,
+    #[serde(skip)]
+    admitted_checkout: Option<CheckoutIdentity>,
+}
+
+impl<'a> HistoryEvidence<'a> {
+    fn new(item: &'a Item) -> Self {
+        Self {
+            tier_reasons: &item.reasons,
+            last_used: item.last_used,
+            cost: item.cost,
+            repo: None,
+            checkout: None,
+            recovery: WorktreeRecovery::default(),
+            admitted_checkout: None,
+        }
+    }
+
+    fn capture_checkout(&mut self, item: &'a Item, checkout: &LiveCheckout) {
+        let Some(repo) = item.repo.as_deref() else { return };
+        self.repo = Some(repo);
+        let path = Path::new(repo);
+        let landed = checkout.landing.evidence();
+        let ahead = match landed {
+            Some(git::Landed::Pr { extra, .. }) => *extra,
+            Some(landing) if landing.complete() => Some(0),
+            _ => checkout.default_target.as_ref()
+                .and_then(|base| git::commits_after(path, base, &checkout.head)),
+        };
+        self.last_used = self.last_used.max(git::last_activity(Path::new(&item.path)));
+        self.checkout = Some(CheckoutEvidence {
+            branch: checkout.branch.clone(),
+            head: checkout.head.clone(),
+            landed: checkout.landing.tag(),
+            pr: match landed {
+                Some(git::Landed::Pr { number, .. }) => Some(*number),
+                _ => None,
+            },
+            merged_head: checkout.landing.merged_head.clone(),
+            ahead,
+            pushed: git::commits_on_no_remote(path, &checkout.head).map(|count| count == 0),
+        });
     }
 }
 
-fn log_history(item: &Item, actor: &str, mode: RiskLevel, notes: &[String], bytes: u64) {
-    append_history(serde_json::json!({
+enum HistoryOutcome<'a> {
+    Cleaned(u64),
+    Skipped(&'a str),
+    Refused(&'a str),
+    Failed(&'a str),
+}
+
+impl HistoryOutcome<'_> {
+    fn status(&self) -> Outcome {
+        match self {
+            Self::Cleaned(..) => Outcome::Cleaned,
+            Self::Skipped(_) => Outcome::Skipped,
+            Self::Refused(_) => Outcome::Refused,
+            Self::Failed(_) => Outcome::Failed,
+        }
+    }
+
+    fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Cleaned(..) => None,
+            Self::Skipped(reason) | Self::Refused(reason) | Self::Failed(reason) => Some(reason),
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Cleaned(bytes) => *bytes,
+            _ => 0,
+        }
+    }
+}
+
+fn log_outcome(item: &Item, opts: &CleanOptions, evidence: &HistoryEvidence<'_>, outcome: &HistoryOutcome<'_>, notes: &[String], run: Option<&str>) -> std::io::Result<()> {
+    let mut row = serde_json::json!({
         "at": now(),
-        "actor": actor,
-        "mode": mode,
+        "actor": opts.actor,
+        "mode": opts.mode,
         "id": item.id,
         "path": item.path,
         "name": item.name,
         "rule": item.rule,
         "bucket": item.bucket,
         "tier": item.tier,
-        "bytes": bytes,
-        "notes": notes,
-    }));
+        "bytes": outcome.bytes(),
+        "evidence": evidence,
+    });
+    if let Some(run) = run {
+        row["run"] = serde_json::json!(run);
+    }
+    if !notes.is_empty() || matches!(outcome, HistoryOutcome::Cleaned(_)) {
+        row["notes"] = serde_json::json!(notes);
+    }
+    if !matches!(outcome, HistoryOutcome::Cleaned(_)) {
+        row["status"] = serde_json::json!(outcome.status());
+        row["reason"] = serde_json::json!(outcome.reason());
+    }
+    append_history(row)
 }
 
-/// Failed items are kept in the history with zero bytes and the error, so a clean that
-/// "did nothing" can be traced afterwards (`poo history`).
-fn log_failure(item: &Item, actor: &str, mode: RiskLevel, reason: &str) {
-    append_history(serde_json::json!({
-        "at": now(),
-        "actor": actor,
-        "mode": mode,
-        "status": "failed",
-        "reason": reason,
-        "id": item.id,
-        "path": item.path,
-        "name": item.name,
-        "rule": item.rule,
-        "bucket": item.bucket,
-        "tier": item.tier,
-        "bytes": 0,
-    }));
+pub(crate) fn read_history() -> std::io::Result<Vec<(usize, Option<serde_json::Value>)>> {
+    let data = match std::fs::read(state_dir().join("history.jsonl")) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e),
+    };
+    let mut rows: Vec<_> = data.split_inclusive(|&b| b == b'\n').enumerate()
+        .map(|(index, line)| (index + 1, serde_json::from_slice(line).ok())).collect();
+    rows.reverse();
+    Ok(rows)
 }
 
-pub fn history(limit: usize) -> Vec<serde_json::Value> {
-    let p = state_dir().join("history.jsonl");
-    let text = std::fs::read_to_string(p).unwrap_or_default();
-    let mut v: Vec<serde_json::Value> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
-    v.reverse();
-    v.truncate(limit);
-    v
+pub enum HistoryRows<'a> {
+    All,
+    WithoutRefusals,
+    Status(&'a str),
+}
+
+pub fn history(limit: usize, selection: HistoryRows<'_>) -> Vec<serde_json::Value> {
+    read_history()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(_, row)| row)
+        .filter(|row| {
+            let status = row["status"].as_str().unwrap_or("cleaned");
+            match selection {
+                HistoryRows::All => true,
+                HistoryRows::WithoutRefusals => status != "refused",
+                HistoryRows::Status(expected) => status == expected,
+            }
+        })
+        .take(limit)
+        .collect()
 }

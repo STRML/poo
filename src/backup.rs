@@ -2,11 +2,12 @@
 //! uncommitted work and rescue branches. Each is recorded so people can list, restore
 //! and prune them later.
 
+use crate::audit::{branch_tip, Lookup};
 use crate::config::state_dir;
 use crate::util::{now, short_hash, tilde};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,9 +27,11 @@ pub struct Backup {
     /// Repository holding the stash or branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
-    /// Branch name, or the stash message used to find the stash.
+    /// Branch name or stash label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r#ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oid: Option<String>,
     #[serde(default)]
     pub files: u64,
     #[serde(default)]
@@ -36,10 +39,24 @@ pub struct Backup {
     /// Filled in when listing.
     #[serde(default)]
     pub exists: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unverified: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 pub fn dir() -> PathBuf {
     state_dir().join("backups")
+}
+
+pub fn lock_mutation(dry_run: bool) -> std::result::Result<Option<crate::schedule::RunLock>, crate::schedule::Busy> {
+    if dry_run || crate::clean::read_only() {
+        return Ok(None);
+    }
+    crate::schedule::RunLock::acquire_wait("backups", std::time::Duration::ZERO, &|_| {}, &|| false)
+        .map(Some)
 }
 
 /// Creates a new, empty dated folder for one backup: backups/2026-11-15/194407-label.
@@ -66,16 +83,16 @@ pub fn new_folder(label: &str) -> std::io::Result<PathBuf> {
 
 /// Applies the age limit and the size budget from config. Stashes and branches are only
 /// pruned by age, and only when `auto_prune_git` is on.
-pub fn enforce(cfg: &crate::config::BackupConfig) -> PruneResult {
+pub fn enforce(cfg: &crate::config::BackupConfig) -> Result<PruneResult> {
     let mut res = PruneResult { pruned: vec![], failed: vec![], freed_bytes: 0, dry_run: false };
     if cfg.auto_prune_days > 0 {
-        let r = prune(&[], Some(cfg.auto_prune_days), !cfg.auto_prune_git, false);
+        let r = prune(&[], Some(cfg.auto_prune_days), !cfg.auto_prune_git, false)?;
         res.pruned.extend(r.pruned);
         res.failed.extend(r.failed);
         res.freed_bytes += r.freed_bytes;
     }
     if cfg.max_backup_bytes > 0 {
-        let mut files: Vec<Backup> = read_all().into_iter().filter(|b| b.kind == "files").collect();
+        let mut files: Vec<Backup> = read_all()?.into_iter().filter(|b| b.kind == "files").collect();
         files.sort_by_key(|b| b.at);
         let mut total: u64 = files.iter().map(|b| b.bytes).sum();
         let mut drop = vec![];
@@ -87,13 +104,13 @@ pub fn enforce(cfg: &crate::config::BackupConfig) -> PruneResult {
             drop.push(b.id.clone());
         }
         if !drop.is_empty() {
-            let r = prune(&drop, None, true, false);
+            let r = prune(&drop, None, true, false)?;
             res.pruned.extend(r.pruned);
             res.failed.extend(r.failed);
             res.freed_bytes += r.freed_bytes;
         }
     }
-    res
+    Ok(res)
 }
 
 pub fn total_bytes(list: &[Backup]) -> u64 {
@@ -116,68 +133,210 @@ pub fn record(mut b: Backup) -> Result<Backup> {
     Ok(b)
 }
 
-fn read_all() -> Vec<Backup> {
-    std::fs::read_to_string(index_path())
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect()
+fn read_all() -> Result<Vec<Backup>> {
+    parse_index(&read_index()?).filter_map(|(_, record)| record).collect()
+}
+
+fn read_index() -> Result<Vec<u8>> {
+    let index = index_path();
+    match std::fs::read(&index) {
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+            && std::fs::symlink_metadata(&index).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => Ok(vec![]),
+        Err(error) => Err(error).with_context(|| format!("reading {}", index.display())),
+    }
+}
+
+fn parse_index(bytes: &[u8]) -> impl Iterator<Item = (&[u8], Option<Result<Backup>>)> {
+    let index = index_path();
+    bytes.split_inclusive(|byte| *byte == b'\n').enumerate().map(move |(n, line)| {
+        let record = (!line.iter().all(u8::is_ascii_whitespace)).then(|| {
+            serde_json::from_slice(line)
+                .with_context(|| format!("reading {} line {}", index.display(), n + 1))
+        });
+        (line, record)
+    })
+}
+
+pub(crate) fn read_available() -> Result<(Vec<Backup>, Vec<String>)> {
+    let mut records = Vec::new();
+    let mut warnings = Vec::new();
+    for record in parse_index(&read_index()?).filter_map(|(_, record)| record) {
+        match record {
+            Ok(backup) => records.push(backup),
+            Err(error) => warnings.push(format!("{error:#}")),
+        }
+    }
+    Ok((records, warnings))
 }
 
 fn write_all(list: &[Backup]) -> Result<()> {
-    std::fs::create_dir_all(dir())?;
-    let tmp = index_path().with_extension(format!("jsonl.tmp-{}", std::process::id()));
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     for b in list {
-        text.push_str(&serde_json::to_string(b)?);
-        text.push('\n');
+        serde_json::to_writer(&mut bytes, b)?;
+        bytes.push(b'\n');
     }
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(tmp, index_path())?;
+    write_index(&bytes)
+}
+
+fn write_index(bytes: &[u8]) -> Result<()> {
+    let index = index_path();
+    let tmp = index.with_extension(format!("jsonl.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(tmp, &index).with_context(|| format!("updating {}", index.display()))?;
     Ok(())
 }
 
-fn git(dir: &str, args: &[&str]) -> Option<String> {
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// `stash@{n}` currently holding the stash with this message.
-fn find_stash(repo: &str, message: &str) -> Option<String> {
-    let out = git(repo, &["stash", "list", "--format=%gd%x00%gs"])?;
-    out.lines().find_map(|l| {
-        let (r, subject) = l.split_once('\0')?;
-        subject.ends_with(message).then(|| r.to_string())
-    })
+fn find_stash(b: &Backup) -> Option<Option<crate::providers::git::StashEntry>> {
+    crate::providers::git::stash_by_oid(available_repo(b)?, b.oid.as_deref()?)
 }
 
-fn exists(b: &Backup) -> bool {
-    match b.kind.as_str() {
-        "files" => b.path.as_deref().map_or(false, |p| Path::new(p).exists()),
-        "stash" => match (&b.repo, &b.r#ref) {
-            (Some(repo), Some(msg)) => find_stash(repo, msg).is_some(),
-            _ => false,
-        },
-        "branch" => match (&b.repo, &b.r#ref) {
-            (Some(repo), Some(br)) => git(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{}", br)]).is_some(),
-            _ => false,
-        },
-        _ => false,
+fn rescue_presence(b: &Backup) -> Option<bool> {
+    crate::audit::rescue_presence(available_repo(b)?, b.r#ref.as_deref()?, b.oid.as_deref())
+}
+
+fn available_repo(b: &Backup) -> Option<&Path> {
+    let repo = Path::new(b.repo.as_deref()?);
+    matches!(crate::audit::repo_state(repo), crate::audit::Lookup::Present(())).then_some(repo)
+}
+
+fn files_presence(path: &Path) -> Option<bool> {
+    match std::fs::read_dir(path) {
+        Ok(_) => Some(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+            && std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => Some(false),
+        Err(_) => None,
     }
 }
 
-/// All recorded backups that still exist, newest first.
-pub fn list() -> Vec<Backup> {
-    let mut v: Vec<Backup> = read_all()
+fn exists(b: &Backup) -> Option<bool> {
+    match b.kind.as_str() {
+        "files" => files_presence(Path::new(b.path.as_deref()?)),
+        "stash" => Some(find_stash(b)?.is_some()),
+        "branch" => rescue_presence(b),
+        _ => None,
+    }
+}
+
+/// Recorded backups that exist or could not be checked, newest first.
+pub fn list() -> Result<Vec<Backup>> {
+    let (backups, warnings) = list_with_warnings()?;
+    print_warnings(&warnings);
+    Ok(backups)
+}
+
+pub fn list_with_warnings() -> Result<(Vec<Backup>, Vec<String>)> {
+    let (records, warnings) = read_available()?;
+    let mut v: Vec<Backup> = records
         .into_iter()
         .map(|mut b| {
-            b.exists = exists(&b);
+            let presence = exists(&b);
+            b.exists = presence == Some(true);
+            b.unverified = presence.is_none();
             b
         })
-        .filter(|b| b.exists)
+        .filter(|b| b.exists || b.unverified)
         .collect();
-    v.sort_by(|a, b| b.at.cmp(&a.at));
-    v
+    v.sort_by_key(|b| std::cmp::Reverse(b.at));
+    Ok((v, warnings))
+}
+
+pub fn print_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+}
+
+pub fn find(id: &str) -> Result<(Option<Backup>, Vec<String>)> {
+    let (records, warnings) = read_available()?;
+    Ok((records.into_iter().find(|backup| backup.id == id), warnings))
+}
+
+pub fn forget(id: &str, dry_run: bool) -> Result<bool> {
+    let bytes = read_index()?;
+    let mut keep = Vec::new();
+    let mut found = false;
+    for (line, record) in parse_index(&bytes) {
+        if record.is_some_and(|record| record.is_ok_and(|backup| backup.id == id)) {
+            found = true;
+        } else {
+            keep.extend_from_slice(line);
+        }
+    }
+    if found && !dry_run && !crate::clean::read_only() {
+        write_index(&keep)?;
+    }
+    Ok(found)
+}
+
+fn prune_branch(b: &Backup, dry_run: bool) -> Result<bool> {
+    let repo = available_repo(b).ok_or_else(|| anyhow!("could not read the rescue repository"))?;
+    let branch = b.r#ref.as_deref().filter(|name| name.starts_with("poo/"))
+        .ok_or_else(|| anyhow!("no branch name created by poo was recorded"))?;
+    let oid = b.oid.as_deref().filter(|oid| crate::providers::git::is_oid(oid))
+        .ok_or_else(|| anyhow!("no valid rescue commit was recorded"))?;
+    let reference = format!("refs/heads/{branch}");
+    match branch_tip(repo, &reference) {
+        Lookup::Absent => return Ok(false),
+        Lookup::Unknown => bail!("could not read rescue branch {branch}"),
+        Lookup::Present(tip) if tip != oid => bail!("rescue branch {branch} tip changed from the recorded commit {oid} to {tip}"),
+        Lookup::Present(_) => {}
+    }
+    let checkout = git(repo, &["branch", "--list", "--format=%(worktreepath)", "--", branch])
+        .ok_or_else(|| anyhow!("could not check whether rescue branch {branch} is checked out"))?;
+    if checkout != "\n" || branch_in_git_operation(repo, branch, &reference)? {
+        bail!("rescue branch {branch} is in use or could not be verified free to delete");
+    }
+    if !dry_run {
+        git(repo, &["update-ref", "--no-deref", "-d", &reference, oid])
+            .ok_or_else(|| anyhow!("could not delete rescue branch {branch} at {oid}"))?;
+    }
+    Ok(true)
+}
+
+fn branch_in_git_operation(repo: &Path, branch: &str, reference: &str) -> Result<bool> {
+    let common = git(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .ok_or_else(|| anyhow!("could not locate the worktree state for rescue branch {branch}"))?;
+    let common = Path::new(common.trim_end_matches('\n'));
+    if operation_uses_branch(common, branch, reference)? {
+        return Ok(true);
+    }
+    let worktrees = match std::fs::read_dir(common.join("worktrees")) {
+        Ok(worktrees) => worktrees,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in worktrees {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() && operation_uses_branch(&entry.path(), branch, reference)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn operation_uses_branch(git_dir: &Path, branch: &str, reference: &str) -> Result<bool> {
+    // Git detaches HEAD during rebase and bisect, so %(worktreepath) alone misses these branches.
+    for (file, expected) in [
+        ("rebase-merge/head-name", reference),
+        ("rebase-apply/head-name", reference),
+        ("rebase-merge/update-refs", reference),
+        ("BISECT_START", branch),
+    ] {
+        let path = git_dir.join(file);
+        match std::fs::read_to_string(&path) {
+            Ok(text) if text.lines().any(|line| line == expected) => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+    Ok(false)
 }
 
 fn remove(b: &Backup) -> Result<()> {
@@ -194,20 +353,35 @@ fn remove(b: &Backup) -> Result<()> {
             }
         }
         "stash" => {
-            let (repo, msg) = (b.repo.as_deref().unwrap_or(""), b.r#ref.as_deref().unwrap_or(""));
-            let r = find_stash(repo, msg).ok_or_else(|| anyhow!("stash not found"))?;
-            git(repo, &["stash", "drop", &r]).ok_or_else(|| anyhow!("git stash drop {} failed", r))?;
-        }
-        "branch" => {
-            let (repo, br) = (b.repo.as_deref().unwrap_or(""), b.r#ref.as_deref().unwrap_or(""));
-            if !br.starts_with("poo/") {
-                bail!("refusing to delete branch {} not created by poo", br);
+            let entry = find_stash(b).ok_or_else(|| anyhow!("could not verify stash OID"))?
+                .ok_or_else(|| anyhow!("stash not found"))?;
+            let repo = Path::new(b.repo.as_deref().unwrap_or_default());
+            let current = git(repo, &["rev-parse", "--verify", &entry.selector]);
+            if current.as_deref().map(str::trim) != Some(&entry.oid) {
+                bail!("stash list changed during prune");
             }
-            git(repo, &["branch", "-D", br]).ok_or_else(|| anyhow!("git branch -D {} failed", br))?;
+            git(repo, &["stash", "drop", &entry.selector])
+                .ok_or_else(|| anyhow!("git stash drop {} failed", entry.selector))?;
         }
         k => bail!("unknown backup kind {}", k),
     }
     Ok(())
+}
+
+fn prune_one(b: &Backup, dry_run: bool) -> Result<u64> {
+    if b.kind == "branch" {
+        return Ok(if prune_branch(b, dry_run)? { b.bytes } else { 0 });
+    }
+    match exists(b) {
+        Some(false) => Ok(0),
+        None => bail!("could not verify {} backup identity", b.kind),
+        Some(true) => {
+            if !dry_run {
+                remove(b)?;
+            }
+            Ok(b.bytes)
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -220,12 +394,12 @@ pub struct PruneResult {
 
 /// Prunes backups by id, or every backup older than `older_than_days` (files kind only when
 /// `files_only`, which automatic pruning uses so stashes and branches stay until a person acts).
-pub fn prune(ids: &[String], older_than_days: Option<u32>, files_only: bool, dry_run: bool) -> PruneResult {
+pub fn prune(ids: &[String], older_than_days: Option<u32>, files_only: bool, dry_run: bool) -> Result<PruneResult> {
     let dry_run = dry_run || crate::clean::read_only();
-    let all = read_all();
+    let all = read_all()?;
     let cutoff = older_than_days.map(|d| now() - d as i64 * 86400);
     let selected = |b: &Backup| {
-        (ids.contains(&b.id) || cutoff.map_or(false, |c| b.at < c)) && (!files_only || b.kind == "files")
+        (ids.contains(&b.id) || cutoff.is_some_and(|c| b.at < c)) && (!files_only || b.kind == "files")
     };
     let mut res = PruneResult { pruned: vec![], failed: vec![], freed_bytes: 0, dry_run };
     let mut keep = vec![];
@@ -234,21 +408,10 @@ pub fn prune(ids: &[String], older_than_days: Option<u32>, files_only: bool, dry
             keep.push(b);
             continue;
         }
-        if dry_run {
-            res.pruned.push(b.id.clone());
-            res.freed_bytes += b.bytes;
-            keep.push(b);
-            continue;
-        }
-        match remove(&b) {
-            Ok(()) => {
+        match prune_one(&b, dry_run) {
+            Ok(freed_bytes) => {
                 res.pruned.push(b.id.clone());
-                res.freed_bytes += b.bytes;
-            }
-            Err(e) if !exists(&b) => {
-                // Already gone: drop the record.
-                let _ = e;
-                res.pruned.push(b.id.clone());
+                res.freed_bytes += freed_bytes;
             }
             Err(e) => {
                 res.failed.push((b.id.clone(), e.to_string()));
@@ -256,16 +419,23 @@ pub fn prune(ids: &[String], older_than_days: Option<u32>, files_only: bool, dry
             }
         }
     }
-    if !dry_run {
-        let _ = write_all(&keep);
+    if !dry_run && !res.pruned.is_empty() {
+        write_all(&keep)?;
     }
-    res
+    Ok(res)
 }
 
 /// Copies a files backup back into its source folder, or into `to` (an existing folder, such
 /// as the worktree recreated elsewhere), without overwriting anything.
 pub fn restore(id: &str, to: Option<&Path>) -> Result<(String, u64)> {
-    let b = read_all().into_iter().find(|b| b.id == id).ok_or_else(|| anyhow!("no backup `{}`", id))?;
+    let (record, warnings) = find(id)?;
+    print_warnings(&warnings);
+    let record = record.ok_or_else(|| anyhow!("no backup `{id}`"))?;
+    restore_record(&record, to)
+}
+
+pub fn restore_record(b: &Backup, to: Option<&Path>) -> Result<(String, u64)> {
+    let id = &b.id;
     if to.is_some() && b.kind != "files" {
         bail!("--to only applies to file backups; backup `{}` is a {}", id, b.kind);
     }
@@ -286,7 +456,7 @@ pub fn restore(id: &str, to: Option<&Path>) -> Result<(String, u64)> {
                 );
             }
             let mut n = 0;
-            for f in walk(&from) {
+            for f in walk(&from).with_context(|| format!("reading file backup {}", tilde(&from)))? {
                 let rel = f.strip_prefix(&from)?;
                 let dest = to.join(rel);
                 if dest.exists() {
@@ -298,33 +468,41 @@ pub fn restore(id: &str, to: Option<&Path>) -> Result<(String, u64)> {
             }
             Ok((format!("restored {} into {}", crate::util::plural(n, "file"), tilde(&to)), n))
         }
-        "stash" => Ok((
-            format!(
-                "recreate the worktree, then in it run: git stash apply \"{}\" (find it with git stash list in {})",
-                find_stash(b.repo.as_deref().unwrap_or(""), b.r#ref.as_deref().unwrap_or("")).unwrap_or_default(),
-                tilde(Path::new(b.repo.as_deref().unwrap_or("")))
-            ),
-            0,
-        )),
-        "branch" => Ok((
-            format!("the commits are on branch {}: git worktree add <path> {}", b.r#ref.clone().unwrap_or_default(), b.r#ref.clone().unwrap_or_default()),
-            0,
-        )),
+        "stash" => {
+            let repo = tilde(Path::new(b.repo.as_deref().unwrap_or_default()));
+            let message = match find_stash(b) {
+                Some(Some(entry)) => format!("recreate the worktree, then in it run: git stash apply {} (stash in {repo})", entry.oid),
+                Some(None) => bail!("stash not found in {repo}"),
+                None => {
+                    let hint = b.oid.as_deref().or(b.r#ref.as_deref()).unwrap_or_default();
+                    format!("unverified stash in {repo}. Inspect git stash list --format='%H %gs' for {hint:?} before restoring.")
+                }
+            };
+            Ok((message, 0))
+        }
+        "branch" => {
+            let branch = b.r#ref.as_deref().unwrap_or_default();
+            let message = match rescue_presence(b) {
+                Some(true) => format!("the commits are on branch {branch}: git worktree add <path> {branch}"),
+                Some(false) => bail!("rescue branch {branch} no longer preserves the recorded head"),
+                None => format!("unverified rescue branch {branch}; inspect its history before restoring"),
+            };
+            Ok((message, 0))
+        }
         _ => bail!("unknown backup kind"),
     }
 }
 
-fn walk(d: &Path) -> Vec<PathBuf> {
+fn walk(d: &Path) -> io::Result<Vec<PathBuf>> {
     let mut out = vec![];
-    if let Ok(rd) = std::fs::read_dir(d) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                out.extend(walk(&p));
-            } else {
-                out.push(p);
-            }
+    for entry in std::fs::read_dir(d)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            out.extend(walk(&path)?);
+        } else {
+            out.push(path);
         }
     }
-    out
+    Ok(out)
 }

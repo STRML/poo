@@ -4,6 +4,9 @@
 //! process-wide.
 #![cfg(target_os = "macos")]
 
+mod clean_support;
+
+use clean_support::clean;
 use poo::catalog;
 use poo::clean::{self, CleanOptions};
 use poo::config::Config;
@@ -66,7 +69,7 @@ cost = "none"
     assert!(Command::new("chflags").arg("uchg").arg(home.join("tools/stuck")).status().unwrap().success());
     let fail = item(&stuck, "fake.cache", serde_json::json!({"kind": "delete"}), 4_096);
 
-    let res = clean::clean(&[cmd, gone, fail], &cat, &opts);
+    let res = clean(&[cmd, gone, fail], &cat, &opts);
     let _ = Command::new("chflags").arg("nouchg").arg(home.join("tools/stuck")).status();
     let by = |p: &Path| res.results.iter().find(|r| r.path == p.to_string_lossy()).unwrap().clone();
 
@@ -81,7 +84,7 @@ cost = "none"
     assert_eq!(res.failed, 1);
     assert_eq!(res.freed_bytes, 0, "nothing was freed");
 
-    let history = clean::history(20);
+    let history = clean::history(20, clean::HistoryRows::All);
     assert!(history.iter().any(|h| h["status"] == "failed" && h["path"] == stuck.to_string_lossy().as_ref() && h["reason"].is_string()), "{:?}", history);
     assert!(history.iter().all(|h| h["bytes"].as_u64() == Some(0)), "no history line claims freed space: {:?}", history);
     let _ = std::fs::remove_dir_all(&base);

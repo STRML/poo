@@ -598,7 +598,7 @@ impl App {
     fn readmit(&self, rv: &mut Review) {
         let opts = self.clean_options(rv.mode, rv.trash, rv.dry);
         let procs_list = crate::procs::list();
-        rv.admits = rv.items.iter().map(|i| clean::admit(i, &self.ctx.cat, &opts, &procs_list)).collect();
+        rv.admits = clean::admit_items(&rv.items, &self.ctx.cat, &opts, &procs_list).collect();
     }
 
     pub fn clean_options(&self, mode: RiskLevel, trash: bool, dry: bool) -> CleanOptions {

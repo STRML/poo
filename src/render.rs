@@ -728,6 +728,7 @@ pub fn backups(list: &[crate::backup::Backup], total: u64, cfg: &crate::config::
     let where_w = w.saturating_sub(12 + 2 + 7 + 2 + 9 + 2 + 9 + 2 + 26 + 2).max(20);
     println!("{}", st.dim(&format!("{}  {}  {:>9}  {:>9}  {}  {}", pad("id", 12), pad("kind", 7), "size", "saved", pad("label", 26), "where")));
     for b in list {
+        let label = if b.unverified { format!("[unverified] {}", b.label) } else { b.label.clone() };
         let wh = match b.kind.as_str() {
             "files" => b.path.as_deref().map(|p| tilde(Path::new(p))).unwrap_or_default(),
             _ => format!("{} in {}", b.r#ref.clone().unwrap_or_default(), b.repo.as_deref().map(|r| tilde(Path::new(r))).unwrap_or_default()),
@@ -738,7 +739,7 @@ pub fn backups(list: &[crate::backup::Backup], total: u64, cfg: &crate::config::
             pad(&b.kind, 7),
             rpad(&if b.kind == "files" { bytes(b.bytes) } else { format!("{} files", b.files) }, 9),
             st.dim(&rpad(&age(b.at), 9)),
-            pad(&b.label, 26),
+            pad(&label, 26),
             st.dim(&fit_mid(&wh, where_w))
         );
     }

@@ -374,7 +374,10 @@ fn log_line(line: &str) {
 
 /// One exclusive runner at a time (scheduler, app and CLI cleans). The holder writes who it
 /// is into the lock file, so a clean that has to wait can say what it is waiting for.
-pub struct RunLock(#[allow(dead_code)] std::fs::File);
+pub struct RunLock {
+    file: std::fs::File,
+    holder: Holder,
+}
 
 /// Who holds the run lock, as its holder wrote it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -382,6 +385,8 @@ pub struct Holder {
     pub pid: u32,
     pub actor: String,
     pub since: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) snapshot: Option<String>,
 }
 
 impl Holder {
@@ -412,18 +417,33 @@ fn run_lock_path() -> PathBuf {
 impl RunLock {
     /// Takes the lock if nobody holds it.
     pub fn try_acquire(actor: &str) -> Option<RunLock> {
-        use std::io::{Seek, Write};
         use std::os::unix::io::AsRawFd;
         let _ = std::fs::create_dir_all(state_dir());
-        let mut f = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(run_lock_path()).ok()?;
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(run_lock_path()).ok()?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return None;
         }
-        let h = Holder { pid: std::process::id(), actor: actor.to_string(), since: now() };
-        if f.set_len(0).is_ok() && f.rewind().is_ok() {
-            let _ = f.write_all(serde_json::to_string(&h).unwrap_or_default().as_bytes());
+        let holder = Holder { pid: std::process::id(), actor: actor.to_string(), since: now(), snapshot: None };
+        let lock = RunLock { file, holder };
+        let _ = lock.write_holder(&lock.holder);
+        Some(lock)
+    }
+
+    pub(crate) fn set_snapshot(&self, name: &str) -> std::io::Result<()> {
+        let holder = Holder { snapshot: Some(name.to_string()), ..self.holder.clone() };
+        self.write_holder(&holder)
+    }
+
+    fn write_holder(&self, holder: &Holder) -> std::io::Result<()> {
+        use std::io::Seek;
+        let mut file = &self.file;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("run.lock is not a regular file"));
         }
-        Some(RunLock(f))
+        let note = serde_json::to_vec(holder)?;
+        file.set_len(0)?;
+        file.rewind()?;
+        file.write_all(&note)
     }
 
     /// Waits up to `timeout` for the lock, calling `waiting` with the holder about once a
@@ -455,7 +475,7 @@ impl RunLock {
 /// can tell a clean is running without touching the lock itself.
 impl Drop for RunLock {
     fn drop(&mut self) {
-        let _ = self.0.set_len(0);
+        let _ = self.file.set_len(0);
     }
 }
 
@@ -470,6 +490,19 @@ pub fn clean_running() -> bool {
 pub fn holder() -> Option<Holder> {
     let text = std::fs::read_to_string(run_lock_path()).ok()?;
     serde_json::from_str(text.trim()).ok()
+}
+
+pub(crate) fn snapshot_is_running(name: &str) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let Some(holder) = holder().filter(|h| h.snapshot.as_deref() == Some(name)) else {
+        return false;
+    };
+    if holder.pid == 0 || unsafe { libc::kill(holder.pid as libc::pid_t, 0) } != 0 {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(run_lock_path()) else { return false };
+    (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0)
+        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
 }
 
 /// Why a clean could not take the run lock.
@@ -516,7 +549,7 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
         }
     }
     // Not needed is decided without the lock; a busy lock is retried on the next tick.
-    let Some(_lock) = RunLock::try_acquire(&format!("schedule:{}", s.id)) else {
+    let Some(lock) = RunLock::try_acquire(&format!("schedule:{}", s.id)) else {
         return Ok(RunRecord { at: now(), status: "busy".into(), free_after: disk.free, message: busy_message(), ..Default::default() });
     };
     // Always rescan (from the journal when possible): never act on an old picture of the disk.
@@ -566,20 +599,41 @@ pub fn run(ctx: &Ctx, s: &Schedule, dry_run: bool) -> Result<RunRecord> {
     }
     let mut opts = CleanOptions::from_config(&ctx.cfg, RiskLevel::Standard, dry_run, &format!("schedule:{}", s.id));
     opts.max_tier = Some(cap);
-    let res = clean::clean(&plan.items, &ctx.cat, &opts);
+    let context = clean::RunContext {
+        plan: Some(&s.plan),
+        lock: Some(&lock),
+        allow_snapshot_failure: trigger.is_some_and(|(_, threshold)| report.disk.free < threshold)
+            && s.plan == "emergency",
+    };
+    let res = match clean::clean_recorded(&plan.items, &ctx.cat, &opts, None, context) {
+        Ok(result) => result,
+        Err(message) => {
+            log_line(&format!("{}: {}", s.id, message));
+            return Ok(RunRecord { at: now(), status: "error".into(), free_after: report.disk.free, message, ..Default::default() });
+        }
+    };
+    if let Some(message) = &res.snapshot_warning {
+        log_line(&format!("{}: {}", s.id, message));
+    }
+    for note in &res.notes {
+        log_line(&format!("{}: {}", s.id, note));
+    }
     let mut report = report;
     if !dry_run {
         crate::ops::forget_cleaned(ctx, &mut report, &res);
     }
+    let status = if dry_run { "dry-run" } else { "ran" };
     let rec = RunRecord {
         at: now(),
-        status: if dry_run { "dry-run".into() } else { "ran".into() },
+        status: status.into(),
         freed_bytes: res.freed_bytes,
         cleaned: res.cleaned,
         skipped: res.skipped,
         failed: res.failed,
         free_after: res.disk_free_after,
-        message: [res.read_only.or(res.snapshot_note), pressure_note].into_iter().flatten().collect::<Vec<_>>().join("\n"),
+        message: [res.snapshot_warning.or(res.read_only).or(res.snapshot_note)]
+            .into_iter().flatten().chain(res.notes).chain(pressure_note)
+            .collect::<Vec<_>>().join("\n"),
     };
     Ok(rec)
 }

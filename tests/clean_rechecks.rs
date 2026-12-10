@@ -1,15 +1,18 @@
 //! What can change between the scan and a clean by id: an agent opens the worktree, someone
 //! commits in it, an app that uses a cache starts. The clean looks again with the process
-//! list it already has. Everything runs in a throwaway HOME and POO_HOME, with copies of
-//! `sleep` standing in for the agent and the app. One test: env vars are process-wide.
+//! list it already has. Everything runs in a throwaway HOME and POO_HOME. The agent and
+//! app are copies of this test binary. One test: env vars are process-wide.
 #![cfg(target_os = "macos")]
 
+mod clean_support;
+
+use clean_support::clean;
 use poo::catalog;
 use poo::clean::{self, CleanOptions};
 use poo::config::Config;
 use poo::model::*;
 use std::path::Path;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 fn git(dir: &Path, args: &[&str]) {
@@ -31,16 +34,25 @@ fn item(path: &Path, rule: &str, kind: &str) -> Item {
     .unwrap()
 }
 
-/// Runs a copy of `sleep` named `name` in `cwd` and waits until the process list shows it.
+const PROCESS_FIXTURE: &str = "POO_TEST_PROCESS_FIXTURE";
+
+/// Runs a process named `name` in `cwd` and waits until the process list shows it.
 fn spawn_as(bin: &Path, name: &str, cwd: &Path) -> Child {
     let exe = bin.join(name);
-    if !exe.exists() {
-        std::fs::copy("/bin/sleep", &exe).unwrap();
-    }
-    let child = Command::new(&exe).arg("60").current_dir(cwd).spawn().unwrap();
+    std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+    let mut child = Command::new(&exe)
+        .args(["--exact", "agents_recent_work_and_running_apps_are_checked_again_at_clean_time"])
+        .env(PROCESS_FIXTURE, "1")
+        .current_dir(cwd)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(10) {
-        if poo::procs::list().iter().any(|p| p.pid == child.id() as i32 && p.name == name) {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("{name} fixture exited before appearing in the process list: {status}");
+        }
+        if poo::procs::list().iter().any(|p| p.pid == child.id() as i32 && p.name == name && p.cwd == cwd) {
             return child;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -61,6 +73,10 @@ fn status(res: &clean::CleanResult) -> (String, String, Vec<String>) {
 
 #[test]
 fn agents_recent_work_and_running_apps_are_checked_again_at_clean_time() {
+    if std::env::var_os(PROCESS_FIXTURE).is_some() {
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
     let base = std::env::temp_dir().join(format!("poo-rechecks-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
@@ -115,15 +131,15 @@ running_apps = ["poofakeapp"]
 
     // Quiet and nobody in it: a standard clean takes it.
     age_worktree();
-    let (s, why, _) = status(&clean::clean(&[wt_item.clone()], &cat, &dry(RiskLevel::Standard)));
+    let (s, why, _) = status(&clean(&[wt_item.clone()], &cat, &dry(RiskLevel::Standard)));
     assert_eq!(s, "would-clean", "{}", why);
 
     // An agent started in it after the scan: refused without --include-in-use.
     let mut agent = spawn_as(&bin, "claude", &wt);
-    let (s, why, _) = status(&clean::clean(&[wt_item.clone()], &cat, &dry(RiskLevel::Standard)));
+    let (s, why, _) = status(&clean(&[wt_item.clone()], &cat, &dry(RiskLevel::Standard)));
     assert_eq!(s, "skipped");
     assert!(why.contains("claude") && why.contains("--include-in-use"), "{}", why);
-    let (s, why, warnings) = status(&clean::clean(&[wt_item.clone()], &cat, &dry(RiskLevel::Force)));
+    let (s, why, warnings) = status(&clean(&[wt_item.clone()], &cat, &dry(RiskLevel::Force)));
     assert_eq!(s, "would-clean", "{}", why);
     assert!(warnings.iter().any(|w| w.contains("claude")), "{:?}", warnings);
     let _ = agent.kill();
@@ -133,23 +149,23 @@ running_apps = ["poofakeapp"]
     std::fs::write(wt.join("b.txt"), "b").unwrap();
     git(&wt, &["add", "-A"]);
     git(&wt, &["commit", "-qm", "b"]);
-    let (s, why, _) = status(&clean::clean(&[wt_item.clone()], &cat, &dry(RiskLevel::Standard)));
+    let (s, why, _) = status(&clean(&[wt_item.clone()], &cat, &dry(RiskLevel::Standard)));
     assert_eq!(s, "skipped");
     assert!(why.contains("--include-in-use"), "{}", why);
-    let (s, why, _) = status(&clean::clean(&[wt_item.clone()], &cat, &dry(RiskLevel::Force)));
+    let (s, why, _) = status(&clean(&[wt_item.clone()], &cat, &dry(RiskLevel::Force)));
     assert_eq!(s, "would-clean", "{}", why);
 
     // The app the rule names started after the scan: its cache stays below danger mode.
     let cache_item = item(&cache, "fake.appcache", "delete");
-    let (s, why, _) = status(&clean::clean(&[cache_item.clone()], &cat, &dry(RiskLevel::Force)));
+    let (s, why, _) = status(&clean(&[cache_item.clone()], &cat, &dry(RiskLevel::Force)));
     assert_eq!(s, "would-clean", "{}", why);
     let mut app = spawn_as(&bin, "poofakeapp", &base);
     for mode in [RiskLevel::Standard, RiskLevel::Force] {
-        let (s, why, _) = status(&clean::clean(&[cache_item.clone()], &cat, &dry(mode)));
+        let (s, why, _) = status(&clean(&[cache_item.clone()], &cat, &dry(mode)));
         assert_eq!(s, "skipped");
         assert!(why.contains("poofakeapp") && why.contains("--dangerously-include-protected"), "{}", why);
     }
-    let (s, why, warnings) = status(&clean::clean(&[cache_item.clone()], &cat, &dry(RiskLevel::Danger)));
+    let (s, why, warnings) = status(&clean(&[cache_item.clone()], &cat, &dry(RiskLevel::Danger)));
     assert_eq!(s, "would-clean", "{}", why);
     assert!(warnings.iter().any(|w| w.contains("poofakeapp")), "{:?}", warnings);
     let _ = app.kill();

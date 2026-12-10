@@ -237,8 +237,23 @@ enum Cmd {
         limit: usize,
         /// Only what came back: cleaned in the last 14 days, then used and rebuilt. These
         /// are places poo cleans too soon for how you work.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["all", "status"])]
         rebuilt: bool,
+        /// Include refusals in the listing.
+        #[arg(long, conflicts_with = "status")]
+        all: bool,
+        /// Show only rows with this status.
+        #[arg(long, value_parser = ["cleaned", "skipped", "failed", "refused"])]
+        status: Option<String>,
+    },
+    /// Check past cleans for lost commits, rebuilt files and unfinished runs.
+    Audit {
+        /// A duration like 7d or a UTC date (YYYY-MM-DD).
+        #[arg(long, default_value = poo::audit::DEFAULT_SINCE)]
+        since: String,
+        /// Include successful cleans and finished runs.
+        #[arg(long)]
+        all: bool,
     },
     /// What grew since a point in time, and how long free space lasts at this pace.
     ///
@@ -632,6 +647,7 @@ enum ConfigCmd {
 
 #[derive(Subcommand)]
 enum BackupsCmd {
+    #[command(alias = "list")]
     Ls,
     /// Delete backups by id, or all older than an age (30d).
     Prune {
@@ -642,6 +658,12 @@ enum BackupsCmd {
         all: bool,
         #[arg(long)]
         dry_run: bool,
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Remove a record from the backup index and leave the backup itself in place.
+    Forget {
+        id: String,
         #[arg(long, short)]
         yes: bool,
     },
@@ -1016,7 +1038,7 @@ fn print_history(h: &[Value]) {
         let when = poo::util::age(e["at"].as_i64().unwrap_or(0));
         let path = tilde(std::path::Path::new(e["path"].as_str().unwrap_or("")));
         let (what, tail) = match e["status"].as_str() {
-            Some(s @ ("skipped" | "failed")) => (st.dim(&format!("{:>9}", s)), e["reason"].as_str().map(|r| format!("  {}", r)).unwrap_or_default()),
+            Some(s @ ("skipped" | "failed" | "refused")) => (st.dim(&format!("{:>9}", s)), e["reason"].as_str().map(|r| format!("  {}", r)).unwrap_or_default()),
             _ => (st.bold(&format!("{:>9}", bytes(e["bytes"].as_u64().unwrap_or(0)))), String::new()),
         };
         let room = w.saturating_sub(9 + 2 + 9 + 2 + who_w + 2).max(16);
@@ -1129,12 +1151,12 @@ fn save(cfg: &poo::config::Config, out: &Out, what: &str) -> R {
 
 #[allow(clippy::too_many_arguments)]
 fn run_clean(ctx: &Ctx, out: &Out, mut report: poo::model::Report, items: Vec<poo::model::Item>, dry: bool, yes: bool, trash: bool, mode: RiskLevel, max_tier: Option<Tier>) -> R {
-    run_clean_p(ctx, out, &mut report, items, dry, yes, trash, mode, max_tier, false, false)
+    run_clean_p(ctx, out, &mut report, items, dry, yes, trash, mode, max_tier, false, false, Some("emergency"))
 }
 
 /// `unattended`: an agent cleaning on its own (`--max-tier auto`): check-first items are refused.
 #[allow(clippy::too_many_arguments)]
-fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec<poo::model::Item>, dry: bool, yes: bool, trash: bool, mode: RiskLevel, max_tier: Option<Tier>, progress: bool, unattended: bool) -> R {
+fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec<poo::model::Item>, dry: bool, yes: bool, trash: bool, mode: RiskLevel, max_tier: Option<Tier>, progress: bool, unattended: bool, plan: Option<&str>) -> R {
     if items.is_empty() {
         if out.json {
             emit(out, &json!({"freed_bytes": 0, "results": []}));
@@ -1159,8 +1181,8 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
         let procs_list = poo::procs::list();
         let st = render::Style::new();
         let mut risky = 0;
-        for i in &items {
-            match clean::admit(i, &ctx.cat, &opts, &procs_list) {
+        for (i, admission) in items.iter().zip(clean::admit_items(&items, &ctx.cat, &opts, &procs_list)) {
+            match admission {
                 Ok(w) if !w.is_empty() => {
                     risky += 1;
                     eprintln!("{} {}", st.bold("⚠"), i.name);
@@ -1202,7 +1224,7 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
     // waited for, with a progress line saying what, instead of failing at once.
     let total_bytes = total;
     let mut not_started = false;
-    let _lock = if dry {
+    let lock = if dry {
         None
     } else {
         let waiting = |h: &poo::schedule::Holder| {
@@ -1233,10 +1255,16 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
             }
         }
     };
-    let res = if not_started { clean::not_started(&opts) } else { clean::clean_with(&items, &ctx.cat, &opts, Some(&cb)) };
+    let context = clean::RunContext { plan, lock: lock.as_ref(), allow_snapshot_failure: !unattended };
+    let recorded = if not_started {
+        Ok(clean::not_started(&opts))
+    } else {
+        clean::clean_recorded(&items, &ctx.cat, &opts, Some(&cb), context)
+    };
     if human_progress {
         eprint!("\r\x1b[2K");
     }
+    let res = recorded.map_err(|message| CliError::new("error", 1, message))?;
     if !dry {
         ops::forget_cleaned(ctx, report, &res);
     }
@@ -1246,6 +1274,12 @@ fn run_clean_p(ctx: &Ctx, out: &Out, report: &mut poo::model::Report, items: Vec
         render::clean_result_rows(&res);
         if let Some(n) = &res.snapshot_note {
             println!("\nnote: {}", n);
+        }
+        if let Some(warning) = &res.snapshot_warning {
+            eprintln!("warning: {warning}");
+        }
+        for note in &res.notes {
+            eprintln!("warning: {note}");
         }
         if res.cancelled {
             println!("\nCancelled after the item in flight.");
@@ -1338,7 +1372,7 @@ fn real_main(cli: Cli) -> R {
         return poo::mcp::serve().map_err(Into::into);
     }
     let mut ctx = Ctx::load().map_err(config_error)?;
-    if ctx.cfg.updates.check && !matches!(cmd, Cmd::Update { .. } | Cmd::Watch { .. }) && poo::update::background_allowed() {
+    if ctx.cfg.updates.check && !matches!(cmd, Cmd::Update { .. } | Cmd::Watch { .. } | Cmd::Audit { .. }) && poo::update::background_allowed() {
         if let Some(n) = poo::update::background(ctx.cfg.updates.auto) {
             if !out.json && is_tty(2) {
                 eprintln!("{}", n);
@@ -1474,19 +1508,20 @@ fn real_main(cli: Cli) -> R {
                     Some(ro) => CliError::new("report_only", 2, ro.0.clone()).hint("poo never cleans report-only items; manage them where the message says"),
                     None => CliError::new("not_found", 3, e.to_string()),
                 })?
-            } else if let Some(p) = plan {
+            } else if let Some(p) = plan.as_deref() {
                 for b in &bucket {
                     check_bucket(&ctx.cat, b)?;
                 }
                 let f = Filter { buckets: bucket, tags: tag, ..Default::default() };
                 let adm = Admission { mode, max_tier: Some(mt.unwrap_or(Tier::Warm)), ..Default::default() };
-                ops::make_plan(&ctx, &r, &p, target, &f, adm).map_err(|e| CliError::new("not_found", 3, e.to_string()))?.items
+                ops::make_plan(&ctx, &r, p, target, &f, adm).map_err(|e| CliError::new("not_found", 3, e.to_string()))?.items
             } else {
                 return Err(CliError::new("usage", 2, "pass item ids or --plan").hint("poo plan stale shows what --plan stale would clean"));
             };
             let mut r = r;
             let unattended = max_tier.as_deref() == Some("auto");
-            run_clean_p(&ctx, &out, &mut r, items, dry_run, yes, trash, mode, mt, progress, unattended)?;
+            let plan = plan.as_deref().filter(|_| ids.is_empty());
+            run_clean_p(&ctx, &out, &mut r, items, dry_run, yes, trash, mode, mt, progress, unattended, plan)?;
         }
         Cmd::Free { size, dry_run, yes, force } => {
             let target = self::size(&size)?;
@@ -1835,7 +1870,20 @@ fn real_main(cli: Cli) -> R {
                 print_growth(&g);
             }
         }
-        Cmd::History { limit, rebuilt: true } => {
+        Cmd::Audit { since, all } => {
+            let since = poo::audit::since(&since)
+                .ok_or_else(|| CliError::new("usage", 2, poo::audit::SINCE_HELP))?;
+            let report = poo::audit::report(since, all)?;
+            if out.json {
+                emit(&out, &serde_json::to_value(&report).map_err(anyhow::Error::from)?);
+            } else {
+                print!("{}", report.text());
+            }
+            if report.exit_code != 0 {
+                return Err(CliError::new("audit_findings", report.exit_code, "audit found issues in the clean records"));
+            }
+        }
+        Cmd::History { limit, rebuilt: true, .. } => {
             let r = scan::load_current_report(&ctx.cfg).ok_or_else(|| CliError::new("not_found", 3, "no report yet").hint("run `poo scan` first"))?;
             let mut back = ops::rebuilt_after_clean(&r, 14);
             back.truncate(limit);
@@ -1857,8 +1905,15 @@ fn real_main(cli: Cli) -> R {
                 }
             }
         }
-        Cmd::History { limit, .. } => {
-            let h = clean::history(limit);
+        Cmd::History { limit, all, status, .. } => {
+            let selection = if let Some(status) = status.as_deref() {
+                clean::HistoryRows::Status(status)
+            } else if all {
+                clean::HistoryRows::All
+            } else {
+                clean::HistoryRows::WithoutRefusals
+            };
+            let h = clean::history(limit, selection);
             if out.json {
                 emit(&out, &json!({"history": h}));
             } else if h.is_empty() {
@@ -2498,14 +2553,17 @@ fn backups_cmd(ctx: &Ctx, out: &Out, cmd: BackupsCmd) -> R {
     use poo::backup;
     match cmd {
         BackupsCmd::Ls => {
-            let list = backup::list();
+            let (list, warnings) = backup::list_with_warnings()?;
             let total = backup::total_bytes(&list);
             if out.json {
-                emit(out, &json!({"backups": list, "total_bytes": total, "dir": backup::dir(), "budget_bytes": ctx.cfg.backup.max_backup_bytes, "auto_prune_days": ctx.cfg.backup.auto_prune_days}));
-            } else if list.is_empty() {
-                println!("No backups. poo saves ignored config files and data, stashes and rescue branches here before removing worktrees.");
+                emit(out, &json!({"backups": list, "warnings": warnings, "total_bytes": total, "dir": backup::dir(), "budget_bytes": ctx.cfg.backup.max_backup_bytes, "auto_prune_days": ctx.cfg.backup.auto_prune_days}));
             } else {
-                render::backups(&list, total, &ctx.cfg.backup);
+                backup::print_warnings(&warnings);
+                if list.is_empty() {
+                    println!("No backups. poo saves ignored config files and data, stashes and rescue branches here before removing worktrees.");
+                } else {
+                    render::backups(&list, total, &ctx.cfg.backup);
+                }
             }
             Ok(())
         }
@@ -2518,47 +2576,60 @@ fn backups_cmd(ctx: &Ctx, out: &Out, cmd: BackupsCmd) -> R {
             if ids.is_empty() && days.is_none() {
                 return Err(CliError::new("usage", 2, "pass backup ids, --older-than 30d or --all"));
             }
-            if !dry_run && !yes && (!is_tty(0) || out.json) {
-                return Err(CliError::new("needs_approval", 5, "pruning backups is permanent").hint("pass --yes"));
-            }
-            if !dry_run && !yes && !confirm("Prune these backups permanently (stashes are dropped, rescue branches deleted)?") {
-                println!("Cancelled.");
+            if !dry_run && !confirm_backup_change(out, yes, "pruning backups is permanent", "Prune these backups permanently (stashes are dropped, rescue branches deleted)?")? {
                 return Ok(());
             }
-            let r = backup::prune(&ids, days, false, dry_run);
+            let _lock = backup::lock_mutation(dry_run)
+                .map_err(|busy| CliError::new("busy", 9, busy.message()))?;
+            let r = backup::prune(&ids, days, false, dry_run)?;
+            print_backup_prune(out, &r);
+            Ok(())
+        }
+        BackupsCmd::Forget { id, yes } => {
+            if !confirm_backup_change(out, yes, "forgetting a backup record is permanent", &format!("Remove backup record {id} from the index?"))? {
+                return Ok(());
+            }
+            let dry = clean::read_only();
+            let _lock = backup::lock_mutation(dry)
+                .map_err(|busy| CliError::new("busy", 9, busy.message()))?;
+            if !backup::forget(&id, dry)? {
+                return Err(backup_not_found(&id));
+            }
             if out.json {
-                emit(out, &serde_json::to_value(&r).unwrap_or_default());
+                emit(out, &if dry { json!({"would_forget": id, "dry_run": true}) } else { json!({"forgotten": id}) });
+            } else if dry {
+                println!("Would forget backup record {id}.");
             } else {
-                println!("{} {} backup(s), {}.", if dry_run { "Would prune" } else { "Pruned" }, r.pruned.len(), bytes(r.freed_bytes));
-                for (id, e) in &r.failed {
-                    println!("✗ {}: {}", id, e);
-                }
+                println!("Forgot backup record {id}.");
             }
             Ok(())
         }
         BackupsCmd::Restore { id, to, yes } => {
-            // An unknown id fails before asking for --yes.
-            if !backup::list().iter().any(|b| b.id == id) {
-                return Err(CliError::new("not_found", 3, format!("no backup `{}`", id)).hint("ids come from `poo backups`"));
+            let (record, warnings) = backup::find(&id)?;
+            if !out.json || record.is_none() {
+                backup::print_warnings(&warnings);
             }
+            let record = record.ok_or_else(|| backup_not_found(&id))?;
             if !yes && !is_tty(0) {
                 return Err(CliError::new("needs_approval", 5, "restoring writes files into the original folder (or --to)").hint("pass --yes"));
             }
-            let (msg, n) = backup::restore(&id, to.as_deref())?;
+            let (msg, n) = backup::restore_record(&record, to.as_deref()).inspect_err(|_| {
+                if out.json {
+                    backup::print_warnings(&warnings);
+                }
+            })?;
             if out.json {
-                emit(out, &json!({"ok": true, "message": msg, "files": n}));
+                emit(out, &json!({"ok": true, "message": msg, "files": n, "warnings": warnings}));
             } else {
                 println!("{}", msg);
             }
             Ok(())
         }
         BackupsCmd::Enforce => {
-            let r = backup::enforce(&ctx.cfg.backup);
-            if out.json {
-                emit(out, &serde_json::to_value(&r).unwrap_or_default());
-            } else {
-                println!("Pruned {} backup(s), {}.", r.pruned.len(), bytes(r.freed_bytes));
-            }
+            let _lock = backup::lock_mutation(false)
+                .map_err(|busy| CliError::new("busy", 9, busy.message()))?;
+            let r = backup::enforce(&ctx.cfg.backup)?;
+            print_backup_prune(out, &r);
             Ok(())
         }
         BackupsCmd::Path => {
@@ -2566,6 +2637,36 @@ fn backups_cmd(ctx: &Ctx, out: &Out, cmd: BackupsCmd) -> R {
             Ok(())
         }
     }
+}
+
+fn print_backup_prune(out: &Out, result: &poo::backup::PruneResult) {
+    if out.json {
+        emit(out, &serde_json::to_value(result).unwrap_or_default());
+        return;
+    }
+    let action = if result.dry_run { "Would prune" } else { "Pruned" };
+    println!("{action} {} backup(s), {}.", result.pruned.len(), bytes(result.freed_bytes));
+    for (id, error) in &result.failed {
+        println!("✗ {id}: {error}");
+    }
+}
+
+fn backup_not_found(id: &str) -> CliError {
+    CliError::new("not_found", 3, format!("no backup `{id}`")).hint("ids come from `poo backups`")
+}
+
+fn confirm_backup_change(out: &Out, yes: bool, message: &str, prompt: &str) -> Result<bool, CliError> {
+    if yes {
+        return Ok(true);
+    }
+    if !is_tty(0) || out.json {
+        return Err(CliError::new("needs_approval", 5, message).hint("pass --yes"));
+    }
+    let approved = confirm(prompt);
+    if !approved {
+        println!("Cancelled.");
+    }
+    Ok(approved)
 }
 
 fn select_rules(ctx: &Ctx, sel: &RuleSelect) -> Vec<String> {
@@ -2633,7 +2734,7 @@ fn human_setup(ctx: &mut Ctx) -> R {
 /// `poo --help` lists commands by what you want to do instead of one long list. Every
 /// visible subcommand must appear in exactly one group (a test checks).
 const HELP_GROUPS: &[(&str, &[&str])] = &[
-    ("Look", &["ui", "overview", "ls", "show", "projects", "worktrees", "growth", "history"]),
+    ("Look", &["ui", "overview", "ls", "show", "projects", "worktrees", "growth", "history", "audit"]),
     ("Clean", &["plan", "clean", "free", "backups", "gc"]),
     ("Keep it tidy", &["scan", "watch", "schedule", "hooks"]),
     ("Agents", &["mcp", "integration", "prompt", "ask", "hint"]),
@@ -2692,6 +2793,9 @@ fn main() -> ExitCode {
     }
     let result = real_main(cli);
     if let Err(e) = &result {
+        if e.kind == "audit_findings" {
+            return ExitCode::from(e.code);
+        }
         poo::telemetry::cli_error(&command, e.kind, &e.message);
     }
     poo::telemetry::flush_in_background();

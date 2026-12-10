@@ -88,15 +88,18 @@ fn tools() -> Value {
             "dry_run": {"type": "boolean", "default": true},
             "approved_by_user": {"type": "boolean", "default": false, "description": "For add, enable, and run with dry_run false: only after the user saw the preview and said yes"}
          }, "required": ["action"]}},
-        {"name": "backups", "description": "What poo saved before cleaning (copies of small ignored files and, with backup.ignored_data, ignored data no rule explains, stashes of uncommitted work, rescue branches). Actions: list, prune (ids or older_than_days; permanent: dry_run false returns the list and needs_approval until you pass approved_by_user: true after the user agreed), restore (id; copies files back without overwriting).",
+        {"name": "backups", "description": "List what poo saved before cleaning. Prune deletes backups by ids or older_than_days. Forget removes one index record by id and leaves the backup in place. Prune and forget preview by default. To apply, pass dry_run: false and approved_by_user: true after the user agrees. Restore copies files back without overwriting or shows how to recover Git work.",
          "inputSchema": {"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["list", "prune", "restore"]},
+            "action": {"type": "string", "enum": ["list", "prune", "forget", "restore"]},
             "ids": {"type": "array", "items": {"type": "string"}}, "older_than_days": {"type": "integer"},
             "id": {"type": "string"}, "dry_run": {"type": "boolean", "default": true},
-            "approved_by_user": {"type": "boolean", "default": false, "description": "For prune with dry_run false: only after the user saw what will be pruned and said yes"}
+            "approved_by_user": {"type": "boolean", "default": false, "description": "For prune or forget with dry_run false. Pass only after the user approves the preview."}
          }, "required": ["action"]}},
         {"name": "growth", "description": "What grew since a point in time (per bucket and group), unusual growth such as a cache that grew many GB today, and a free-space forecast (days until full). Read-only.",
          "inputSchema": {"type": "object", "properties": {"since": {"type": "string", "description": "24h, 7d (default), 2w"}}}},
+        {"name": "audit", "description": "Check past cleans for lost Git commits, missing backups, rebuilt files, refusals and unfinished runs. Returns a summary and any rows that need attention by default.",
+         "inputSchema": {"type": "object", "properties": {"since": {"type": "string", "default": crate::audit::DEFAULT_SINCE, "description": "A duration like 7d or a UTC date (YYYY-MM-DD)."},
+         "all": {"type": "boolean", "default": false, "description": "Include successful cleans and finished runs."}}}},
         {"name": "history", "description": "What poo cleaned before, newest first.",
          "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 50}}}}
     ]);
@@ -117,6 +120,7 @@ fn annotate(mut tools: Value) -> Value {
             "setup_brief" => ("Setup brief", true),
             "growth" => ("Growth and forecast", true),
             "history" => ("Cleaning history", true),
+            "audit" => ("Audit past cleans", true),
             "clean" => ("Clean items", false),
             "configure" => ("Change configuration", false),
             "schedules" => ("Scheduled cleanups", false),
@@ -355,7 +359,7 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
             opts.max_tier = Some(if as_approved { Tier::Warm } else { limit });
             opts.unattended = !as_approved;
             // Waits a minute for another clean (the low-disk guard, the app) before giving up.
-            let _lock = if dry {
+            let lock = if dry {
                 None
             } else {
                 match crate::schedule::RunLock::acquire_wait("mcp", std::time::Duration::from_secs(60), &|_| {}, &|| false) {
@@ -366,7 +370,12 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
                     }
                 }
             };
-            let res = clean::clean(&items, &ctx.cat, &opts);
+            let context = clean::RunContext {
+                plan: a.get("plan").and_then(Value::as_str).filter(|_| id_keys.is_none()),
+                lock: lock.as_ref(),
+                ..Default::default()
+            };
+            let res = clean::clean_recorded(&items, &ctx.cat, &opts, None, context).map_err(|message| anyhow!(message))?;
             if !dry {
                 ops::forget_cleaned(ctx, &mut r, &res);
             }
@@ -455,8 +464,8 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
             let action = s(a, "action").unwrap_or_else(|| "list".into());
             match action.as_str() {
                 "list" => {
-                    let l = crate::backup::list();
-                    Ok(json!({"backups": l, "total_bytes": crate::backup::total_bytes(&l), "budget_bytes": ctx.cfg.backup.max_backup_bytes}))
+                    let (list, warnings) = crate::backup::list_with_warnings()?;
+                    Ok(json!({"backups": list, "warnings": warnings, "total_bytes": crate::backup::total_bytes(&list), "budget_bytes": ctx.cfg.backup.max_backup_bytes}))
                 }
                 "prune" => {
                     let ids: Vec<String> = a.get("ids").and_then(|v| v.as_array()).map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
@@ -464,22 +473,52 @@ fn call(ctx: &mut Ctx, name: &str, a: &Value) -> Result<Value> {
                     let dry = a.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
                     let approved = a.get("approved_by_user").and_then(|v| v.as_bool()).unwrap_or(false);
                     if !dry && !approved {
-                        let preview = serde_json::to_value(crate::backup::prune(&ids, days, false, true))?;
+                        let preview = serde_json::to_value(crate::backup::prune(&ids, days, false, true)?)?;
                         return Ok(json!({"status": "needs_approval", "message": "Not pruned. Backups are the only copy of what poo saved before cleaning, and pruning is permanent. Show the user this list and call again with approved_by_user: true once they agree.", "would_prune": preview}));
                     }
-                    Ok(serde_json::to_value(crate::backup::prune(&ids, days, false, dry))?)
+                    let _lock = crate::backup::lock_mutation(dry).map_err(|busy| anyhow!(busy.message()))?;
+                    Ok(serde_json::to_value(crate::backup::prune(&ids, days, false, dry)?)?)
+                }
+                "forget" => {
+                    let id = s(a, "id").ok_or_else(|| anyhow!("id is required"))?;
+                    let dry = a.get("dry_run").and_then(Value::as_bool).unwrap_or(true) || crate::clean::read_only();
+                    let approved = a.get("approved_by_user").and_then(Value::as_bool).unwrap_or(false);
+                    let preview = dry || !approved;
+                    let _lock = crate::backup::lock_mutation(preview).map_err(|busy| anyhow!(busy.message()))?;
+                    if !crate::backup::forget(&id, preview)? {
+                        return Err(anyhow!("no backup `{id}`"));
+                    }
+                    if dry {
+                        Ok(json!({"would_forget": id, "dry_run": true}))
+                    } else if !approved {
+                        Ok(json!({"would_forget": id, "status": "needs_approval", "message": "Show the user which backup record will be removed. Call again with approved_by_user: true after they agree."}))
+                    } else {
+                        Ok(json!({"forgotten": id}))
+                    }
                 }
                 "restore" => {
                     let id = s(a, "id").ok_or_else(|| anyhow!("id is required"))?;
-                    let (m, n) = crate::backup::restore(&id, None)?;
-                    Ok(json!({"ok": true, "message": m, "files": n}))
+                    let (record, warnings) = crate::backup::find(&id)?;
+                    let restored = record.ok_or_else(|| anyhow!("no backup `{id}`"))
+                        .and_then(|record| crate::backup::restore_record(&record, None));
+                    match restored {
+                        Ok((message, files)) => Ok(json!({"ok": true, "message": message, "files": files, "warnings": warnings})),
+                        Err(error) if warnings.is_empty() => Err(error),
+                        Err(error) => Err(anyhow!("{error:#}\n{}", warnings.join("\n"))),
+                    }
                 }
                 _ => Err(anyhow!("unknown action `{}`", action)),
             }
         }
+        "audit" => {
+            let since = a.get("since").and_then(Value::as_str).unwrap_or(crate::audit::DEFAULT_SINCE);
+            let since = crate::audit::since(since).ok_or_else(|| anyhow!(crate::audit::SINCE_HELP))?;
+            let all = a.get("all").and_then(Value::as_bool).unwrap_or(false);
+            Ok(serde_json::to_value(crate::audit::report(since, all)?)?)
+        }
         "history" => {
             let limit = a.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
-            Ok(json!({"history": clean::history(limit)}))
+            Ok(json!({"history": clean::history(limit, clean::HistoryRows::All)}))
         }
         _ => Err(anyhow!("unknown tool `{}`; tools: {}", name, tools().as_array().map(|t| t.iter().filter_map(|x| x["name"].as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default())),
     }

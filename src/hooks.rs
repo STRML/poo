@@ -338,13 +338,7 @@ pub fn agent_done(agent: &str, cwd: Option<String>, detached: bool) -> Result<()
         cur = d.parent();
     }
     let Some(wt) = wt else { return Ok(()) };
-    let repo = crate::providers::git::git_dir(&wt)
-        .and_then(|gd| std::fs::read_to_string(gd.join("commondir")).ok().map(|c| {
-            let c = PathBuf::from(c.trim());
-            if c.is_absolute() { c } else { gd.join(c) }
-        }))
-        .and_then(|c| std::fs::canonicalize(c).ok())
-        .and_then(|c| c.parent().map(|p| p.to_path_buf()))
+    let repo = crate::providers::git::linked_worktree_repo(&wt)
         .ok_or_else(|| anyhow!("could not find the repository of {}", wt.display()))?;
     let default = crate::providers::git::default_branch(&repo).unwrap_or_else(|| "main".into());
     // The worktree's HEAD: `HEAD` in the main checkout is that checkout's branch, usually
@@ -369,7 +363,7 @@ pub fn agent_done(agent: &str, cwd: Option<String>, detached: bool) -> Result<()
         }
     };
     let lock = crate::schedule::RunLock::acquire_wait(&format!("hook:{}", agent), HOOK_WAIT, &waiting, &|| false);
-    let _lock = match lock {
+    let lock = match lock {
         Ok(l) => l,
         Err(busy) => {
             log(&format!("{} {}: {}; skipped", agent, tilde(&wt), busy.message()));
@@ -390,10 +384,11 @@ pub fn agent_done(agent: &str, cwd: Option<String>, detached: bool) -> Result<()
         &ScanOptions { roots: Some(vec![wt.clone()]), no_providers: true, roots_only: true, full: false, on_progress: None },
     );
     let prefix = format!("{}/", wt.to_string_lossy());
+    let checkout = wt.to_string_lossy();
     let items: Vec<_> = report
         .items
         .iter()
-        .filter(|i| i.path.starts_with(&prefix) || (i.path == wt.to_string_lossy() && i.action.kind == ActionKind::WorktreeRemove))
+        .filter(|i| i.path.starts_with(&prefix) || (i.path == checkout && i.action.kind == ActionKind::WorktreeRemove))
         .filter(|i| {
             if i.action.kind == ActionKind::WorktreeRemove {
                 ctx.cfg.hooks.remove_landed_worktrees && landed && !i.risks.iter().any(|r| r.tag == "dirty")
@@ -407,8 +402,25 @@ pub fn agent_done(agent: &str, cwd: Option<String>, detached: bool) -> Result<()
         return Ok(());
     }
     // The agent just finished: allow "used recently" and "agent open", never running builds.
-    let opts = CleanOptions::from_config(&ctx.cfg, RiskLevel::Force, false, &format!("hook:{}", agent));
-    let res = clean::clean(&items, &ctx.cat, &opts);
+    let mut opts = CleanOptions::from_config(&ctx.cfg, RiskLevel::Force, false, &format!("hook:{}", agent));
+    opts.unpushed_guard = Some(wt.clone());
+    let context = clean::RunContext { lock: Some(&lock), ..Default::default() };
+    let res = clean::clean_recorded(&items, &ctx.cat, &opts, None, context)
+        .map_err(|message| {
+            log(&format!("{} {}: {}", agent, tilde(&wt), message));
+            anyhow!(message)
+        })?;
+    if let Some(message) = &res.snapshot_warning {
+        log(&format!("{} {}: {}", agent, tilde(&wt), message));
+    }
+    for note in &res.notes {
+        log(&format!("{} {}: {}", agent, tilde(&wt), note));
+    }
+    for result in &res.results {
+        if let Some(reason) = &result.reason {
+            log(&format!("{} {}: {}", agent, tilde(Path::new(&result.path)), reason));
+        }
+    }
     let label = wt.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     log(&format!("{} {}: freed {} ({} cleaned, {} skipped)", agent, tilde(&wt), bytes(res.freed_bytes), res.cleaned, res.skipped));
     if let Some(mut cached) = crate::scan::load_current_report(&ctx.cfg) {

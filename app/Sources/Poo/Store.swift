@@ -490,23 +490,37 @@ final class Store {
 
     func pruneBackups(ids: [String]) async {
         guard !ids.isEmpty else { return }
-        await backupCommand(["backups", "prune"] + ids + ["--yes"], done: String(localized: "Pruned \(ids.count) backups"))
+        await pruneBackups(["backups", "prune"] + ids + ["--yes"])
     }
 
     func pruneBackups(olderThanDays days: Int) async {
-        await backupCommand(["backups", "prune", "--older-than", "\(days)d", "--yes"], done: String(localized: "Pruned backups older than \(days) days"))
+        await pruneBackups(["backups", "prune", "--older-than", "\(days)d", "--yes"])
+    }
+
+    private func pruneBackups(_ args: [String]) async {
+        struct PruneResult: Decodable {
+            var pruned: [String]
+            var failed: [[String]]
+        }
+        await backupCommand(args) { data in
+            let result = try JSONDecoder().decode(PruneResult.self, from: data)
+            let summary = String(localized: "Pruned \(result.pruned.count) backups")
+            let failures = result.failed.map { $0.joined(separator: " · ") }
+            return ([summary] + failures).joined(separator: "\n")
+        }
     }
 
     func restoreBackup(_ id: String) async {
-        await backupCommand(["backups", "restore", id, "--yes"], done: String(localized: "Restored backup \(id)"))
+        await backupCommand(["backups", "restore", id, "--yes"]) { _ in
+            String(localized: "Restored backup \(id)")
+        }
     }
 
-    private func backupCommand(_ args: [String], done: String) async {
+    private func backupCommand(_ args: [String], note: (Data) throws -> String) async {
         busy = true
         defer { busy = false }
         do {
-            _ = try await PooCLI.run(args)
-            backupNote = done
+            backupNote = try note(await PooCLI.run(args))
         } catch {
             self.error = error.localizedDescription
         }

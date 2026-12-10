@@ -1,7 +1,7 @@
 //! `poo ui`: the interactive terminal UI (ratatui + crossterm).
 //!
 //! Reads come from the cached report and the incremental engine; a background thread
-//! keeps it fresh. Cleaning runs `clean::clean_with` on a worker thread with the same
+//! keeps it fresh. Cleaning runs on a worker thread with the same
 //! options, admission checks, floor and backups as `poo clean`.
 
 pub mod app;
@@ -163,7 +163,6 @@ fn start_clean(app: &mut App, tx: &Sender<Msg>, busy: &Arc<AtomicBool>, items: V
     let tx = tx.clone();
     let busy = busy.clone();
     std::thread::spawn(move || {
-        let _lock = lock;
         let Ok(ctx) = Ctx::load() else {
             let _ = tx.send(Msg::Error("could not load config".into()));
             busy.store(false, Ordering::SeqCst);
@@ -179,7 +178,15 @@ fn start_clean(app: &mut App, tx: &Sender<Msg>, busy: &Arc<AtomicBool>, items: V
         let cb = move |p: &CleanProgress| {
             let _ = ptx.send(Msg::Clean(p.clone()));
         };
-        let res = clean::clean_with(&items, &ctx.cat, &opts, Some(&cb));
+        let context = clean::RunContext { lock: lock.as_ref(), allow_snapshot_failure: true, ..Default::default() };
+        let res = match clean::clean_recorded(&items, &ctx.cat, &opts, Some(&cb), context) {
+            Ok(res) => res,
+            Err(message) => {
+                let _ = tx.send(Msg::Error(message));
+                busy.store(false, Ordering::SeqCst);
+                return;
+            }
+        };
         let mut report = None;
         if !dry {
             if let Some(mut r) = scan::load_current_report(&ctx.cfg) {

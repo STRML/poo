@@ -116,15 +116,21 @@ struct BackupsView: View {
 
     @ViewBuilder
     private var bottomBar: some View {
-        if !selection.isEmpty || store.backupNote != nil {
-            HStack {
-                if let note = store.backupNote {
-                    Label(note, systemImage: "checkmark.circle").foregroundStyle(.secondary)
+        let warnings = store.backups?.warnings ?? []
+        if !warnings.isEmpty || !selection.isEmpty || store.backupNote != nil {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(warnings, id: \.self) { warning in
+                    Label(warning, systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
                 }
-                Spacer()
-                if !selection.isEmpty {
-                    Button("Prune \(selection.count) selected…") { confirmPrune = Array(selection) }
-                        .disabled(store.busy)
+                HStack {
+                    if let note = store.backupNote {
+                        Label(note, systemImage: "info.circle").foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if !selection.isEmpty {
+                        Button("Prune \(selection.count) selected…") { confirmPrune = Array(selection) }
+                            .disabled(store.busy)
+                    }
                 }
             }
             .padding(.horizontal, 12)
@@ -165,7 +171,9 @@ struct BackupRow: View {
                 HStack(spacing: 6) {
                     Text(b.title).fontWeight(.medium).textStyle(.body)
                     Text(b.kindLabel).textStyle(.caption2).padding(.horizontal, 5).padding(.vertical, 1).background(.quaternary, in: Capsule())
-                    if b.exists == false {
+                    if b.unverified == true {
+                        Text("Unverified").textStyle(.caption2).foregroundStyle(.secondary)
+                    } else if b.exists == false {
                         Text("Missing").textStyle(.caption2).foregroundStyle(.secondary)
                     }
                 }

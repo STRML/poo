@@ -3,8 +3,11 @@
 //! in a throwaway HOME and POO_HOME. One test: env vars are process-wide.
 #![cfg(unix)]
 
+mod clean_support;
+
+use clean_support::clean;
 use poo::catalog;
-use poo::clean::{self, CleanOptions};
+use poo::clean::CleanOptions;
 use poo::config::Config;
 use poo::model::*;
 use std::path::Path;
@@ -70,7 +73,7 @@ fn detached_commits_made_after_the_scan_are_rescued_or_refused() {
     // Rescue branches on (the default): the commit gets a poo/ branch, whatever the report said.
     let (wt, head) = add("rescued");
     let force = CleanOptions { mode: RiskLevel::Force, ..Default::default() };
-    let res = clean::clean(&[item(&wt, &repo)], &cat, &force);
+    let res = clean(&[item(&wt, &repo)], &cat, &force);
     assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
     assert!(!wt.exists());
     assert!(contains(&head).contains("refs/heads/poo/rescued-"), "rescued on a branch: {:?}", res.results[0]);
@@ -79,14 +82,14 @@ fn detached_commits_made_after_the_scan_are_rescued_or_refused() {
     let mut off = force.clone();
     off.backup.rescue_branches = false;
     let (wt, head) = add("kept");
-    let res = clean::clean(&[item(&wt, &repo)], &cat, &off);
+    let res = clean(&[item(&wt, &repo)], &cat, &off);
     assert_eq!(res.results[0].status, "skipped", "{:?}", res.results[0]);
     assert!(res.results[0].reason.as_deref().unwrap().contains("rescue_branches"), "{:?}", res.results[0]);
     assert!(wt.exists());
 
     // Danger mode with rescue off removes it and says the commits are lost, not "in the reflog".
     off.mode = RiskLevel::Danger;
-    let res = clean::clean(&[item(&wt, &repo)], &cat, &off);
+    let res = clean(&[item(&wt, &repo)], &cat, &off);
     assert_eq!(res.results[0].status, "cleaned", "{:?}", res.results[0]);
     let said = res.results[0].notes.join(" ");
     assert!(said.contains("lost") && !said.contains("reflog"), "{:?}", res.results[0]);

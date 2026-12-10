@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod ask;
+pub mod audit;
 pub mod backup;
 pub mod bulk;
 pub mod catalog;
@@ -19,6 +20,7 @@ pub mod ignored;
 pub mod mcp;
 pub mod ops;
 pub mod render;
+mod runs;
 pub mod safety;
 pub mod model;
 pub mod plan;
